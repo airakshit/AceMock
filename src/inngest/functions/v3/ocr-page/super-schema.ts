@@ -1,7 +1,7 @@
 /**
  * V3 SUPER SCHEMA — the merged production output of the two-stage OCR flow.
  *
- * Shape mirrors ./partial-schemas (stage 1) but every `hasFigure` boolean is
+ * Shape mirrors ./partial-schemas (stage 1) but every `needsFigure` boolean is
  * replaced by actual figure data merged in from stage 2:
  *   - question/solution:  figures: BoundingBox[]
  *   - options:            figure?: BoundingBox  (one box per option)
@@ -101,16 +101,20 @@ export const superEntitySchema = z.object({
   options: superOptionsSchema.optional(),
   answerKey: z.enum(["A", "B", "C", "D"]).optional(),
   /**
-   * False when stage 1 reported a figure (hasFigure=true) for some part of
-   * this entity (question stem / solution / an option) but stage 2 failed to
-   * localize the corresponding diagram. True (or absent) means every
-   * requested figure was resolved — or nothing was requested.
+   * Stage-2 description of the figure(s) it localized for this entity —
+   * what the matching diagram depicts (its drawn objects, labels, the data
+   * it supplies). Stage 2 is the only stage that sees the figure, so this
+   * is its durable record: figures are never re-sent downstream, and the
+   * standalone rewrite pass reasons about them from this text instead.
    */
-  figureResolved: z.boolean().optional(),
+  figureDescription: z.string().optional(),
   /**
-   * True when stage 2 read the entity's question/option text and explicitly
-   * reported that NO diagram on the page matches it (a confident negative,
-   * distinct from a stray missing box).
+   * True when no figure was found for this entity: stage 2 analysed the
+   * entity's question/solution/option texts and either explicitly reported
+   * no matching diagram on the page, or judged a figure was required but
+   * delivered none. Directly maps to the `figure_unresolved` failure
+   * reason on the questions table. False/absent when a figure was resolved
+   * or stage 2 judged the entity needs no figure.
    */
   figureNotFound: z.boolean().optional(),
 });

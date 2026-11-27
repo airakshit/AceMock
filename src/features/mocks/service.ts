@@ -2,7 +2,12 @@ import { db } from "@/db";
 import { eq } from "drizzle-orm";
 import { ServerActionError } from "@/features/shared/actions/error";
 import { supabaseStorageClient } from "@/features/shared/storage-service";
-import { generateUUIDv7, isValidUUID } from "@/features/shared/utils";
+import {
+  generateUUIDv7,
+  isValidUUID,
+  splitDiagramPaths,
+  joinSignedDiagramPaths,
+} from "@/features/shared/utils";
 import { chapters } from "@/db/schemas/questions/chapters";
 import { sections } from "@/db/schemas/questions/sections";
 import { subjects } from "@/db/schemas/questions/subjects";
@@ -685,26 +690,24 @@ export class MockTestsService {
   /**
    * Replaces diagram storage paths with time-limited signed URLs so the
    * exam UI can render them. Failures are non-fatal — raw paths are kept.
-   * Also handles solution diagrams.
+   * Also handles solution diagrams. The TEXT columns store comma-separated
+   * paths (a question/solution can print multiple diagrams) — each path is
+   * signed individually and re-joined with commas.
    */
   private async signAttemptQuestionDiagrams(
     data: MockTestAttemptQuestionsProjection,
   ): Promise<void> {
-    // Collect question diagram paths
-    const questionDiagramPaths = Array.from(
-      new Set(
-        data.questions
-          .map((q) => q.questionDiagram)
-          .filter((p): p is string => !!p && !p.startsWith("http")),
+    // Collect question diagram paths (comma-separated fields)
+    const questionDiagramPaths = data.questions.flatMap((q) =>
+      splitDiagramPaths(q.questionDiagram).filter(
+        (p) => !p.startsWith("http") && !p.startsWith("data:"),
       ),
     );
 
-    // Collect solution diagram paths
-    const solutionDiagramPaths = Array.from(
-      new Set(
-        data.questions
-          .map((q) => q.solutionDiagram)
-          .filter((p): p is string => !!p && !p.startsWith("http")),
+    // Collect solution diagram paths (comma-separated fields)
+    const solutionDiagramPaths = data.questions.flatMap((q) =>
+      splitDiagramPaths(q.solutionDiagram).filter(
+        (p) => !p.startsWith("http") && !p.startsWith("data:"),
       ),
     );
 
@@ -717,20 +720,14 @@ export class MockTestsService {
       const urlMap = new Map(signed.map((s) => [s.path, s.signedUrl]));
 
       for (const question of data.questions) {
-        if (
-          question.questionDiagram &&
-          !question.questionDiagram.startsWith("http")
-        ) {
-          question.questionDiagram =
-            urlMap.get(question.questionDiagram) || question.questionDiagram;
-        }
-        if (
-          question.solutionDiagram &&
-          !question.solutionDiagram.startsWith("http")
-        ) {
-          question.solutionDiagram =
-            urlMap.get(question.solutionDiagram) || question.solutionDiagram;
-        }
+        question.questionDiagram = joinSignedDiagramPaths(
+          question.questionDiagram,
+          urlMap,
+        );
+        question.solutionDiagram = joinSignedDiagramPaths(
+          question.solutionDiagram,
+          urlMap,
+        );
       }
     } catch {
       // Keep raw paths; the UI degrades gracefully when an image fails.
@@ -904,7 +901,12 @@ export class MockTestsService {
       if (!selected) continue;
 
       attempted++;
-      if (selected === question.correctOption.toUpperCase()) {
+      // correctOption is NULL when the question has no answer key — such a
+      // question can never be answered correctly.
+      if (
+        question.correctOption !== null &&
+        selected === question.correctOption.toUpperCase()
+      ) {
         correct++;
         score += question.marks;
       } else {
@@ -1081,7 +1083,10 @@ export class MockTestsService {
       const selected = selectedByQuestion.get(question.questionId) ?? null;
       let status: "correct" | "incorrect" | "unattempted";
       if (!selected) status = "unattempted";
-      else if (selected === question.correctOption.toUpperCase())
+      else if (
+        question.correctOption !== null &&
+        selected === question.correctOption.toUpperCase()
+      )
         status = "correct";
       else status = "incorrect";
 
@@ -1201,8 +1206,11 @@ export class MockTestsService {
 
     const negativePercent = mockTest.negativePercentagePerQuestion;
     const selected = record.selectedOption?.toUpperCase() ?? null;
-    const correct = record.correctOption.toUpperCase();
-    const isCorrect = selected !== null && selected === correct;
+    // correctOption is NULL when the question has no answer key — such a
+    // question can never be answered correctly.
+    const correct = record.correctOption?.toUpperCase() ?? null;
+    const isCorrect =
+      selected !== null && correct !== null && selected === correct;
     const marksAwarded =
       selected === null
         ? 0

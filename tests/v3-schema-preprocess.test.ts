@@ -25,12 +25,12 @@ describe("v3 schema preprocessing (ported from v2)", () => {
           path: ["2"],
           question: {
             text: "Pick one.",
-            hasFigure: false,
+            needsFigure: false,
             isStandalone: true,
           },
           options: {
-            "(a)": { text: "one", hasFigure: false },
-            "2": { text: "two", hasFigure: false },
+            "(a)": { text: "one", needsFigure: false },
+            "2": { text: "two", needsFigure: false },
           },
         },
       ],
@@ -52,7 +52,7 @@ describe("v3 schema preprocessing (ported from v2)", () => {
           // NOTE: production routes responses through nullsToUndefined before
           // pageSchema, so an explicit null answerValue never reaches the
           // Zod layer; fixtures model the post-normalization payload.
-          solution: { text: null, hasFigure: false, isStandalone: false },
+          solution: { text: null, needsFigure: false, isStandalone: false },
         },
       ],
     });
@@ -67,7 +67,7 @@ describe("v3 schema preprocessing (ported from v2)", () => {
           path: ["4"],
           question: {
             text: "q",
-            hasFigure: false,
+            needsFigure: false,
             marks: "null",
             subject: "null",
             isStandalone: true,
@@ -87,7 +87,7 @@ describe("v3 schema preprocessing (ported from v2)", () => {
       entities: [
         {
           path: ["5"],
-          solution: { text: "s", hasFigure: false, isStandalone: true, answerValue: "null" },
+          solution: { text: "s", needsFigure: false, isStandalone: true, answerValue: "null" },
           answerKey: "null",
         },
       ],
@@ -110,7 +110,7 @@ describe("v3 schema preprocessing (ported from v2)", () => {
       entities: [
         {
           path: ["6"],
-          question: { text: "q", hasFigure: false, marks: 0, isStandalone: true },
+          question: { text: "q", needsFigure: false, marks: 0, isStandalone: true },
         },
       ],
     });
@@ -128,7 +128,7 @@ describe("v3 schema preprocessing (ported from v2)", () => {
           path: ["4"],
           question: {
             text: "q",
-            hasFigure: false,
+            needsFigure: false,
             subject: "maths",
             isStandalone: false,
           },
@@ -147,7 +147,7 @@ describe("v3 schema preprocessing (ported from v2)", () => {
             path: ["4"],
             question: {
               text: "q",
-              hasFigure: false,
+              needsFigure: false,
               subject: "Maths",
               isStandalone: false,
             },
@@ -163,7 +163,7 @@ describe("v3 schema preprocessing (ported from v2)", () => {
             path: ["4"],
             question: {
               text: "q",
-              hasFigure: false,
+              needsFigure: false,
               subject: "math",
               isStandalone: false,
             },
@@ -180,13 +180,14 @@ describe("v3 schema preprocessing (ported from v2)", () => {
       entities: [
         {
           path: ["5"],
-          question: { text: "q", hasFigure: "false", isStandalone: "true" },
+          question: { text: "q", needsFigure: "false", isStandalone: "true" },
         },
       ],
     });
     expect(parsed.isRelevant).toBe(true);
-    expect(parsed.entities[0].question?.hasFigure).toBe(false);
     expect(parsed.entities[0].question?.isStandalone).toBe(true);
+    // Legacy figure flags are stripped — stage 1 no longer judges figures.
+    expect(parsed.entities[0].question).not.toHaveProperty("needsFigure");
   });
 
   it("coerces boundary refPath: strings, segments, garbage and \"null\"", () => {
@@ -249,7 +250,7 @@ describe("v3 schema preprocessing (ported from v2)", () => {
       entities: [
         {
           path: [4, "ii", null, ""],
-          question: { text: "q", hasFigure: false, isStandalone: false },
+          question: { text: "q", needsFigure: false, isStandalone: false },
         },
       ],
     });
@@ -262,11 +263,11 @@ describe("v3 schema preprocessing (ported from v2)", () => {
       entities: [
         {
           path: "4.ii",
-          question: { text: "q", hasFigure: false, isStandalone: false },
+          question: { text: "q", needsFigure: false, isStandalone: false },
         },
         {
           path: { nested: true },
-          question: { text: "q2", hasFigure: false, isStandalone: false },
+          question: { text: "q2", needsFigure: false, isStandalone: false },
         },
       ],
     });
@@ -283,7 +284,7 @@ describe("v3 schema preprocessing (ported from v2)", () => {
           path: ["6"],
           solution: {
             text: null,
-            hasFigure: false,
+            needsFigure: false,
             isStandalone: false,
             answerValue: "42",
           },
@@ -312,7 +313,7 @@ describe("v3 schema preprocessing (ported from v2)", () => {
         { path: ["7"] },
         {
           path: ["8"],
-          question: { text: "q", hasFigure: false, isStandalone: false },
+          question: { text: "q", needsFigure: false, isStandalone: false },
         },
       ],
     });
@@ -370,7 +371,7 @@ describe("v3 schema preprocessing (ported from v2)", () => {
     expect(() =>
       pageSchema.parse({
         ...basePage,
-        entities: [{ path: ["5"], question: { text: "q", hasFigure: false } }],
+        entities: [{ path: ["5"], question: { text: "q", needsFigure: false } }],
       }),
     ).toThrow();
 
@@ -383,7 +384,7 @@ describe("v3 schema preprocessing (ported from v2)", () => {
             path: ["5"],
             solution: {
               text: "s",
-              hasFigure: false,
+              needsFigure: false,
               answerValue: null,
               isStandalone: null,
             },

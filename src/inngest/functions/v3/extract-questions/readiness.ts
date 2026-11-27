@@ -32,7 +32,7 @@ export interface ReadinessInput {
   questionFigureCount: number;
   /** True when the question is multiple-choice (options printed or a printed answer key). */
   hasOptions: boolean;
-  /** Number of options that actually carry text. */
+  /** Number of option entries printed for this question (a key counts even when its text is null — diagram-only options). */
   optionCount: number;
   /** Final solution text. */
   solution: string | null;
@@ -89,13 +89,11 @@ export function deriveReadiness(input: ReadinessInput): Readiness {
 
 export const FIGURE_FAILURE_REASONS = [
   /**
-   * Stage 2 read the entity's question/option text and explicitly reported
-   * that no diagram on the page matches it.
-   */
-  "figure_not_found",
-  /**
-   * Stage 1 requested a figure for some part (stem/solution/option) but
-   * stage 2 delivered no bounding boxes for that part.
+   * No figure was found for a requested part: stage 2 read the entity's
+   * question/solution/option texts and reported no matching diagram on the
+   * page, or failed to deliver bounding boxes for a requested part. The
+   * pipeline's single figure-resolution failure code, driven by the merged
+   * entity's `figureNotFound` boolean.
    */
   "figure_unresolved",
 ] as const satisfies readonly QuestionFailureReason[];
@@ -103,18 +101,18 @@ export const FIGURE_FAILURE_REASONS = [
 export type FigureFailureReason = (typeof FIGURE_FAILURE_REASONS)[number];
 
 export interface FigureFailureInput {
-  /** False when a requested figure never got bounding boxes. */
-  figureResolved: boolean | undefined;
-  /** True when stage 2 confidently found no matching diagram. */
+  /**
+   * True when stage 2 found no diagram for a requested figure part
+   * (confident negative or missing boxes); false when stage 2 re-judged
+   * needsFigure=false; undefined when nothing was requested.
+   */
   figureNotFound: boolean | undefined;
 }
 
 export function deriveFigureFailureReason(
   input: FigureFailureInput,
 ): FigureFailureReason | null {
-  // A confident "no matching diagram" read wins over a merely missing box.
-  if (input.figureNotFound === true) return "figure_not_found";
-  if (input.figureResolved === false) return "figure_unresolved";
+  if (input.figureNotFound === true) return "figure_unresolved";
   return null;
 }
  

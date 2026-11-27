@@ -10,6 +10,19 @@ export interface QuestionOption {
 }
 
 /**
+ * Shape of one entry in the `questions.options` jsonb column (and of the
+ * pipeline's insert command). `text` and `diagram` are null when absent —
+ * the extraction pipeline never invents placeholder text or a default
+ * correct option.
+ */
+export interface QuestionOptionData {
+  key: QuestionOptionKey;
+  text: string | null;
+  /** Storage path of the cropped option diagram (or URL); null when none. */
+  diagram: string | null;
+}
+
+/**
  * Report category for a question.
  * Derived from the `question_report_type_enum` Postgres enum so the
  * server, service layer, and UI always agree on the valid values.

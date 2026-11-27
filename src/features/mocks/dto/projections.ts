@@ -42,16 +42,21 @@ export interface MockTestQuestionItemProjection {
   id: string;
   questionId: string;
   position: number;
-  question: string;
+  /** Null when the page carried no question text — never a placeholder. */
+  question: string | null;
   marks: number;
   difficulty: "easy" | "medium" | "hard";
   options: Array<{
     key: string;
-    text: string;
+    text: string | null;
+    /** Storage path of the cropped option diagram; null when none. */
+    diagram: string | null;
   }>;
-  correctOption: string;
+  /** Null when the question has no printed key / cross-checked answer. */
+  correctOption: string | null;
   hint?: string | null;
   solution?: string | null;
+  /** Comma-separated storage paths (TEXT column). */
   questionDiagram?: string | null;
   solutionDiagram?: string | null;
   documentTitle?: string | null;
@@ -75,13 +80,17 @@ export interface MockAttemptQuestionProjection {
   id: string; // mock_tests_questions.id (the link record)
   questionId: string; // questions.id
   position: number;
-  question: string;
+  /** Null when the page carried no question text — never a placeholder. */
+  question: string | null;
   marks: number;
   difficulty: "easy" | "medium" | "hard";
   options: Array<{
     key: string;
-    text: string;
+    text: string | null;
+    /** Storage path of the cropped option diagram; null when none. */
+    diagram: string | null;
   }>;
+  /** Comma-separated storage paths (TEXT column). */
   questionDiagram?: string | null;
   passageId?: string | null;
   passagePosition?: number | null; // Position within the passage group
@@ -151,10 +160,17 @@ export interface AttemptQuestionRowProjection {
   mockTestId: string;
   questionId: string;
   position: number;
-  question: string;
-  options: Array<{ key: string; text: string }>;
+  /** Null when the page carried no question text — never a placeholder. */
+  question: string | null;
+  options: Array<{
+    key: string;
+    text: string | null;
+    /** Storage path of the cropped option diagram; null when none. */
+    diagram: string | null;
+  }>;
   marks: number;
-  correctOption: string;
+  /** Null when the question has no printed key / cross-checked answer. */
+  correctOption: string | null;
 }
 
 /** Aggregated, scored summary of one attempt. */
@@ -183,10 +199,17 @@ export interface AttemptHistoryItemProjection {
 export interface AttemptDetailQuestionProjection {
   position: number;
   questionId: string;
-  question: string;
-  options: Array<{ key: string; text: string }>;
+  /** Null when the page carried no question text — never a placeholder. */
+  question: string | null;
+  options: Array<{
+    key: string;
+    text: string | null;
+    /** Storage path of the cropped option diagram; null when none. */
+    diagram: string | null;
+  }>;
   selectedOption: string | null;
-  correctOption: string;
+  /** Null when the question has no printed key / cross-checked answer. */
+  correctOption: string | null;
   isCorrect: boolean;
   marks: number;
   marksAwarded: number;
@@ -201,8 +224,8 @@ export interface ReviewQuestionResult extends MockAttemptQuestionProjection {
   passage: MockAttemptPassageProjection | null;
   /** Option the user selected (or null if skipped). */
   selectedOption: string | null;
-  /** The correct option key. */
-  correctOption: string;
+  /** The correct option key — null when the question has no answer key. */
+  correctOption: string | null;
   /** Whether the user's answer was correct. */
   isCorrect: boolean;
   /** Marks awarded (positive for correct, negative for wrong, 0 for unattempted). */

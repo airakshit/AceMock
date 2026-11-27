@@ -349,7 +349,7 @@ export class MockTestsRepository {
         correctOption: questions.correctOption,
         hint: questions.hint,
         solution: questions.solution,
-        questionDiagram: questions.questionDiagram,
+        questionDiagram: questions.questionDiagrams,
         solutionDiagram: questions.solutionDiagram,
         documentTitle: documents.title,
       })
@@ -368,7 +368,11 @@ export class MockTestsRepository {
         question: q.question,
         marks: q.marks,
         difficulty: q.difficulty,
-        options: q.options as Array<{ key: string; text: string }>,
+        options: q.options as Array<{
+          key: string;
+          text: string | null;
+          diagram: string | null;
+        }>,
         correctOption: q.correctOption,
         hint: q.hint,
         solution: q.solution,
@@ -434,7 +438,7 @@ export class MockTestsRepository {
         marks: questions.marks,
         difficulty: questions.difficulty,
         options: questions.options,
-        questionDiagram: questions.questionDiagram,
+        questionDiagram: questions.questionDiagrams,
         passageId: questions.passageId,
       })
       .from(mockTestsQuestions)
@@ -506,7 +510,11 @@ export class MockTestsRepository {
           question: q.question,
           marks: q.marks,
           difficulty: q.difficulty,
-          options: q.options as Array<{ key: string; text: string }>,
+          options: q.options as Array<{
+            key: string;
+            text: string | null;
+            diagram: string | null;
+          }>,
           questionDiagram: q.questionDiagram,
           passageId: q.passageId,
           passagePosition,
@@ -549,7 +557,11 @@ export class MockTestsRepository {
       questionId: r.questionId,
       position: r.position,
       question: r.question,
-      options: r.options as Array<{ key: string; text: string }>,
+      options: r.options as Array<{
+        key: string;
+        text: string | null;
+        diagram: string | null;
+      }>,
       marks: r.marks,
       correctOption: r.correctOption,
     }));
@@ -566,13 +578,21 @@ export class MockTestsRepository {
     linkId: string;
     questionId: string;
     position: number;
-    question: string;
+    /** Null when the page carried no question text — never a placeholder. */
+    question: string | null;
     marks: number;
     difficulty: "easy" | "medium" | "hard";
-    options: Array<{ key: string; text: string }>;
+    options: Array<{
+      key: string;
+      text: string | null;
+      /** Storage path of the cropped option diagram; null when none. */
+      diagram: string | null;
+    }>;
+    /** Comma-separated storage paths (TEXT column). */
     questionDiagram: string | null;
     passageId: string | null;
-    correctOption: string;
+    /** Null when the question has no printed key / cross-checked answer. */
+    correctOption: string | null;
     selectedOption: string | null;
     solution: string | null;
     solutionDiagram: string | null;
@@ -588,7 +608,7 @@ export class MockTestsRepository {
         marks: questions.marks,
         difficulty: questions.difficulty,
         options: questions.options,
-        questionDiagram: questions.questionDiagram,
+        questionDiagram: questions.questionDiagrams,
         passageId: questions.passageId,
         correctOption: questions.correctOption,
         selectedOption: mockAttemptAnswers.selectedOption,
@@ -622,7 +642,11 @@ export class MockTestsRepository {
       question: r.question,
       marks: r.marks,
       difficulty: r.difficulty,
-      options: r.options as Array<{ key: string; text: string }>,
+      options: r.options as Array<{
+        key: string;
+        text: string | null;
+        diagram: string | null;
+      }>,
       questionDiagram: r.questionDiagram,
       passageId: r.passageId,
       correctOption: r.correctOption,

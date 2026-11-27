@@ -133,20 +133,24 @@ const answerValueSchema = z.preprocess(
   z.union([z.string(), z.number()]).optional(),
 );
 
-const textAndFigureSchema = z.object({
+/**
+ * A text block — content transcribed verbatim. Stage 1 makes NO figure
+ * judgement at all: figure requirement, ambiguity analysis and figure
+ * assignment are entirely stage 2's job.
+ */
+const textBlockSchema = z.object({
   text: z
     .preprocess((value) => (value == null ? "" : value), z.string())
     .optional(),
-  hasFigure: booleanSchema,
 });
 
-const questionSchema = textAndFigureSchema.extend({
+const questionSchema = textBlockSchema.extend({
   marks: numberSchema,
   subject: subjectSchema,
   isStandalone: booleanSchema,
 });
 
-const solutionSchema = textAndFigureSchema.extend({
+const solutionSchema = textBlockSchema.extend({
   marks: numberSchema,
   subject: subjectSchema,
   isStandalone: booleanSchema,
@@ -165,10 +169,10 @@ const passageSchema = z.object({
 const optionsSchema = z.preprocess(
   optionsSchemaPreprocessCb,
   z.object({
-    A: textAndFigureSchema.optional(),
-    B: textAndFigureSchema.optional(),
-    C: textAndFigureSchema.optional(),
-    D: textAndFigureSchema.optional(),
+    A: textBlockSchema.optional(),
+    B: textBlockSchema.optional(),
+    C: textBlockSchema.optional(),
+    D: textBlockSchema.optional(),
   }),
 );
 
@@ -179,8 +183,8 @@ const optionsSchema = z.preprocess(
  * (question / solution / options / answerKey / passage) — there is no
  * separate `kind` flag, so a kind/fields mismatch is impossible. Content
  * printed at a page edge (a cut entity) lives here, never in `entities`.
- * Figure-bearing parts carry `hasFigure` like any entity; stage 2 fills
- * their boxes after the stage-1/stage-2 merge.
+ * Figure requirement, ambiguity and figure assignment are entirely stage 2's
+ * job: this stage records content only.
  */
 export const fragmentSchema = z.object({
   passage: passageSchema.optional(),
@@ -380,14 +384,34 @@ export const stage2ItemSchema = z.object({
     .nullish()
     .transform((value) => value ?? undefined),
   /**
+   * Stage 2's verdict on whether this entity's content requires a figure.
+   * Stage 1 makes NO figure judgement — this is the single decision point
+   * in the pipeline. `false` means the entity needs no figure: any boxes it
+   * still reported are contradictory output and are dropped downstream.
+   */
+  needsFigure: booleanSchema
+    .nullish()
+    .transform((value) => value ?? undefined),
+  /**
    * True when stage 2 read the entity's question/option text and found NO
    * diagram on the page that actually corresponds to it. Drives the
-   * `figure_not_found` failure reason downstream (distinct from a stray
+   * `figure_unresolved` failure reason downstream (distinct from a stray
    * missing box).
    */
   noMatchingFigure: booleanSchema
     .nullish()
     .transform((value) => value ?? undefined),
+  /**
+   * Set ONLY AFTER a figure is found: when stage 2 localized at least one
+   * box for this entity, a concise description of the diagram it sees —
+   * its drawn objects, the labels printed inside it, and the data it
+   * supplies. Stage 2 is the only stage that actually SEES the figure, so
+   * this description is the durable record of it: figures are never re-sent
+   * downstream, and the standalone rewrite pass reasons about them from
+   * this text instead. It must NEVER be reconstructed from the entity's
+   * text alone — no figure found, no description (null).
+   */
+  figureDescription: z.preprocess(nullableToUndefined, z.string().optional()),
 });
 
 export const stage2RootSchema = z.object({
@@ -401,7 +425,7 @@ export const stage2RootSchema = z.object({
 // Exported_TYPES
 // ---------------------------------------------------------------------------
 
-export type PartialTextAndFigure = z.infer<typeof textAndFigureSchema>;
+export type PartialTextBlock = z.infer<typeof textBlockSchema>;
 export type PartialQuestion = z.infer<typeof questionSchema>;
 export type PartialSolution = z.infer<typeof solutionSchema>;
 export type PartialPassage = z.infer<typeof passageSchema>;
@@ -425,22 +449,32 @@ const nullableString = { type: ["string", "null"] } as const;
 const nullableNumber = { type: ["number", "null"] } as const;
 const nullableInteger = { type: ["integer", "null"] } as const;
 
-const textAndFigureJsonSchema = {
+const textBlockJsonSchema = {
   type: ["object", "null"],
   properties: {
-    text: nullableString,
-    hasFigure: { type: "boolean" },
+    text: {
+      ...nullableString,
+      description:
+        'Printed option text including math/LaTeX, WITHOUT the option label ("(a)", "A."). Null when the option prints no text at all (e.g. a diagram-only option) — stage 2 finds and assigns any diagram.',
+    },
   },
-  required: ["text", "hasFigure"],
+  required: ["text"],
   additionalProperties: false,
 } as const;
 
 const questionAndSolutionJsonSchema = {
   type: ["object", "null"],
   properties: {
-    text: nullableString,
-    hasFigure: { type: "boolean" },
-    marks: nullableNumber,
+    text: {
+      ...nullableString,
+      description:
+        'Verbatim content including math/LaTeX, but WITHOUT the entity\'s own printed label — the label chain lives in "path" and is never repeated inside the text (strip "4.", "Q.7", "(ii)", "Sol. 12:", "H&W 4.b" decorations). Empty string "" ONLY when the block is purely a figure. Never write "[see figure]" unless those words are literally printed. Transcribe the printed content faithfully with clean, render-ready LaTeX — do NOT decide whether a figure is needed; that analysis happens in a later stage.',
+    },
+    marks: {
+      ...nullableNumber,
+      description:
+        "Marks printed on this individual question; null when not printed (section-level marks are assigned downstream).",
+    },
     subject: {
       type: ["string", "null"],
       enum: [
@@ -451,25 +485,42 @@ const questionAndSolutionJsonSchema = {
         "comprehension",
         "null",
       ],
+      description:
+        "Subject classification when determinable; null when not inferable. No difficulty is extracted anywhere.",
     },
-    isStandalone: { type: "boolean" },
-    answerValue: { type: ["string", "number", "null"] },
+    isStandalone: {
+      type: "boolean",
+      description:
+        "ALWAYS a real boolean (never null). True when this question/subquestion can be represented standalone WITHOUT the parent directive/stem or content from other pages. False when the parent stem must be joined (typical subquestions) or for answer rows. Continuation/cut-off handling is NOT this flag's job — startState/endState report that.",
+    },
+    answerValue: {
+      type: ["string", "number", "null"],
+      description:
+        "SOLUTION block only. The FINAL VALUE of the worked solution (subjective / numeric). Only when 100% confirmed correct from the printed derivation; never guessed; not for explanation-type answers. Used downstream to cross-check which option is correct.",
+    },
   },
-  required: ["text", "hasFigure", "marks", "subject", "isStandalone"],
+  required: ["text", "marks", "subject", "isStandalone"],
   additionalProperties: false,
 } as const;
 
 const passageJsonSchema = {
   type: ["object", "null"],
   properties: {
-    text: { type: "string" },
+    text: {
+      type: "string",
+      description: "The reading-passage content.",
+    },
     startQuestionPath: {
       type: ["array", "null"],
       items: { type: "string" },
+      description:
+        'Printed label chain of the FIRST question the passage covers (["15"]); null when not determinable.',
     },
     endQuestionPath: {
       type: ["array", "null"],
       items: { type: "string" },
+      description:
+        'Printed label chain of the LAST question the passage covers (["16"]); null when not determinable.',
     },
   },
   required: ["text", "startQuestionPath", "endQuestionPath"],
@@ -479,10 +530,10 @@ const passageJsonSchema = {
 const optionsJsonSchema = {
   type: ["object", "null"],
   properties: {
-    A: textAndFigureJsonSchema,
-    B: textAndFigureJsonSchema,
-    C: textAndFigureJsonSchema,
-    D: textAndFigureJsonSchema,
+    A: textBlockJsonSchema,
+    B: textBlockJsonSchema,
+    C: textBlockJsonSchema,
+    D: textBlockJsonSchema,
   },
   required: ["A", "B", "C", "D"],
   additionalProperties: false,
@@ -498,6 +549,8 @@ const fragmentJsonSchema = {
     answerKey: {
       type: ["string", "null"],
       enum: ["A", "B", "C", "D", "null"],
+      description:
+        "Printed MCQ answer key. Answer-ROW entities (key tables / standalone printed answers) carry only path + answerKey and/or solution.answerValue — never question/options content. Never set for a question entity unless the key is printed on it.",
     },
   },
   required: ["passage", "question", "solution", "options", "answerKey"],
@@ -545,7 +598,7 @@ const endStateJsonSchema = {
       description:
         "Printed path of the page's LAST entity, VERBATIM (same PATH rules as entities). Never null in the contract — the bottom of the page always ends on some entity's printed path, whether that entity is complete or cut mid-way. No fragment content lives here; the bottom entity's content is in `entities` under its path.",
     },
-  },
+  }, 
   required: ["refPath"],
   additionalProperties: false,
 } as const;
@@ -556,7 +609,7 @@ const pageSectionsJsonSchema = {
     label: {
       type: "string",
       description:
-        "The section's printed heading text, verbatim (e.g. \"Section B\"). For a bare numeric annotation like \"1x60=60\", use the printed text itself.",
+        'The section\'s printed heading text, VERBATIM. Should always be something like "Group A", "Section C", "A1" or whatever is printed on the page that can identify the section. For a bare numeric annotation ("1x60=60"), the printed text itself is the label.',
     },
     startPath: {
       type: ["array", "null"],
@@ -571,9 +624,9 @@ const pageSectionsJsonSchema = {
         "Printed label chain of the LAST question the section covers. STRICT: only when the end is explicitly stated (\"Q.4 to Q.20\") or exactly derivable from a printed numeric pattern (\"1x60=60\" -> [\"60\"]). NEVER guess from where the page's content stops or extend across pages. Null when the end is not stated.",
     },
     continuesPathFromPrevious: {
-      type: ["boolean", "null"],
+      type: "boolean",
       description:
-        "true only when this page's section declaration continues a section declared on an earlier page (header repeats or prints \"contd.\").",
+        "True ONLY when this declaration continues a section from an earlier page (header repeats here, or prints \"(contd.)\"); then ONE object covers the whole continued range with the same label. False when the section starts fresh on this page.",
     },
     eachMarks: {
       ...nullableNumber,
@@ -594,8 +647,15 @@ const pageSectionsJsonSchema = {
 const partialOCRRawJsonSchema = {
   type: "object",
   properties: {
-    pageNo: nullableInteger,
-    isRelevant: { type: "boolean" },
+    pageNo: {
+      ...nullableInteger,
+      description: "Page number printed on the page, or null when not present.",
+    },
+    isRelevant: {
+      type: "boolean",
+      description:
+        "False ONLY for blank / instruction-only / header-only pages (then entities is null or []). Every content page is true.",
+    },
     startState: {
       ...startStateJsonSchema,
       description:
@@ -609,10 +669,14 @@ const partialOCRRawJsonSchema = {
     sections: {
       type: ["array", "null"],
       items: pageSectionsJsonSchema,
+      description:
+        "One object per section header / range annotation printed on THIS page, in printed order; null when the page declares none.",
     },
     entities: {
       type: ["array", "null"],
       items: entityJsonSchema,
+      description:
+        "Every question, solution, passage, and answer-row extracted from THIS page. Content-less entities (all fields null) must not be emitted at all. Content cut at the page BOTTOM is an entity here; content cut at the page TOP with no printed label is NOT — it lives in startState.obj. At most ONE entity is cut per boundary.",
     },
   },
   required: [
@@ -629,7 +693,13 @@ const partialOCRRawJsonSchema = {
 const stage2BoundingBoxJsonSchema = {
   type: ["object", "null"],
   properties: {
-    xMin: { type: "integer", minimum: 0, maximum: 1000 },
+    xMin: {
+      type: "integer",
+      minimum: 0,
+      maximum: 1000,
+      description:
+        "Native grounding grid scaled to the FULL page (origin top-left). Two-column pages measure x across the whole width (left column ≈ 0..500).",
+    },
     yMin: { type: "integer", minimum: 0, maximum: 1000 },
     xMax: { type: "integer", minimum: 0, maximum: 1000 },
     yMax: { type: "integer", minimum: 0, maximum: 1000 },
@@ -656,18 +726,40 @@ const stage2ItemJsonSchema = {
     path: {
       type: ["array", "null"],
       items: { type: "string" },
+      description:
+        "The entity's printed label chain echoed EXACTLY, character-for-character (same labels, form, order) — a mismatched echo loses the figure entirely. Null echoes the unlabeled continuation entity; [\"@start\"] echoes the page-top fragment slot. Always echo the OWNING entity's path — the entity whose content the figure matches — never the path printed next to the figure (a figure may sit under a neighboring question's label).",
     },
     questionFigures: {
       type: ["array", "null"],
       items: stage2BoundingBoxJsonSchema,
+      description:
+        "ONE box per separate diagram belonging to the entity's question stem, decided by analysing the stem text (explicit figure references, named drawn objects, data only a drawing supplies). Empty array when the stem needs no figure or its diagram is not on THIS page (e.g. it sits on the other page of a split entity). Box every scattered piece that belongs to the stem.",
     },
     solutionFigures: {
       type: ["array", "null"],
       items: stage2BoundingBoxJsonSchema,
+      description:
+        "Same as questionFigures, for the entity's solution block — judged independently: a stem may need a figure while its algebraic solution does not, and vice versa.",
     },
-    optionFigures: stage2OptionFiguresJsonSchema,
+    optionFigures: {
+      ...stage2OptionFiguresJsonSchema,
+      description:
+        'ONE box per option whose printed content carries or requires its own diagram (keys "A".."D"); null for every option with no diagram. A diagram-only option has text null in stage 1 and its box belongs here.',
+    },
+    needsFigure: {
+      type: ["boolean", "null"],
+      description:
+        "YOUR analysis verdict — does this entity's content REQUIRE a figure to be understood/answered, or assume one exists? Stage 1 made NO figure judgement; this is the only decision point in the pipeline. True evidence: explicit figure references (\"from the figure\", \"as shown\"); named drawn objects (\"triangle ABC\", \"the shaded region\"); missing data only a drawing supplies (the correct option cannot be determined from the printed text alone). False evidence: fully self-contained text; options derivable by algebra over printed data; a nearby diagram whose labels do not appear in this text (adjacency is ZERO evidence — that figure belongs to a neighboring question). FALSE means the entity needs no figure: all figure arrays empty/null, noMatchingFigure false.",
+    },
     noMatchingFigure: {
       type: ["boolean", "null"],
+      description:
+        "When needsFigure is true — set true after reading the supplied texts and examining the whole page and finding NO diagram that genuinely corresponds. Never guess boxes. False whenever a genuine match exists (and when needsFigure is false).",
+    },
+    figureDescription: {
+      type: ["string", "null"],
+      description:
+        "ONLY after a figure is FOUND: set this ONLY when needsFigure is true AND you actually reported at least one box for the entity — then describe what you SEE inside the localized diagram (its drawn objects, the labels printed inside it such as triangle ABC, R1/R2, axis names, resistor values, and the data it supplies). NEVER write it from the question/solution text alone — before a figure is found there is nothing to describe, and a text-invented description would describe an imaginary diagram. Null when needsFigure is false, noMatchingFigure is true, or no boxes were reported.",
     },
   },
   required: [
@@ -675,7 +767,9 @@ const stage2ItemJsonSchema = {
     "questionFigures",
     "solutionFigures",
     "optionFigures",
+    "needsFigure",
     "noMatchingFigure",
+    "figureDescription",
   ],
   additionalProperties: false,
 } as const;

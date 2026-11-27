@@ -98,6 +98,11 @@ export function buildStandalonePrompt(jobs: StandaloneRewriteJob[]): string {
         job.parentStem
           ? `   parent question stem this belongs under: "${truncate(job.parentStem)}"`
           : null,
+        job.figureDescriptions.length
+          ? `   figure descriptions (what the printed diagrams depict — no images are provided):\n${job.figureDescriptions
+              .map((d) => `     - ${truncate(d, 400)}`)
+              .join("\n")}`
+          : null,
         job.figureAnnotations.length
           ? `   figure annotations present: ${job.figureAnnotations.join(" ")}`
           : null,
@@ -117,7 +122,7 @@ Your job: rewrite EACH fragment as a COMPLETE, standalone question (and solution
   - Prefix directive fragments of the parent stem that the fragment relies on ("Answer the following:", "4. In the figure above...").
   - Fix split sentences; keep the fragment's own printed numbering prefix (e.g. "(ii)") input untouched where it makes sense.
 - NEVER invent options, answers, marks or solution content that is not visible in the supplied material. If the fragment only questions and the answer printed elsewhere, leave solutionText null.
-- Figures are invisible to you: a "figure annotations present" token [[FIG:<path>]] means a diagram exists there for that path (this fragment or its parent). You MUST keep every supplied annotation token EXACTLY as written in the rewritten text, at the position that references it (append at the end if it is not clear). Do not add new [[FIG:...]] tokens that were not supplied.
+- Figures are invisible to you: no image data is provided. Instead, each figure may be described by its "figure description" line — what the printed diagram depicts (objects, labels, the data it supplies). Use those descriptions when completing a fragment that references its parent's figure ("From the given circuit...", "In triangle ABC..."), and keep a [[FIG:<path>]] annotation token at the position that references the figure. A "figure annotations present" token [[FIG:<path>]] means a diagram exists there for that path (this fragment or its parent). You MUST keep every supplied annotation token EXACTLY as written in the rewritten text, at the position that references it (append at the end if it is not clear). Do not add new [[FIG:...]] tokens that were not supplied.
 - Keep math in KaTeX ($...$ / $$...$$, \\\\ce{} for chemistry), with every backslash doubled in JSON. Transcribe verbatim otherwise.
 
 ## Fragments

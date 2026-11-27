@@ -2,12 +2,13 @@ import type { ExtractedFigure } from "../ocr-page/types";
 import type { ResolvedQuestion } from "./types";
 
 /**
- * Diagram storage paths resolved for a single question.
+ * Diagram storage paths resolved for a single question. The questions table
+ * stores them as comma-separated TEXT — never an array.
  */
 export interface QuestionDiagramPaths {
-  /** Storage path of the cropped question-stem diagram (first match). */
+  /** Comma-separated storage paths of the cropped question-stem diagrams (first-match order). */
   questionDiagram: string | null;
-  /** Storage path of the cropped solution diagram (first match). */
+  /** Comma-separated storage paths of the cropped solution diagrams (first-match order). */
   solutionDiagram: string | null;
   /** Storage paths of per-option diagrams, keyed by option letter. */
   optionDiagrams: Partial<Record<"A" | "B" | "C" | "D", string>>;
@@ -89,15 +90,19 @@ function takeFigures(
     solutionDiagram: null,
     optionDiagrams: {},
   };
+  // A question/solution can print MULTIPLE diagrams — every figure is kept,
+  // joined with commas into the TEXT column (never an array).
+  const questionPaths: string[] = [];
+  const solutionPaths: string[] = [];
 
   for (const fig of figures) {
     consumed.add(fig);
     switch (fig.figureType) {
       case "question":
-        if (!paths.questionDiagram) paths.questionDiagram = fig.storagePath;
+        questionPaths.push(fig.storagePath);
         break;
       case "solution":
-        if (!paths.solutionDiagram) paths.solutionDiagram = fig.storagePath;
+        solutionPaths.push(fig.storagePath);
         break;
       case "option":
         if (fig.optionKey && !paths.optionDiagrams[fig.optionKey]) {
@@ -106,6 +111,11 @@ function takeFigures(
         break;
     }
   }
+
+  paths.questionDiagram =
+    questionPaths.length > 0 ? questionPaths.join(",") : null;
+  paths.solutionDiagram =
+    solutionPaths.length > 0 ? solutionPaths.join(",") : null;
 
   return paths;
 }

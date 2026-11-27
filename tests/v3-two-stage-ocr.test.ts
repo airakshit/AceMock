@@ -1,7 +1,7 @@
 ﻿import { describe, expect, it } from "vitest";
 import { OcrMergeError } from "../src/inngest/functions/v3/ocr-page/errors";
 import {
-  collectFigureTargets,
+  collectStage2Entities,
   mergeStage1AndStage2,
   parsePartialStructuredOCR,
   parseStage2BoundingBoxes,
@@ -10,6 +10,10 @@ import type {
   PartialPageParseResult,
   Stage2BoundingBoxResult,
 } from "../src/inngest/functions/v3/ocr-page/partial-schemas";
+import {
+  buildStage2BoundingBoxPrompt,
+  structuredTextExtractionPromptV3,
+} from "../src/inngest/functions/v3/ocr-page/prompts";
 
 /** Parses a stage-1 response and asserts it survived validation. */
 function stage1(raw: unknown): PartialPageParseResult {
@@ -66,7 +70,7 @@ describe("v3 two-stage OCR: stage-1 parsing", () => {
           { path: ["12"] },
           {
             path: ["1"],
-            question: { text: "q", hasFigure: false, isStandalone: false },
+            question: { text: "q", needsFigure: false, isStandalone: false },
             solution: null,
             options: null,
             answerKey: null,
@@ -79,7 +83,7 @@ describe("v3 two-stage OCR: stage-1 parsing", () => {
     expect(result.parsedStructuredData!.entities[0].question?.text).toBe("q");
   });
 
-  it("parses path-identified entities with hasFigure flags", () => {
+  it("parses path-identified entities and drops legacy figure flags", () => {
     const parsed = stage1({
       pageNo: 1,
       isRelevant: true,
@@ -92,15 +96,17 @@ describe("v3 two-stage OCR: stage-1 parsing", () => {
           passage: null,
           question: {
             text: "Sub question (ii).",
-            hasFigure: false,
+            // Legacy stage-1 figure flags are no longer part of the schema;
+            // unknown keys are stripped, never surfaced.
+            needsFigure: false,
             marks: null,
             subject: "grammar",
             isStandalone: true,
           },
           solution: null,
           options: {
-            A: { text: "a", hasFigure: false },
-            B: { text: null, hasFigure: true },
+            A: { text: "a", needsFigure: false },
+            B: { text: null, needsFigure: true },
             C: null,
             D: null,
           },
@@ -112,8 +118,11 @@ describe("v3 two-stage OCR: stage-1 parsing", () => {
 
     const entity = parsed.entities[0];
     expect(entity.path).toEqual(["4", "ii"]);
-    expect(entity.question?.hasFigure).toBe(false);
-    expect(entity.options?.B?.hasFigure).toBe(true);
+    expect(entity.question?.text).toBe("Sub question (ii).");
+    expect(entity.question).not.toHaveProperty("needsFigure");
+    expect(entity.options?.A?.text).toBe("a");
+    expect(entity.options?.B?.text).toBeUndefined();
+    expect(entity.options?.B).not.toHaveProperty("needsFigure");
     expect(entity.answerKey).toBe("C");
   });
 
@@ -129,7 +138,7 @@ describe("v3 two-stage OCR: stage-1 parsing", () => {
           path: null,
           question: {
             text: "...continued.",
-            hasFigure: false,
+            needsFigure: false,
             marks: null,
             subject: null,
             isStandalone: true,
@@ -145,8 +154,8 @@ describe("v3 two-stage OCR: stage-1 parsing", () => {
   });
 });
 
-describe("v3 two-stage OCR: collectFigureTargets", () => {
-  it("collects one target per entity with the requested parts", () => {
+describe("v3 two-stage OCR: collectStage2Entities", () => {
+  it("sends every content entity with its texts — no stage-1 figure judgement", () => {
     const parsed = stage1({
       pageNo: 1,
       isRelevant: true,
@@ -156,40 +165,46 @@ describe("v3 two-stage OCR: collectFigureTargets", () => {
       entities: [
         {
           path: ["9"],
-          question: { text: "q", hasFigure: true, isStandalone: false },
-          solution: { text: "s", hasFigure: false, isStandalone: false },
+          question: { text: "q", isStandalone: false },
+          solution: { text: "s", isStandalone: false },
           options: {
-            A: { text: null, hasFigure: true },
-            B: { text: "b", hasFigure: false },
-            C: { text: null, hasFigure: true },
+            A: { text: null },
+            B: { text: "b" },
+            C: null,
             D: null,
           },
           answerKey: null,
-          answerValue: null,
         },
         {
           path: ["10"],
-          question: { text: "q2", hasFigure: false, isStandalone: false },
+          question: { text: "q2", isStandalone: false },
           solution: null,
           options: null,
           answerKey: null,
-          answerValue: null,
+        },
+        {
+          // Answer row: answerKey/answerValue only, no figure can be needed.
+          path: ["11"],
+          question: null,
+          solution: { text: null, isStandalone: false, answerValue: "42" },
+          options: null,
+          answerKey: "B",
         },
       ],
     });
 
-    expect(collectFigureTargets(parsed)).toEqual([
+    expect(collectStage2Entities(parsed)).toEqual([
       {
         path: ["9"],
-        needs: { question: true, solution: false, options: ["A", "C"] },
         questionText: "q",
-        // Options without printed text contribute no context.
-        optionTexts: undefined,
+        solutionText: "s",
+        optionTexts: { B: "b" },
       },
+      { path: ["10"], questionText: "q2" },
     ]);
   });
 
-  it("threads question and option text into the stage-2 target context", () => {
+  it("keeps a figure-only block so stage 2 can find its diagram", () => {
     const parsed = stage1({
       pageNo: 1,
       isRelevant: true,
@@ -198,62 +213,21 @@ describe("v3 two-stage OCR: collectFigureTargets", () => {
       sections: null,
       entities: [
         {
-          path: ["3"],
-          question: {
-            text: "In the given circuit, find the current through the resistor.",
-            hasFigure: true,
-            isStandalone: false,
-          },
-          solution: null,
-          options: {
-            A: { text: "2 A", hasFigure: false },
-            B: { text: "4 A", hasFigure: false },
-            C: { text: " 6 A ", hasFigure: true },
-            D: null,
-          },
-          answerKey: null,
-          answerValue: null,
-        },
-      ],
-    });
-
-    expect(collectFigureTargets(parsed)).toEqual([
-      {
-        path: ["3"],
-        needs: { question: true, solution: false, options: ["C"] },
-        questionText:
-          "In the given circuit, find the current through the resistor.",
-        optionTexts: { C: "6 A" },
-      },
-    ]);
-  });
-
-  it("merges duplicate unlabeled targets and throws on two unlabeled entities", () => {
-    const single = stage1({
-      pageNo: 1,
-      isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
-      sections: null,
-      entities: [
-        {
-          path: null,
-          question: { text: "q", hasFigure: true, isStandalone: false },
+          path: ["4", "ii"],
+          question: { text: "", isStandalone: true },
           solution: null,
           options: null,
           answerKey: null,
         },
       ],
     });
-    expect(collectFigureTargets(single)).toEqual([
-      {
-        path: null,
-        needs: { question: true, solution: false, options: [] },
-        questionText: "q",
-        optionTexts: undefined,
-      },
-    ]);
 
+    // The block prints no words — very likely a diagram-only stem. Stage 2
+    // must know it exists even though there is no text to analyse.
+    expect(collectStage2Entities(parsed)).toEqual([{ path: ["4", "ii"] }]);
+  });
+
+  it("keeps only the first unlabeled content entity (one null stage-2 slot)", () => {
     const ambiguous = stage1({
       pageNo: 1,
       isRelevant: true,
@@ -263,21 +237,100 @@ describe("v3 two-stage OCR: collectFigureTargets", () => {
       entities: [
         {
           path: null,
-          question: { text: "q1", hasFigure: true, isStandalone: false },
+          question: { text: "q1", isStandalone: false },
           solution: null,
           options: null,
           answerKey: null,
         },
         {
           path: null,
-          question: { text: "q2", hasFigure: true, isStandalone: false },
+          question: { text: "q2", isStandalone: false },
           solution: null,
           options: null,
           answerKey: null,
         },
       ],
     });
-    expect(() => collectFigureTargets(ambiguous)).toThrow(OcrMergeError);
+
+    expect(collectStage2Entities(ambiguous)).toEqual([
+      { path: null, questionText: "q1" },
+    ]);
+  });
+
+  it("merges two entities that share one printed path", () => {
+    const parsed = stage1({
+      pageNo: 1,
+      isRelevant: true,
+      startState: { refPath: null, obj: null },
+      endState: { refPath: null, obj: null },
+      sections: null,
+      entities: [
+        {
+          path: ["5"],
+          question: { text: "stem", isStandalone: false },
+          solution: null,
+          options: null,
+          answerKey: null,
+        },
+        {
+          path: ["5"],
+          question: null,
+          solution: { text: "solution", isStandalone: false },
+          options: null,
+          answerKey: null,
+        },
+      ],
+    });
+
+    expect(collectStage2Entities(parsed)).toEqual([
+      { path: ["5"], questionText: "stem", solutionText: "solution" },
+    ]);
+  });
+
+  it("keys the page-top fragment by refPath or the synthetic slot, first", () => {
+    const parsed = stage1({
+      pageNo: 1,
+      isRelevant: true,
+      startState: {
+        refPath: null,
+        obj: {
+          passage: null,
+          question: null,
+          solution: null,
+          options: {
+            A: { text: "alpha" },
+            B: null,
+            C: null,
+            D: null,
+          },
+          answerKey: null,
+        },
+      },
+      endState: {
+        refPath: ["30"],
+      },
+      sections: null,
+      entities: [
+        {
+          path: ["30"],
+          passage: null,
+          question: {
+            text: "Question thirty.",
+            marks: null,
+            subject: null,
+            isStandalone: true,
+          },
+          solution: null,
+          options: null,
+          answerKey: null,
+        },
+      ],
+    });
+
+    expect(collectStage2Entities(parsed)).toEqual([
+      { path: ["@start"], optionTexts: { A: "alpha" } },
+      { path: ["30"], questionText: "Question thirty." },
+    ]);
   });
 });
 
@@ -294,13 +347,13 @@ describe("v3 two-stage OCR: merge (strict)", () => {
           path: ["2"],
           question: {
             text: "Which circuit?",
-            hasFigure: true,
+            needsFigure: true,
             isStandalone: false,
           },
           solution: null,
           options: {
-            A: { text: null, hasFigure: true },
-            B: { text: "text b", hasFigure: false },
+            A: { text: null, needsFigure: true },
+            B: { text: "text b", needsFigure: false },
             C: null,
             D: null,
           },
@@ -338,7 +391,7 @@ describe("v3 two-stage OCR: merge (strict)", () => {
       entities: [
         {
           path: null,
-          question: { text: "...continued", hasFigure: true, isStandalone: false },
+          question: { text: "...continued", needsFigure: true, isStandalone: false },
           solution: null,
           options: null,
           answerKey: null,
@@ -371,7 +424,7 @@ describe("v3 two-stage OCR: merge (strict)", () => {
       entities: [
         {
           path: ["1"],
-          question: { text: "q", hasFigure: true, isStandalone: false },
+          question: { text: "q", needsFigure: true, isStandalone: false },
           solution: null,
           options: null,
           answerKey: null,
@@ -395,11 +448,10 @@ describe("v3 two-stage OCR: merge (strict)", () => {
     expect(() => mergeStage1AndStage2(s1, s2)).toThrow(OcrMergeError);
   });
 
-  it("merges two unlabeled figure entities losslessly when stage-2 has no unlabeled boxes", () => {
-    // The hard "two unlabeled entities" ambiguity lives in
-    // collectFigureTargets (tested above). The MERGE itself is tolerant:
-    // both entities lost their figure request (figureResolved=false), and
-    // the page never fails.
+  it("keeps two unlabeled entities when stage 2 reports nothing (no false failures)", () => {
+    // Only the FIRST pathless entity is sent to stage 2. With no stage-2
+    // items at all there is no verdict to record — the page never fails and
+    // neither entity is marked unresolved.
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
@@ -409,14 +461,14 @@ describe("v3 two-stage OCR: merge (strict)", () => {
       entities: [
         {
           path: null,
-          question: { text: "q1", hasFigure: true, isStandalone: false },
+          question: { text: "q1", isStandalone: false },
           solution: null,
           options: null,
           answerKey: null,
         },
         {
           path: null,
-          question: { text: "q2", hasFigure: true, isStandalone: false },
+          question: { text: "q2", isStandalone: false },
           solution: null,
           options: null,
           answerKey: null,
@@ -428,11 +480,11 @@ describe("v3 two-stage OCR: merge (strict)", () => {
     expect(merged.entities).toHaveLength(2);
     expect(merged.entities[0].question?.figures).toEqual([]);
     expect(merged.entities[1].question?.figures).toEqual([]);
-    expect(merged.entities[0].figureResolved).toBe(false);
-    expect(merged.entities[1].figureResolved).toBe(false);
+    expect(merged.entities[0].figureNotFound).toBeUndefined();
+    expect(merged.entities[1].figureNotFound).toBeUndefined();
   });
 
-  it("throws on two unlabeled entities when stage-2 DID report one unlabeled item", () => {
+  it("binds one unlabeled stage-2 item to the first pathless entity only", () => {
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
@@ -442,14 +494,14 @@ describe("v3 two-stage OCR: merge (strict)", () => {
       entities: [
         {
           path: null,
-          question: { text: "q1", hasFigure: true, isStandalone: false },
+          question: { text: "q1", isStandalone: false },
           solution: null,
           options: null,
           answerKey: null,
         },
         {
           path: null,
-          question: { text: "q2", hasFigure: true, isStandalone: false },
+          question: { text: "q2", isStandalone: false },
           solution: null,
           options: null,
           answerKey: null,
@@ -464,8 +516,12 @@ describe("v3 two-stage OCR: merge (strict)", () => {
         optionFigures: null,
       },
     ]);
-    // One unlabeled box with two claimants is genuinely ambiguous.
-    expect(() => mergeStage1AndStage2(s1, s2)).toThrow(OcrMergeError);
+
+    const merged = mergeStage1AndStage2(s1, s2);
+    // The null item binds deterministically to the first claimant; the
+    // second must not inherit the same boxes.
+    expect(merged.entities[0].question?.figures).toEqual([unitBox]);
+    expect(merged.entities[1].question?.figures).toEqual([]);
   });
 });
 
@@ -493,7 +549,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     expect(merged.entities).toHaveLength(0);
   });
 
-  it("degrades gracefully when hasFigure=true but stage-2 has no box (figureResolved=false)", () => {
+  it("marks figureNotFound when stage-2 judged needsFigure=true but resolved no box", () => {
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
@@ -503,7 +559,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
       entities: [
         {
           path: ["1"],
-          question: { text: "q", hasFigure: true, isStandalone: false },
+          question: { text: "q", isStandalone: false },
           solution: null,
           options: null,
           answerKey: null,
@@ -516,6 +572,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
         questionFigures: [],
         solutionFigures: [],
         optionFigures: null,
+        needsFigure: true,
       },
     ]);
 
@@ -523,10 +580,12 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const entity = merged.entities[0];
     expect(entity.question?.text).toBe("q");
     expect(entity.question?.figures).toEqual([]);
-    expect(entity.figureResolved).toBe(false);
+    expect(entity.figureNotFound).toBe(true);
   });
 
-  it("ignores stage-2 figures for a part stage-1 marked hasFigure=false", () => {
+  it("attaches stage-2 figures even when stage 1's text looked self-contained", () => {
+    // Stage 2 owns the figure decision: stage 1's transcription says
+    // nothing about figures, so a box it reports is authoritative.
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
@@ -536,7 +595,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
       entities: [
         {
           path: ["1"],
-          question: { text: "q", hasFigure: false, isStandalone: false },
+          question: { text: "q", isStandalone: false },
           solution: null,
           options: null,
           answerKey: null,
@@ -549,17 +608,17 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
         questionFigures: [nativeBox],
         solutionFigures: [],
         optionFigures: null,
+        needsFigure: true,
       },
     ]);
 
     const merged = mergeStage1AndStage2(s1, s2);
     const entity = merged.entities[0];
-    expect(entity.question?.figures).toEqual([]);
-    // No figure was ever requested, so nothing is marked unresolved.
-    expect(entity.figureResolved).toBe(true);
+    expect(entity.question?.figures).toEqual([unitBox]);
+    expect(entity.figureNotFound).toBe(false);
   });
 
-  it("degrades option figures the same way (text-only option, figureResolved=false)", () => {
+  it("degrades option figures the same way (text-only option, figureNotFound=true)", () => {
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
@@ -569,11 +628,11 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
       entities: [
         {
           path: ["3"],
-          question: { text: "q", hasFigure: false, isStandalone: false },
+          question: { text: "q", needsFigure: false, isStandalone: false },
           solution: null,
           options: {
-            A: { text: "alpha", hasFigure: true },
-            B: { text: "beta", hasFigure: false },
+            A: { text: "alpha", needsFigure: true },
+            B: { text: "beta", needsFigure: false },
             C: null,
             D: null,
           },
@@ -589,6 +648,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
         solutionFigures: [],
         // Stage-2 lost the option A box entirely.
         optionFigures: { A: null, B: null, C: null, D: null },
+        needsFigure: true,
       },
     ]);
 
@@ -596,10 +656,10 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const entity = merged.entities[0];
     expect(entity.options?.A).toEqual({ text: "alpha" });
     expect(entity.options?.B).toEqual({ text: "beta" });
-    expect(entity.figureResolved).toBe(false);
+    expect(entity.figureNotFound).toBe(true);
   });
 
-  it("propagates noMatchingFigure=true as figureNotFound + figureResolved=false", () => {
+  it("propagates noMatchingFigure=true as figureNotFound", () => {
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
@@ -611,7 +671,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
           path: ["5"],
           question: {
             text: "In the given circuit, find the current.",
-            hasFigure: true,
+            needsFigure: true,
             isStandalone: false,
           },
           solution: null,
@@ -621,7 +681,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
         },
         {
           path: ["6"],
-          question: { text: "q6", hasFigure: true, isStandalone: false },
+          question: { text: "q6", needsFigure: true, isStandalone: false },
           solution: null,
           options: null,
           answerKey: null,
@@ -650,10 +710,225 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
 
     const merged = mergeStage1AndStage2(s1, s2);
     expect(merged.entities[0].figureNotFound).toBe(true);
-    expect(merged.entities[0].figureResolved).toBe(false);
     // A found diagram is unaffected.
     expect(merged.entities[1].figureNotFound).toBe(false);
-    expect(merged.entities[1].figureResolved).toBe(true);
+  });
+
+  it("stage-2 needsFigure=false overrides a stage-1 true flag and clears all figure issues", () => {
+    const s1 = stage1({
+      pageNo: 1,
+      isRelevant: true,
+      startState: { refPath: null, obj: null },
+      endState: { refPath: null, obj: null },
+      sections: null,
+      entities: [
+        {
+          path: ["5"],
+          question: {
+            text: "A car accelerates uniformly from rest to 20 m/s in 8 s. The distance covered is:",
+            needsFigure: true,
+            isStandalone: false,
+          },
+          solution: null,
+          options: null,
+          answerKey: null,
+          answerValue: null,
+        },
+      ],
+    });
+    const s2 = stage2([
+      {
+        path: ["5"],
+        questionFigures: [],
+        solutionFigures: [],
+        optionFigures: null,
+        // Stage 2 re-judged: the text is fully self-contained, the option
+        // values are derivable from it alone — the stage-1 flag was a
+        // false positive (a neighboring question's diagram sat nearby).
+        needsFigure: false,
+        noMatchingFigure: false,
+      },
+    ]);
+
+    const merged = mergeStage1AndStage2(s1, s2);
+    // The override clears the figure issue entirely.
+    expect(merged.entities[0].figureNotFound).toBe(false);
+    // No figure content attaches to the overridden entity.
+    expect(merged.entities[0].question?.figures).toEqual([]);
+  });
+
+  it("stage-2 needsFigure=false ignores boxes it still reported", () => {
+    const s1 = stage1({
+      pageNo: 1,
+      isRelevant: true,
+      startState: { refPath: null, obj: null },
+      endState: { refPath: null, obj: null },
+      sections: null,
+      entities: [
+        {
+          path: ["5"],
+          question: {
+            text: "From the figure, find x.",
+            needsFigure: true,
+            isStandalone: false,
+          },
+          solution: null,
+          options: null,
+          answerKey: null,
+          answerValue: null,
+        },
+      ],
+    });
+    const s2 = stage2([
+      {
+        path: ["5"],
+        // Contradictory output: needsFigure=false WITH boxes — the override
+        // wins, boxes are dropped.
+        questionFigures: [nativeBox],
+        solutionFigures: [],
+        optionFigures: null,
+        needsFigure: false,
+        noMatchingFigure: false,
+      },
+    ]);
+
+    const merged = mergeStage1AndStage2(s1, s2);
+    expect(merged.entities[0].question?.figures).toEqual([]);
+    // The override clears the figure issue entirely.
+    expect(merged.entities[0].figureNotFound).toBe(false);
+  });
+
+  it("propagates noMatchingFigure only for the entity that reported it", () => {
+    const s1 = stage1({
+      pageNo: 1,
+      isRelevant: true,
+      startState: { refPath: null, obj: null },
+      endState: { refPath: null, obj: null },
+      sections: null,
+      entities: [
+        {
+          path: ["5"],
+          question: {
+            text: "In the given circuit, find the current.",
+            needsFigure: true,
+            isStandalone: false,
+          },
+          solution: null,
+          options: null,
+          answerKey: null,
+          answerValue: null,
+        },
+        {
+          path: ["6"],
+          question: { text: "q6", needsFigure: true, isStandalone: false },
+          solution: null,
+          options: null,
+          answerKey: null,
+          answerValue: null,
+        },
+      ],
+    });
+    const s2 = stage2([
+      {
+        path: ["5"],
+        questionFigures: [],
+        solutionFigures: [],
+        optionFigures: null,
+        // Diagrams exist on the page (misprinted beside a neighbor), but
+        // none matches "In the given circuit..." — a confident negative.
+        noMatchingFigure: true,
+      },
+      {
+        path: ["6"],
+        questionFigures: [nativeBox],
+        solutionFigures: [],
+        optionFigures: null,
+        // A found diagram: the negative must NOT leak through.
+        noMatchingFigure: false,
+      },
+    ]);
+
+    const merged = mergeStage1AndStage2(s1, s2);
+    expect(merged.entities[0].figureNotFound).toBe(true);
+    expect(merged.entities[1].figureNotFound).toBe(false);
+  });
+
+  it("carries stage-2's figureDescription only when a figure was actually found", () => {
+    const s1 = stage1({
+      pageNo: 1,
+      isRelevant: true,
+      startState: { refPath: null, obj: null },
+      endState: { refPath: null, obj: null },
+      sections: null,
+      entities: [
+        {
+          path: ["9"],
+          question: {
+            text: "In the given circuit, find the current.",
+            needsFigure: true,
+            isStandalone: false,
+          },
+          solution: null,
+          options: null,
+          answerKey: null,
+          answerValue: null,
+        },
+        {
+          path: ["10"],
+          question: { text: "q10", needsFigure: true, isStandalone: false },
+          solution: null,
+          options: null,
+          answerKey: null,
+          answerValue: null,
+        },
+        {
+          path: ["11"],
+          question: { text: "q11", needsFigure: true, isStandalone: false },
+          solution: null,
+          options: null,
+          answerKey: null,
+          answerValue: null,
+        },
+      ],
+    });
+    const s2 = stage2([
+      {
+        path: ["9"],
+        questionFigures: [nativeBox],
+        solutionFigures: [],
+        optionFigures: null,
+        figureDescription:
+          "A series-parallel resistor network across a 12 V battery; R1 and R2 labels printed inside.",
+      },
+      {
+        path: ["10"],
+        questionFigures: [],
+        solutionFigures: [],
+        optionFigures: null,
+        noMatchingFigure: true,
+        // Nothing was found — the model must not describe the figure it
+        // EXPECTED from the question text.
+        figureDescription: "A circuit that was never found.",
+      },
+      {
+        path: ["11"],
+        questionFigures: [nativeBox],
+        solutionFigures: [],
+        optionFigures: null,
+        // Stage-2 override: needsFigure=false drops the boxes AND any
+        // description — no figure content attaches at all.
+        needsFigure: false,
+        noMatchingFigure: false,
+        figureDescription: "A diagram for a question that needs none.",
+      },
+    ]);
+
+    const merged = mergeStage1AndStage2(s1, s2);
+    expect(merged.entities[0].figureDescription).toBe(
+      "A series-parallel resistor network across a 12 V battery; R1 and R2 labels printed inside.",
+    );
+    expect(merged.entities[1].figureDescription).toBeUndefined();
+    expect(merged.entities[2].figureDescription).toBeUndefined();
   });
 });
 
@@ -668,7 +943,7 @@ describe("v3 two-stage OCR: page-boundary fragments", () => {
           passage: null,
           question: {
             text: "...continued.",
-            hasFigure: true,
+            needsFigure: true,
             marks: null,
             subject: null,
             isStandalone: false,
@@ -685,7 +960,7 @@ describe("v3 two-stage OCR: page-boundary fragments", () => {
     });
 
     expect(parsed.startState.refPath).toBeNull();
-    expect(parsed.startState.obj?.question?.hasFigure).toBe(true);
+    expect(parsed.startState.obj?.question?.text).toBe("...continued.");
     expect(parsed.endState.refPath).toBeNull();
   });
 
@@ -714,7 +989,7 @@ describe("v3 two-stage OCR: page-boundary fragments", () => {
     expect(result.parsedStructuredData!.endState.refPath).toBeNull();
   });
 
-  it("keys fragment figure targets by refPath or the synthetic slot", () => {
+  it("keys fragment entities by refPath or the synthetic slot", () => {
     const parsed = stage1({
       pageNo: 1,
       isRelevant: true,
@@ -725,7 +1000,7 @@ describe("v3 two-stage OCR: page-boundary fragments", () => {
           question: null,
           solution: null,
           options: {
-            A: { text: "alpha", hasFigure: true },
+            A: { text: "alpha" },
             B: null,
             C: null,
             D: null,
@@ -743,7 +1018,6 @@ describe("v3 two-stage OCR: page-boundary fragments", () => {
           passage: null,
           question: {
             text: "Question thirty.",
-            hasFigure: true,
             marks: null,
             subject: null,
             isStandalone: true,
@@ -755,19 +1029,9 @@ describe("v3 two-stage OCR: page-boundary fragments", () => {
       ],
     });
 
-    expect(collectFigureTargets(parsed)).toEqual([
-      {
-        path: ["30"],
-        needs: { question: true, solution: false, options: [] },
-        questionText: "Question thirty.",
-        optionTexts: undefined,
-      },
-      {
-        path: ["@start"],
-        needs: { question: false, solution: false, options: ["A"] },
-        questionText: undefined,
-        optionTexts: { A: "alpha" },
-      },
+    expect(collectStage2Entities(parsed)).toEqual([
+      { path: ["@start"], optionTexts: { A: "alpha" } },
+      { path: ["30"], questionText: "Question thirty." },
     ]);
   });
 
@@ -782,7 +1046,7 @@ describe("v3 two-stage OCR: page-boundary fragments", () => {
           question: null,
           solution: null,
           options: {
-            A: { text: "alpha", hasFigure: true },
+            A: { text: "alpha", needsFigure: true },
             B: null,
             C: null,
             D: null,
@@ -800,7 +1064,7 @@ describe("v3 two-stage OCR: page-boundary fragments", () => {
           passage: null,
           question: {
             text: "Question thirty.",
-            hasFigure: true,
+            needsFigure: true,
             marks: null,
             subject: null,
             isStandalone: true,
@@ -829,14 +1093,14 @@ describe("v3 two-stage OCR: page-boundary fragments", () => {
     const merged = mergeStage1AndStage2(s1, s2);
     expect(merged.startState.refPath).toBeNull();
     expect(merged.startState.obj?.options?.A?.figure).toEqual(unitBox);
-    expect(merged.startState.obj?.figureResolved).toBe(true);
+    expect(merged.startState.obj?.figureNotFound).toBe(false);
     expect(merged.endState.refPath).toEqual(["30"]);
     // The bottom entity's figure lives under its path in entities.
     expect(merged.entities[0].path).toEqual(["30"]);
     expect(merged.entities[0].question?.figures).toEqual([unitBox]);
   });
 
-  it("degrades a fragment whose requested box went missing (figureResolved=false)", () => {
+  it("degrades a fragment whose requested box went missing (figureNotFound=true)", () => {
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
@@ -846,7 +1110,7 @@ describe("v3 two-stage OCR: page-boundary fragments", () => {
           passage: null,
           question: {
             text: "Fragment stem.",
-            hasFigure: true,
+            needsFigure: true,
             marks: null,
             subject: null,
             isStandalone: true,
@@ -866,11 +1130,48 @@ describe("v3 two-stage OCR: page-boundary fragments", () => {
         questionFigures: [],
         solutionFigures: [],
         optionFigures: null,
+        needsFigure: true,
       },
     ]);
 
     const merged = mergeStage1AndStage2(s1, s2);
     expect(merged.startState.obj?.question?.figures).toEqual([]);
-    expect(merged.startState.obj?.figureResolved).toBe(false);
+    expect(merged.startState.obj?.figureNotFound).toBe(true);
+  });
+});
+
+describe("v3 two-stage OCR: prompt contracts", () => {
+  it("stage 1 performs no figure analysis", () => {
+    // Stage 1 is figure-blind: no flags, no descriptions, no coordinates.
+    expect(structuredTextExtractionPromptV3).not.toContain("needsFigure");
+    expect(structuredTextExtractionPromptV3).not.toContain("figureDescription");
+    expect(structuredTextExtractionPromptV3).toContain(
+      "## NEEDSFIGURE \u2014 NOT your job",
+    );
+  });
+
+  it("stage 2 receives every entity and owns the figure decision", () => {
+    const prompt = buildStage2BoundingBoxPrompt(7, [
+      { path: ["4", "ii"], questionText: "From the given circuit, find x." },
+      {
+        path: ["5"],
+        questionText: "A car accelerates uniformly.",
+        optionTexts: { A: "80 m", B: "160 m" },
+      },
+      { path: null, solutionText: "...continued solution." },
+    ]);
+
+    // Every entity is listed with its echoed path and transcribed text.
+    expect(prompt).toContain("page 7");
+    expect(prompt).toContain("4 \u203a ii");
+    expect(prompt).toContain('question text: "From the given circuit, find x."');
+    expect(prompt).toContain('option A text: "80 m"');
+    expect(prompt).toContain("(unlabeled continuation entity)");
+    expect(prompt).toContain('solution text: "...continued solution."');
+    // The full decision is delegated to stage 2.
+    expect(prompt).toContain("Stage 1 made NO figure judgement");
+    expect(prompt).toContain("Emit ONE item for EVERY entity");
+    // Path echo binds boxes to the owning entity, not the printed neighbour.
+    expect(prompt).toContain("ECHO the path of the entity THE FIGURE BELONGS TO");
   });
 });

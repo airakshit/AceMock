@@ -1,7 +1,7 @@
 /**
  * V3 extract-questions types — PATH-BASED resolved questions.
  */
-import type { QuestionOption } from "@/features/questions/types";
+import type { QuestionOptionData } from "@/features/questions/types";
 import type { QuestionFailureReason } from "@/db/schemas/questions/questions";
 import type { BoundingBox, SuperEntity } from "../ocr-page/super-schema";
 
@@ -21,6 +21,12 @@ export interface ResolvedQuestion {
   label: string;
   /** Canonical join key (also used to key figures and answer rows). */
   pathKey: string;
+  /**
+   * Domain segment the question's numbering stream belongs to (content-rift
+   * scoping, internal — not persisted). Same printed path in two segments
+   * is two unrelated questions.
+   */
+  domainId?: number;
   /** Section-scoped record key of the stitching origin (for rewrite jobs & debugging). */
   recordKey?: string;
   question: string;
@@ -30,8 +36,9 @@ export interface ResolvedQuestion {
    * whether to join the parent stem into subquestion text.
    */
   isStandalone: boolean;
-  options: QuestionOption[];
-  correctOption: string;
+  options: QuestionOptionData[];
+  /** Null when no printed key / cross-checked answer exists — never defaulted. */
+  correctOption: string | null;
   marks: number;
   subject?: string;
   /** Bounding boxes of each separate diagram in the question stem. */
@@ -50,21 +57,19 @@ export interface ResolvedQuestion {
   /** Standalone printed answer (subjective / value-based questions). */
   answerValue?: string | null;
   /**
-   * False when stage 1 reported a figure for this question (stem, solution,
-   * or an option) but stage 2 could not localize it. True when every
-   * requested figure was resolved — or nothing was requested.
-   */
-  figureResolved: boolean;
-  /**
-   * True when stage 2 read the question text/options and explicitly found
-   * no diagram matching this entity on the page.
+   * True when stage 2 found no diagram for a figure this question requested
+   * (stem, solution, or an option) — either a confident "no matching
+   * diagram" read or missing boxes. Maps to the `figure_unresolved` failure
+   * reason; false/absent when every requested figure was resolved or stage
+   * 2 re-judged needsFigure=false.
    */
   figureNotFound?: boolean;
   /**
    * All failure codes accumulated for this row — readiness gaps
    * ("missing question", "missing option", "missing solution",
-   * "missing answer key") plus figure codes ("figure_not_found",
-   * "figure_unresolved"). Persisted into the `not_ready_reason` array column.
+   * "missing answer key") plus at most one figure code
+   * ("figure_unresolved"). Persisted into the `not_ready_reason` array
+   * column.
    */
   failureReasons?: QuestionFailureReason[];
   diagram_url?: string | null;
@@ -103,6 +108,12 @@ export interface StandaloneRewriteJob {
   ownSolutionText?: string;
   /** Ancestor directive/stem content (top-down), stems only — no figures. */
   parentStem?: string;
+  /**
+   * Stage-1 descriptions of the figures this fragment and its ancestors
+   * carry (what each figure depicts / the data it supplies). The rewriter
+   * uses these instead of the parent images, which are never sent.
+   */
+  figureDescriptions: string[];
   /**
    * `[[FIG:<path>]]` annotation tokens covering this record's and its
    * ancestors' figures. Figures themselves are never sent to the LLM.

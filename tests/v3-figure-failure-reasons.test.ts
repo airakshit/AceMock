@@ -33,21 +33,16 @@ describe("failure reasons: pipeline <-> db enum sync", () => {
       "missing solution",
       "missing answer key",
     ]);
-    expect(buildFailureReasons([], "figure_not_found")).toEqual(["figure_not_found"]);
+    expect(buildFailureReasons([], "figure_unresolved")).toEqual(["figure_unresolved"]);
   });
 
-  it("derivation precedence: figure_not_found wins over a missing box", () => {
+  it("derivation: figureNotFound true -> figure_unresolved", () => {
     expect(
-      deriveFigureFailureReason({ figureResolved: false, figureNotFound: true }),
-    ).toBe("figure_not_found");
-    expect(
-      deriveFigureFailureReason({ figureResolved: false, figureNotFound: undefined }),
+      deriveFigureFailureReason({ figureNotFound: true }),
     ).toBe("figure_unresolved");
-    expect(
-      deriveFigureFailureReason({ figureResolved: true, figureNotFound: false }),
-    ).toBeNull();
-    expect(
-      deriveFigureFailureReason({ figureResolved: undefined, figureNotFound: undefined }),
-    ).toBeNull();
+    // Stage 2 judged the entity needs no figure: no issue.
+    expect(deriveFigureFailureReason({ figureNotFound: false })).toBeNull();
+    // No figure verdict at all — no reason.
+    expect(deriveFigureFailureReason({ figureNotFound: undefined })).toBeNull();
   });
 });

@@ -1,8 +1,9 @@
 ﻿/**
  * V3 OCR parsing utilities — PATH-BASED two-stage flow.
  *
- * Stage 1 (partial-schemas pageSchema): text/LaTeX + hasFigure flags per entity.
- * Stage 2 (partial-schemas stage2RootSchema): bounding boxes keyed by path.
+ * Stage 1 (partial-schemas pageSchema): text/LaTeX only — no figure judgement.
+ * Stage 2 (partial-schemas stage2RootSchema): figure analysis + bounding
+ * boxes keyed by path.
  * mergeStage1AndStage2 produces the ./super-schema shape (0-1 fraction
  * boxes), which is exactly what downstream stitching consumes.
  */
@@ -300,7 +301,7 @@ function normalizePartialEntity(raw: unknown): unknown {
 
 /**
  * Parses stage-1 raw LLM response against the v3 partial page schema
- * (path text/LaTeX extraction + hasFigure flags, no bounding boxes).
+ * (path text/LaTeX extraction only, no figure flags, no bounding boxes).
  */
 export function parsePartialStructuredOCR(
   rawText: string | null,
@@ -579,182 +580,146 @@ function repairStage2ItemScale(item: Stage2Item): void {
 }
 
 /**
- * Describes a figure target per ENTITY for stage 2. One entry per entity
- * (path) that reported hasFigure=true. `path: null` = the unlabeled
- * continuation entity; ambiguity when several such entities exist must be
- * resolved BEFORE stage 2 (see resolveUnlabeledTargets).
+ * One entity stage 2 must analyse. Stage 1 makes NO figure judgement, so
+ * every entity carrying transcribable content is sent: stage 2 decides
+ * whether each one requires a figure, resolves ambiguity, and assigns the
+ * page's diagrams to the correct entity/part.
+ *
+ * `path: null` is the unlabeled continuation entity. At most one such entity
+ * can be addressed (a null stage-2 item binds to exactly one entity), so
+ * extra pathless content entities are dropped with a warning — stage 2
+ * slip-ups must never fail the page.
  */
-export interface FigureTarget {
+export interface Stage2Entity {
   /** Verbatim printed path, or null for the unlabeled continuation entity. */
   path: string[] | null;
-  needs: {
-    question: boolean;
-    solution: boolean;
-    options: Array<"A" | "B" | "C" | "D">;
-  };
-  /** Stage-1 question stem text, when printed — helps stage 2 match diagrams to content. */
+  /** Stage-1 question stem text, when printed — stage 2 analyses figure need from it. */
   questionText?: string;
-  /** Stage-1 text of each REQUESTED option, keyed by option letter. */
+  /** Stage-1 solution body text, when printed — judged independently of the question. */
+  solutionText?: string;
+  /** Stage-1 printed text of each option, keyed by option letter. */
   optionTexts?: Partial<Record<"A" | "B" | "C" | "D", string>>;
 }
 
-/**
- * Figure needs derived from one content holder (entity or fragment):
- * which of its parts flagged hasFigure=true, plus the transcribed texts
- * stage 2 needs for context.
- */
-function figureNeedsOf(holder: {
-  question?: { hasFigure?: boolean; text?: string | null } | null;
-  solution?: { hasFigure?: boolean; text?: string | null } | null;
-  options?: Record<string, { hasFigure?: boolean; text?: string | null }> | null;
-}): {
-  needs: FigureTarget["needs"];
-  questionText: string | undefined;
-  optionTexts: Partial<Record<"A" | "B" | "C" | "D", string>>;
-} {
-  const needs: FigureTarget["needs"] = {
-    question: false,
-    solution: false,
-    options: [],
-  };
-  if (holder.question?.hasFigure) needs.question = true;
-  if (holder.solution?.hasFigure) needs.solution = true;
-  if (holder.options) {
-    for (const key of ["A", "B", "C", "D"] as const) {
-      if (holder.options[key]?.hasFigure) needs.options.push(key);
-    }
-  }
+type ContentHolder = {
+  question?: { text?: string | null } | null;
+  solution?: { text?: string | null } | null;
+  options?: Record<string, { text?: string | null } | null> | null;
+};
 
-  // Stage-2 context: the model matches diagrams against what the entity
-  // actually says, so thread the transcribed text along (requested parts
-  // only — but options keep their text even when only some are flagged,
-  // since the texts together describe the question).
+/**
+ * Builds a stage-2 entity from one content holder, or null when the holder
+ * carries nothing worth analysing.
+ *
+ * A present question/options block is ALWAYS kept — even with empty text —
+ * because a block that prints no words is very likely a figure-only block
+ * and stage 2 must be told it exists so it can find its diagram. A solution
+ * block is kept only when it prints text; a bare answer-row solution
+ * (answerValue only) never needs a figure.
+ */
+function stage2EntityFrom(
+  path: string[] | null,
+  holder: ContentHolder,
+): Stage2Entity | null {
+  const hasQuestionBlock = holder.question != null;
+  const hasOptionsBlock = holder.options != null;
+  const solutionText = holder.solution?.text?.trim() || undefined;
+  if (!hasQuestionBlock && !hasOptionsBlock && !solutionText) return null;
+
   const questionText = holder.question?.text?.trim() || undefined;
   const optionTexts: Partial<Record<"A" | "B" | "C" | "D", string>> = {};
-  for (const key of needs.options) {
+  for (const key of ["A", "B", "C", "D"] as const) {
     const text = holder.options?.[key]?.text?.trim();
     if (text) optionTexts[key] = text;
   }
-  return { needs, questionText, optionTexts };
-}
 
-/** Merges one holder's figure needs into an existing target entry. */
-function mergeIntoTarget(
-  existing: FigureTarget,
-  needs: FigureTarget["needs"],
-  questionText: string | undefined,
-  optionTexts: Partial<Record<"A" | "B" | "C" | "D", string>>,
-): void {
-  existing.needs.question ||= needs.question;
-  existing.needs.solution ||= needs.solution;
-  for (const option of needs.options) {
-    if (!existing.needs.options.includes(option)) {
-      existing.needs.options.push(option);
-    }
-  }
-  existing.questionText ??= questionText;
-  existing.optionTexts = { ...optionTexts, ...existing.optionTexts };
-}
-
-function targetFrom(
-  path: string[] | null,
-  needs: FigureTarget["needs"],
-  questionText: string | undefined,
-  optionTexts: Partial<Record<"A" | "B" | "C" | "D", string>>,
-): FigureTarget {
   return {
     path,
-    needs,
     questionText,
-    optionTexts:
-      Object.keys(optionTexts).length > 0 ? optionTexts : undefined,
+    solutionText,
+    optionTexts: Object.keys(optionTexts).length > 0 ? optionTexts : undefined,
   };
 }
 
+/** Merges two stage-2 entities that share one printed path. */
+function mergeStage2Entity(
+  existing: Stage2Entity,
+  incoming: Stage2Entity,
+): void {
+  if (incoming.questionText) {
+    existing.questionText = existing.questionText
+      ? `${existing.questionText}\n${incoming.questionText}`
+      : incoming.questionText;
+  }
+  if (incoming.solutionText) {
+    existing.solutionText = existing.solutionText
+      ? `${existing.solutionText}\n${incoming.solutionText}`
+      : incoming.solutionText;
+  }
+  existing.optionTexts = { ...incoming.optionTexts, ...existing.optionTexts };
+  if (Object.keys(existing.optionTexts).length === 0) {
+    existing.optionTexts = undefined;
+  }
+}
+
 /**
- * Collects the per-entity figure targets stage 2 must locate, derived from
- * a stage-1 result. Entities without a printed path all share the one
- * unlabeled slot ("[]") — more than ONE such entity with figures cannot be
- * disambiguated by stage 2, so that situation is a hard OcrMergeError.
- *
- * Page-boundary fragments are addressed by their OWN key: the fragment's
- * refPath when printed, otherwise the synthetic page-top/page-bottom slot
- * ("@start" / "@end") — at most one fragment per boundary is guaranteed by
- * the schema, so the slots are unambiguous.
+ * Collects EVERY entity stage 2 must analyse, derived from a stage-1 result.
+ * The page-top continuation fragment comes first (addressed by its refPath,
+ * or the synthetic "@start" slot), followed by the page's entities in
+ * printed order. Entities sharing a printed path are merged into one entry.
  */
-export function collectFigureTargets(
+export function collectStage2Entities(
   stage1: PartialPageParseResult,
-): FigureTarget[] {
-  const UNLABELED = "[]";
-  const byKey = new Map<string, FigureTarget>();
-  let unlabeledEntityCount = 0;
+): Stage2Entity[] {
+  const byKey = new Map<string, Stage2Entity>();
+  const order: string[] = [];
+  let unlabeledSeen = false;
 
-  for (const entity of stage1.entities) {
-    const { needs, questionText, optionTexts } = figureNeedsOf(entity);
-    const anyNeeded =
-      needs.question || needs.solution || needs.options.length > 0;
-    if (!anyNeeded) continue;
+  const push = (path: string[] | null, holder: ContentHolder): void => {
+    const entity = stage2EntityFrom(path, holder);
+    if (!entity) return;
 
-    const key = pathKey(entity.path);
-    if (key === UNLABELED) unlabeledEntityCount += 1;
+    const key = pathKey(path);
+    if (key === "[]") {
+      if (unlabeledSeen) {
+        console.warn(
+          "[v3-ocr] Multiple unlabeled (continuation) entities carry content; stage 2 can address only the first, dropping the rest.",
+        );
+        return;
+      }
+      unlabeledSeen = true;
+    }
 
     const existing = byKey.get(key);
     if (existing) {
-      // Content printed together on one entity — merge needs.
-      mergeIntoTarget(existing, needs, questionText, optionTexts);
+      mergeStage2Entity(existing, entity);
     } else {
-      byKey.set(
-        key,
-        targetFrom(key === UNLABELED ? null : (entity.path ?? null), needs, questionText, optionTexts),
-      );
+      byKey.set(key, entity);
+      order.push(key);
     }
-  }
-
-  // Two DIFFERENT unlabeled figure-bearing entities cannot be addressed —
-  // surface the ambiguity to the caller rather than emitting one merged
-  // target that stage 2 could never disambiguate.
-  if (unlabeledEntityCount > 1) {
-    throw new OcrMergeError(
-      `Stage-1 reported ${unlabeledEntityCount} unlabeled (continuation) entities with figures; stage 2 cannot disambiguate them.`,
-    );
-  }
+  };
 
   // Page-boundary fragment: keyed by refPath when printed, otherwise by the
-  // synthetic "@start" slot. There is no endState fragment - the bottom
+  // synthetic "@start" slot. There is no endState fragment — the bottom
   // entity's figures live under its own path in `entities`.
   const startFragment = stage1.startState?.obj;
   if (startFragment) {
-    const state = stage1.startState;
-    const { needs, questionText, optionTexts } = figureNeedsOf(startFragment);
-    const anyNeeded =
-      needs.question || needs.solution || needs.options.length > 0;
-    if (anyNeeded) {
-      const key = state.refPath?.length
-        ? pathKey(state.refPath)
-        : pathKey([START_FRAGMENT_SLOT]);
-      const existing = byKey.get(key);
-      if (existing) {
-        mergeIntoTarget(existing, needs, questionText, optionTexts);
-      } else {
-        byKey.set(
-          key,
-          targetFrom(
-            state.refPath?.length ? state.refPath : [START_FRAGMENT_SLOT],
-            needs,
-            questionText,
-            optionTexts,
-          ),
-        );
-      }
-    }
+    const refPath = stage1.startState.refPath;
+    push(refPath?.length ? refPath : [START_FRAGMENT_SLOT], startFragment);
   }
 
-  return [...byKey.values()];
+  for (const entity of stage1.entities) {
+    push(entity.path ?? null, entity);
+  }
+
+  return order.map((key) => byKey.get(key)!);
 }
 
-/** True when any entity on the page reports hasFigure=true. */
-export function pageHasFigures(stage1: PartialPageParseResult): boolean {
-  return collectFigureTargets(stage1).length > 0;
+/** True when the page has at least one entity stage 2 must analyse. */
+export function pageHasAnalyzableEntities(
+  stage1: PartialPageParseResult,
+): boolean {
+  return collectStage2Entities(stage1).length > 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -798,27 +763,31 @@ function toBoundingBoxes(
 }
 
 /**
- * Merges stage-1 text extraction with stage-2 bounding box extraction into
- * the super-schema shape.
+ * Merges stage-1 text extraction with stage-2 figure analysis into the
+ * super-schema shape.
  *
- * MERGE RULES (stage-2 slip-ups are tolerated with warnings; they must never
- * fail the page, only degrade figure resolution):
- *  1. Duplicate path in stage-2 items â†’ OcrMergeError (one item per target is
+ * Stage 1 is figure-blind; stage 2 owns every figure decision. MERGE RULES
+ * (stage-2 slip-ups are tolerated with warnings; they must never fail the
+ * page, only degrade figure resolution):
+ *  1. Duplicate path in stage-2 items → OcrMergeError (one item per entity is
  *     the binding contract; duplicates are ambiguous, not lossy)
- *  2. Stage-2 item whose path was NOT requested by stage 1 (hasFigure=true
- *     somewhere on that path) â†’ WARN + ignore the whole item; its boxes are
- *     treated as hallucinations and dropped
- *  3. Stage-1 hasFigure=true but stage-2 emitted no boxes for that part
- *     (question/solution/option) → WARN + keep the text-only content
- *  4. Stage-2 reports figures for a part stage 1 did NOT flag â†’ WARN + ignore
- *     those figures
- *  5. Stage-1 entities WITHOUT path (continuation) map to the single
- *     unlabeled stage-2 item; >1 figure-bearing unlabeled entity is already
- *     rejected earlier (collectFigureTargets)
+ *  2. Stage-2 item whose path is not in the analysed inventory (see
+ *     collectStage2Entities) → WARN + ignore the whole item; its boxes are
+ *     hallucinations
+ *  3. Stage-2 needsFigure=false → the entity needs no figure: any boxes it
+ *     still reported are contradictory and dropped, no failure is recorded
+ *  4. Stage-2 noMatchingFigure=true → a figure was required but none on this
+ *     page matches: boxes (if any) are dropped and `figureNotFound` is set
+ *  5. Stage-2 needsFigure=true with no boxes → `figureNotFound` (the
+ *     `figure_unresolved` failure reason downstream)
+ *  6. Multiple pathless content entities: only the first can be addressed by
+ *     the single null stage-2 item (collectStage2Entities keeps the first)
  *
- * Every requested figure part is tracked per path; when any of them stays
- * unbox-ed the merged entity is marked `figureResolved: false` so the
- * question can be flagged downstream in the questions table.
+ * `figureDescription` is carried only when a figure was actually found and
+ * kept (≥1 box, no needsFigure=false/noMatchingFigure): stage 2 is the only
+ * stage that SEES the figure, so its description is the figure's durable
+ * record downstream (figures are never re-sent; the standalone rewrite pass
+ * reads this text instead).
  *
  * Boxes arrive as 0-1 fractions (native rescale already applied in the
  * stage-2 parser) — nothing is rescaled here.
@@ -827,79 +796,11 @@ export function mergeStage1AndStage2(
   stage1: PartialPageParseResult,
   stage2: Stage2BoundingBoxResult,
 ): StructuredPageParseResult {
-  // Aggregate the figure parts each path requests (stage-1 hasFigure flags).
-  // Two entities may share one printed path key (content printed together);
-  // their requests union into one target.
-  const figureNeeds = new Map<
-    string,
-    {
-      question: boolean;
-      solution: boolean;
-      options: Set<"A" | "B" | "C" | "D">;
-    }
-  >();
-  for (const entity of stage1.entities) {
-    const needs = {
-      question: !!entity.question?.hasFigure,
-      solution: !!entity.solution?.hasFigure,
-      options: new Set<"A" | "B" | "C" | "D">(),
-    };
-    if (entity.options) {
-      for (const key of ["A", "B", "C", "D"] as const) {
-        if (entity.options[key]?.hasFigure) needs.options.add(key);
-      }
-    }
-    if (!needs.question && !needs.solution && needs.options.size === 0) {
-      continue;
-    }
-
-    const key = pathKey(entity.path);
-    const existing = figureNeeds.get(key);
-    if (existing) {
-      existing.question ||= needs.question;
-      existing.solution ||= needs.solution;
-      for (const option of needs.options) existing.options.add(option);
-    } else {
-      figureNeeds.set(key, needs);
-    }
-  }
-
-  // Page-boundary fragment requests figures under its OWN key: the
-  // fragment's refPath when printed, otherwise the synthetic "@start" slot.
-  // A key shared with an entity unions its needs (one stage-2 item covers
-  // both). There is no endState fragment - the bottom entity's figures live
-  // under its own path in `entities`.
-  const fragmentKeys = new Map<"startState", string>();
-  const startFragment = stage1.startState?.obj;
-  if (startFragment) {
-    const state = stage1.startState;
-    const key = state.refPath?.length
-      ? pathKey(state.refPath)
-      : pathKey([START_FRAGMENT_SLOT]);
-    const needs = {
-      question: !!startFragment.question?.hasFigure,
-      solution: !!startFragment.solution?.hasFigure,
-      options: new Set<"A" | "B" | "C" | "D">(),
-    };
-    if (startFragment.options) {
-      for (const optionKey of ["A", "B", "C", "D"] as const) {
-        if (startFragment.options[optionKey]?.hasFigure) {
-          needs.options.add(optionKey);
-        }
-      }
-    }
-    if (needs.question || needs.solution || needs.options.size > 0) {
-      const existing = figureNeeds.get(key);
-      if (existing) {
-        existing.question ||= needs.question;
-        existing.solution ||= needs.solution;
-        for (const option of needs.options) existing.options.add(option);
-      } else {
-        figureNeeds.set(key, needs);
-      }
-    }
-    fragmentKeys.set("startState", key);
-  }
+  // Every path stage 2 was asked to analyse. An item for any other path is a
+  // hallucination and is dropped whole.
+  const analyzedKeys = new Set(
+    collectStage2Entities(stage1).map((entity) => pathKey(entity.path)),
+  );
 
   const stage2Map = new Map<string, Stage2Item>();
   for (const item of stage2.items ?? []) {
@@ -909,13 +810,11 @@ export function mergeStage1AndStage2(
         `Duplicate stage-2 entry for path ${key === "[]" ? "<unlabeled>" : JSON.stringify(item.path ?? [])}.`,
       );
     }
-    // Rule 2: unrequested stage-2 items are hallucinations — ignore the
-    // whole item (all of its boxes), warn, and keep going.
-    if (!figureNeeds.has(key)) {
+    if (!analyzedKeys.has(key)) {
       console.warn(
         `[v3-ocr] Stage-2 reported bounding boxes for ${
           key === "[]" ? "the unlabeled continuation entity" : `path ${JSON.stringify(item.path ?? [])}`
-        } which stage 1 did not request figures for; ignoring that item.` +
+        } which was not in the analysed inventory; ignoring that item.` +
           ` Stage-2 item: ${JSON.stringify(item)}`,
       );
       continue;
@@ -923,56 +822,71 @@ export function mergeStage1AndStage2(
     stage2Map.set(key, item);
   }
 
-  // Per-path figure resolution: true only when every requested part got at
-  // least one bounding box from stage 2.
-  const figureResolvedByKey = new Map<string, boolean>();
-  /** Per-path "stage 2 read the text and found no matching diagram". */
+  // Per-path figure resolution + description. Stage 2 is the only stage that
+  // SEES the figure, so its description is the durable record of what the
+  // localized diagram depicts — but only when a figure was actually FOUND
+  // and kept (≥1 box, no needsFigure=false, no noMatchingFigure).
+  const figureDescriptionByKey = new Map<string, string>();
   const figureNotFoundByKey = new Map<string, boolean>();
-  for (const [key, needs] of figureNeeds) {
-    const item = stage2Map.get(key);
-    const missingParts: string[] = [];
-    if (needs.question && !item?.questionFigures?.length) {
-      missingParts.push("question");
-    }
-    if (needs.solution && !item?.solutionFigures?.length) {
-      missingParts.push("solution");
-    }
-    for (const optionKey of needs.options) {
-      if (!item?.optionFigures?.[optionKey]) {
-        missingParts.push(`option ${optionKey}`);
+  for (const [key, item] of stage2Map) {
+    const describe =
+      key === "[]" ? "the unlabeled continuation entity" : `path ${key}`;
+    const keptBoxes =
+      (item.questionFigures?.length ?? 0) > 0 ||
+      (item.solutionFigures?.length ?? 0) > 0 ||
+      Object.values(item.optionFigures ?? {}).some(Boolean);
+
+    // needsFigure=false → the entity needs no figure; any boxes are
+    // contradictory output and are dropped (no failure recorded).
+    // noMatchingFigure=true → a figure was required but none matched; any
+    // boxes are untrustworthy and dropped, and the failure is recorded.
+    if (item.needsFigure === false || item.noMatchingFigure === true) {
+      if (keptBoxes) {
+        console.warn(
+          `[v3-ocr] Stage-2 reported ${
+            item.needsFigure === false ? "needsFigure=false" : "noMatchingFigure=true"
+          } for ${describe} but still emitted boxes; ignoring them.`,
+        );
       }
+      item.questionFigures = [];
+      item.solutionFigures = [];
+      item.optionFigures = {
+        A: undefined,
+        B: undefined,
+        C: undefined,
+        D: undefined,
+      };
+      item.figureDescription = undefined;
+      figureNotFoundByKey.set(key, item.needsFigure === false ? false : true);
+      continue;
     }
 
-    // Stage-2 may explicitly say it READ the entity's question/option text
-    // and could not find any matching diagram — a confident negative, not a
-    // missing box. Track it separately as `figureNotFound` and treat it as
-    // unresolved overall.
-    figureNotFoundByKey.set(key, item?.noMatchingFigure === true);
+    if (keptBoxes) {
+      figureNotFoundByKey.set(key, false);
+      const description = item.figureDescription?.trim();
+      if (description) figureDescriptionByKey.set(key, description);
+      continue;
+    }
 
-    figureResolvedByKey.set(
-      key,
-      missingParts.length === 0 && !item?.noMatchingFigure,
-    );
-    if (missingParts.length > 0) {
+    // needsFigure=true with no boxes: the required figure was not resolved.
+    // needsFigure absent with no boxes: stage 2 gave no verdict at all — leave
+    // the entity's figure state unknown rather than inventing a failure.
+    if (item.needsFigure === true) {
+      figureNotFoundByKey.set(key, true);
       console.warn(
-        `[v3-ocr] Stage-2 resolved no diagram for requested ${missingParts.join(", ")} at ${
-          key === "[]" ? "the unlabeled continuation entity" : `path ${key}`
-        }; marking figureResolved=false there.`,
+        `[v3-ocr] Stage-2 judged needsFigure=true for ${describe} but resolved no diagram; marking figureNotFound=true there.`,
       );
     }
   }
 
-  const requestedKeys = new Set(stage2Map.keys());
   let unlabeledStage1Consumed = false;
 
   const takeStage2 = (entity: PartialEntity): Stage2Item | undefined => {
     const key = pathKey(entity.path);
     if (key === "[]") {
-      if (unlabeledStage1Consumed && requestedKeys.has("[]")) {
-        throw new OcrMergeError(
-          "Multiple unlabeled (continuation) entities with figures in stage 1; stage 2 cannot disambiguate.",
-        );
-      }
+      // Only the FIRST pathless entity was sent to stage 2 (see
+      // collectStage2Entities); later ones must not inherit its boxes.
+      if (unlabeledStage1Consumed) return undefined;
       unlabeledStage1Consumed = true;
     }
     return stage2Map.get(key);
@@ -1008,57 +922,16 @@ export function mergeStage1AndStage2(
       return undefined;
     }
 
-    if (content.hasFigure) {
-      const stage2Figures =
-        field === "question"
-          ? stage2Item?.questionFigures
-          : stage2Item?.solutionFigures;
-      if (!stage2Figures?.length) {
-        // Stage-2 failed to localize a figure stage 1 confirmed — degrade
-        // gracefully (text-only content); the entity carries
-        // figureResolved=false instead of failing the page.
-        console.warn(
-          `[v3-ocr] ${field}.hasFigure=true for ${describe ?? describeEntityPath(
-            entityPath,
-          )} but stage 2 emitted no ${field}Figures; keeping text-only content.`,
-        );
-        return {
-          text: content.text,
-          figures: [],
-          marks: content.marks,
-          subject: content.subject,
-          isStandalone: content.isStandalone,
-          answerValue: content.answerValue,
-        };
-      }
-      return {
-        text: content.text,
-        figures: toBoundingBoxes(stage2Figures),
-        marks: content.marks,
-        subject: content.subject,
-        isStandalone: content.isStandalone,
-        answerValue: content.answerValue,
-      };
-    }
-
-    // content.hasFigure === false but stage-2 reports figures â†’ model
-    // hallucination; ignore the figures, keep text-only content.
+    // Stage 2 already cleared contradictory output (needsFigure=false /
+    // noMatchingFigure=true), so any remaining boxes are the accepted ones.
     const stage2Figures =
       field === "question"
         ? stage2Item?.questionFigures
         : stage2Item?.solutionFigures;
-    if (stage2Figures?.length) {
-      console.warn(
-        `[v3-ocr] Stage-2 reported ${field} figures for ${describe ?? describeEntityPath(
-          entityPath,
-        )} but stage 1 marked ${field}.hasFigure=false; ignoring those figures.` +
-          ` Stage-2 figures: ${JSON.stringify(stage2Figures)}`,
-      );
-    }
 
     return {
       text: content.text,
-      figures: [],
+      figures: toBoundingBoxes(stage2Figures),
       marks: content.marks,
       subject: content.subject,
       isStandalone: content.isStandalone,
@@ -1107,33 +980,11 @@ export function mergeStage1AndStage2(
         }
         continue;
       }
-      if (option.hasFigure) {
-        const stage2Figure = stage2Item?.optionFigures?.[key];
-        if (!stage2Figure) {
-          // Stage-2 failed to localize a figure stage 1 confirmed — degrade
-          // gracefully (text-only option); the entity carries
-          // figureResolved=false instead of failing the page.
-          console.warn(
-            `[v3-ocr] Option ${key}.hasFigure=true for ${describe ?? describeEntityPath(entityPath)} but stage 2 emitted no optionFigures.${key}; keeping text-only option.`,
-          );
-          mergedOptions[key] = { text: option.text };
-          continue;
-        }
-        const figure = asBoundingBox(stage2Figure);
-        mergedOptions[key] = figure
-          ? { text: option.text, figure }
-          : { text: option.text };
-      } else {
-        // option.hasFigure === false but stage-2 reports a figure â†’ model
-        // hallucination; ignore the figure, keep text-only option.
-        if (stage2Item?.optionFigures?.[key]) {
-          console.warn(
-            `[v3-ocr] Stage-2 reported option ${key} figure but stage 1 marked option ${key}.hasFigure=false; ignoring.` +
-              ` Stage-2 optionFigures: ${JSON.stringify(stage2Item.optionFigures)}`,
-          );
-        }
-        mergedOptions[key] = { text: option.text };
-      }
+      const stage2Figure = stage2Item?.optionFigures?.[key];
+      const figure = stage2Figure ? asBoundingBox(stage2Figure) : null;
+      mergedOptions[key] = figure
+        ? { text: option.text, figure }
+        : { text: option.text };
     }
     return Object.keys(mergedOptions).length > 0 ? mergedOptions : undefined;
   };
@@ -1162,7 +1013,8 @@ export function mergeStage1AndStage2(
       solution,
       options,
       answerKey: entity.answerKey,
-      figureResolved: figureResolvedByKey.get(pathKey(entity.path)) ?? true,
+      figureDescription:
+        figureDescriptionByKey.get(pathKey(entity.path)) ?? undefined,
       figureNotFound: figureNotFoundByKey.get(pathKey(entity.path)) ?? undefined,
     };
   });
@@ -1179,9 +1031,7 @@ export function mergeStage1AndStage2(
     if (!fragment) {
       return { refPath, obj: null };
     }
-    const key =
-      fragmentKeys.get("startState") ??
-      (refPath ? pathKey(refPath) : pathKey([START_FRAGMENT_SLOT]));
+    const key = refPath ? pathKey(refPath) : pathKey([START_FRAGMENT_SLOT]);
     const stage2Item = stage2Map.get(key);
     const describe = refPath
       ? `page-boundary fragment of ${describeEntityPath(refPath)}`
@@ -1211,8 +1061,8 @@ export function mergeStage1AndStage2(
         solution,
         options,
         answerKey: fragment.answerKey,
-        figureResolved: figureResolvedByKey.get(key) ?? true,
-        figureNotFound: figureNotFoundByKey.get(key),
+        figureDescription: figureDescriptionByKey.get(key) ?? undefined,
+        figureNotFound: figureNotFoundByKey.get(key) ?? undefined,
       },
     };
   };

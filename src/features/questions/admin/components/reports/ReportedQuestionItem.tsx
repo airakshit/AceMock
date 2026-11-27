@@ -65,9 +65,9 @@ export function ReportedQuestionItem({
     id: item.questionId,
     subject: (item.subjectSlug || "general").toLowerCase(),
     difficulty: item.difficulty,
-    questionText: item.question,
+    questionText: item.question ?? "",
     options: formattedOptions,
-    correctOption: item.correctOption,
+    correctOption: item.correctOption ?? undefined,
     // The reported answer is the point of the page — always revealed.
     explanation: item.hasSolution ? (item.solution ?? undefined) : undefined,
     marks: item.marks,

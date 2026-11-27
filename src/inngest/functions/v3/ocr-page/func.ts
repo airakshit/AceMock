@@ -9,7 +9,7 @@ import { db } from "@/db";
 import { OcrPageResult } from "./types";
 import { GeminiLLMService, GeminiModels } from "@/services/llm/gemini.service";
 import {
-  collectFigureTargets,
+  collectStage2Entities,
   mergeStage1AndStage2,
   parsePartialStructuredOCR,
   parseStage2BoundingBoxes,
@@ -113,7 +113,7 @@ export const ocrPage = inngest.createFunction(
     );
 
     // ---------------------------------------------------------------------
-    // STAGE 1 — text / LaTeX extraction + hasFigure detection (PATH identity)
+    // STAGE 1 — text / LaTeX extraction + needsFigure detection (PATH identity)
     // ---------------------------------------------------------------------
     const stage1 = await step.run(
       "llm-ocr-stage-1-text",
@@ -236,7 +236,8 @@ export const ocrPage = inngest.createFunction(
     );
 
     // ---------------------------------------------------------------------
-    // STAGE 2 — bounding boxes, only for entities with hasFigure=true.
+    // STAGE 2 — figure analysis + bounding boxes for EVERY page entity.
+    // Stage 1 is figure-blind; stage 2 decides which entities need figures.
     // ---------------------------------------------------------------------
     let mergedData: StructuredPageParseResult | undefined;
 
@@ -244,39 +245,21 @@ export const ocrPage = inngest.createFunction(
       // Inngest types step returns as JsonifyObject — the parse output is
       // genuinely JSON-safe, so a direct widening is safe.
       const stage1Data = stage1.data as PartialPageParseResult;
-      let figureTargets;
-      try {
-        figureTargets = collectFigureTargets(stage1Data);
-      } catch (error) {
-        // Unlabeled-target ambiguity etc. — cannot run stage 2 at all.
-        log.error(
-          "Failed to derive stage-2 figure targets",
-          {
-            message: error instanceof Error ? error.message : String(error),
-          },
-          error,
-        );
-        throw new NonRetriableError(
-          error instanceof Error ? error.message : String(error),
-        );
-      }
+      const stage2Entities = collectStage2Entities(stage1Data);
 
-      if (figureTargets.length === 0) {
-        // No figures on this page — merge with an empty stage-2 result.
+      if (stage2Entities.length === 0) {
+        // Nothing to analyse on this page — merge with an empty stage-2 result.
         mergedData = mergeStage1AndStage2(stage1Data, { items: [] });
       } else {
-        log.info("Stage-2 figure targets derived", {
-          targetCount: figureTargets.length,
-          targets: figureTargets.map((t) => ({
-            path: t.path,
-            needs: t.needs,
-          })),
+        log.info("Stage-2 entity inventory derived", {
+          entityCount: stage2Entities.length,
+          entities: stage2Entities.map((entity) => entity.path),
         });
 
         const stage2Raw = await step.run("llm-ocr-stage-2-bbox", async () => {
           const stage2Prompt = buildStage2BoundingBoxPrompt(
             pageNo,
-            figureTargets,
+            stage2Entities,
           );
           try {
             return await llmService.call(
@@ -284,6 +267,10 @@ export const ocrPage = inngest.createFunction(
               undefined,
               [signedUrl],
               stage2BoundingBoxRootJsonSchema,
+              // Grounding boxes need deliberate label-matching reasoning —
+              // Gemini's OpenAI-compat `reasoning_effort` ("medium" is one of
+              // the endpoint's valid values: none | low | medium | high).
+              { reasoningEffort: "medium" },
             );
           } catch (error) {
             if (error instanceof RateLimitError) {
@@ -307,7 +294,7 @@ export const ocrPage = inngest.createFunction(
         log.debug("Stage-2 raw output received", {
           outputLength: stage2Raw?.length ?? 0,
           outputPreview: stage2Raw?.slice(0, 500),
-          figureTargets: figureTargets.length,
+          entityCount: stage2Entities.length,
         });
 
         const stage2Parsed = parseStage2BoundingBoxes(stage2Raw);

@@ -42,7 +42,7 @@ export class QuestionsRepository {
     Array<{
       id: string;
       marks: number;
-      question: string;
+      question: string | null;
       difficulty: "easy" | "medium" | "hard";
       documentId: string;
       documentTitle: string;
@@ -68,6 +68,7 @@ export class QuestionsRepository {
     return records.map((r) => ({
       id: r.id,
       marks: r.marks,
+      // Null when the page carried no question text — never a placeholder.
       question: r.question,
       difficulty: r.difficulty,
       documentId: r.documentId,
@@ -95,7 +96,6 @@ export class QuestionsRepository {
         hint: data.hint ?? null,
         solution: data.solution ?? null,
         solutionDiagram: data.solutionDiagram ?? null,
-        figureResolved: data.figureResolved ?? true,
         notReadyReason: data.failureReasons ?? [],
         isReady: data.isReady ?? false,
       })
@@ -126,7 +126,6 @@ export class QuestionsRepository {
       hint: item.hint ?? null,
       solution: item.solution ?? null,
       solutionDiagram: item.solutionDiagram ?? null,
-      figureResolved: item.figureResolved ?? true,
       notReadyReason: item.failureReasons ?? [],
       isReady: item.isReady ?? false,
     }));
@@ -336,25 +335,6 @@ export class QuestionsRepository {
       .returning();
 
     return updated;
-  }
-
-  /**
-   * Marks (or re-marks) a question's figure resolution state — false when a
-   * figure the OCR reported for the question stem/solution/options could
-   * never be localized during extraction.
-   */
-  async updateFigureResolved(
-    db: DbExecutor,
-    questionId: string,
-    figureResolved: boolean,
-  ) {
-    const [updated] = await db
-      .update(questions)
-      .set({ figureResolved, updatedAt: new Date() })
-      .where(eq(questions.id, questionId))
-      .returning();
-
-    return updated ?? null;
   }
 
   async updateManyChapterIds(

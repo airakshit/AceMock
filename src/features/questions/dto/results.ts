@@ -90,7 +90,8 @@ export interface GetBookmarkedQuestionsResult {
  */
 export interface GetQuestionSolutionResult {
   questionId: string;
-  correctOption: QuestionOptionKey;
+  /** Null when the question has no printed key / cross-checked answer. */
+  correctOption: QuestionOptionKey | null;
   solution: string | null;
   /** Signed URL for the solution diagram, when one exists. */
   solutionDiagramUrl: string | null;

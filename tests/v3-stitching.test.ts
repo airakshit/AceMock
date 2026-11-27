@@ -62,7 +62,7 @@ function entity(input: Partial<SuperEntity> & { path?: string[] }): SuperEntity 
     solution: input.solution,
     options: input.options,
     answerKey: input.answerKey,
-    figureResolved: input.figureResolved,
+    figureDescription: input.figureDescription,
     figureNotFound: input.figureNotFound,
   };
 }
@@ -353,8 +353,8 @@ describe("v3 stitching: answer rows & options", () => {
     const found = pickQuestions(result);
     expect(found[0].correctOption).toBe("A");
     expect(found[0].options).toEqual([
-      { key: "A", text: "alpha" },
-      { key: "B", text: "beta" },
+      { key: "A", text: "alpha", diagram: null },
+      { key: "B", text: "beta", diagram: null },
     ]);
   });
 
@@ -504,6 +504,50 @@ describe("v3 stitching: sections & marks priority", () => {
     expect(marks.get("2")).toBe(4); // continuesPathFromPrevious -> still in range
     expect(marks.get("3")).toBe(1); // past endPath "2" -> range closed -> fallback
   });
+
+  it("a section starting mid-page stamps its marks only from its startPath question", () => {
+    // The page opens at 56 while Section A is still in range; the new section
+    // printed on this page begins at 60 — questions before 60 keep Section
+    // A's marks, question 60 onward inherits Section B's eachMarks.
+    const result = mergeOcrResults([
+      makePage({
+        pageNo: 1,
+        sections: [
+          {
+            label: "Section A",
+            eachMarks: 1,
+            startPath: ["51"],
+            endPath: ["59"],
+          },
+        ],
+        endState: openEnd(["55"]),
+        entities: [questionEntity(["55"], "Fifth question of section A.")],
+      }),
+      makePage({
+        pageNo: 2,
+        sections: [
+          {
+            label: "Section B",
+            eachMarks: 2,
+            startPath: ["60"],
+            endPath: ["80"],
+          },
+        ],
+        endState: openEnd(["61"]),
+        entities: [
+          questionEntity(["56"], "Still inside section A."),
+          questionEntity(["60"], "First question of section B."),
+          questionEntity(["61"], "Second question of section B."),
+        ],
+      }),
+    ]);
+
+    const marks = new Map(result.questions.map((q) => [q.path[0], q.marks]));
+    expect(marks.get("55")).toBe(1); // Section A
+    expect(marks.get("56")).toBe(1); // before Section B's start -> Section A
+    expect(marks.get("60")).toBe(2); // from startPath -> Section B eachMarks
+    expect(marks.get("61")).toBe(2);
+  });
 });
 
 describe("v3 stitching: boundary fragments", () => {
@@ -535,8 +579,8 @@ describe("v3 stitching: boundary fragments", () => {
     expect(result.questions).toHaveLength(1);
     expect(result.questions[0].path).toEqual(["30"]);
     expect(result.questions[0].options).toEqual([
-      { key: "A", text: "alpha" },
-      { key: "B", text: "beta" },
+      { key: "A", text: "alpha", diagram: null },
+      { key: "B", text: "beta", diagram: null },
     ]);
   });
 
@@ -606,7 +650,7 @@ describe("v3 stitching: boundary fragments", () => {
 });
 
 describe("v3 stitching: figure failure reasons", () => {
-  it("derives figure_not_found when stage 2 found no matching diagram", () => {
+  it("derives figure_unresolved when stage 2 found no matching diagram", () => {
     const result = mergeOcrResults([
       makePage({
         pageNo: 1,
@@ -614,31 +658,12 @@ describe("v3 stitching: figure failure reasons", () => {
           entity({
             path: ["5"],
             question: { text: "q", figures: [box] },
-            figureResolved: false,
             figureNotFound: true,
           }),
         ],
       }),
     ]);
-    expect(result.questions[0].figureResolved).toBe(false);
     expect(result.questions[0].figureNotFound).toBe(true);
-    // The confident negative wins over a merely missing box.
-    expect(result.questions[0].failureReasons).toContain("figure_not_found");
-  });
-
-  it("derives figure_unresolved when a requested box was simply missing", () => {
-    const result = mergeOcrResults([
-      makePage({
-        pageNo: 1,
-        entities: [
-          entity({
-            path: ["6"],
-            question: { text: "q", figures: [box] },
-            figureResolved: false,
-          }),
-        ],
-      }),
-    ]);
     expect(result.questions[0].failureReasons).toContain("figure_unresolved");
   });
 
@@ -886,7 +911,7 @@ describe("v3 stitching: solution blocks carrying answer keys", () => {
     expect(q.answerValue).toBe("5");
     expect(q.correctOption).toBe("A");
     expect(q.solutionFigures ?? []).toEqual([box]);
-    expect(q.figureResolved).toBe(true);
+    expect(q.figureNotFound).toBeUndefined();
   });
 });
 
@@ -1015,5 +1040,30 @@ describe("v3 stitching: standalone rewrite jobs", () => {
     // One token for the parent's figure — the image data itself is never sent.
     expect(job.figureAnnotations).toEqual(["[[FIG:4]]"]);
     expect(job.parentStem).toBe("4. See the circuit below:");
+  });
+
+  it("carries stage-2 figure descriptions into the rewrite job (no images)", () => {
+    const result = mergeOcrResults([
+      makePage({
+        pageNo: 1,
+        entities: [
+          entity({
+            path: ["4"],
+            question: { text: "4. See the circuit below:", figures: [box] },
+            figureDescription:
+              "A battery-driven series-parallel resistor network; R1 and R2 labeled inside.",
+          }),
+          questionEntity(["4", "i"], "(i) What flows in the wire?"),
+        ],
+      }),
+    ]);
+
+    expect(result.standaloneRewrites).toHaveLength(1);
+    const job = result.standaloneRewrites[0];
+    // The parent's figure travels as its stage-2 description — never as image data.
+    expect(job.figureDescriptions).toEqual([
+      "A battery-driven series-parallel resistor network; R1 and R2 labeled inside.",
+    ]);
+    expect(job.figureAnnotations).toEqual(["[[FIG:4]]"]);
   });
 });

@@ -42,7 +42,7 @@
  *   comprehension questions. Readiness (`is_ready` / `not_ready_reason`)
  *   comes from ./readiness.
  */
-import type { QuestionOption } from "@/features/questions/types";
+import type { QuestionOptionData } from "@/features/questions/types";
 import type { BoundingBox, OcrPageResult } from "../ocr-page/types";
 import type { ExtractedFigure } from "../ocr-page/extract-figures";
 import {
@@ -90,6 +90,23 @@ interface ActiveSection {
   eachMarks?: number;
 }
 
+/**
+ * DOMAIN SEGMENT — one contiguous, self-contained numbering stream within a
+ * file. A single document can hold a content RIFT: several question sets
+ * (even from different subjects) printed one after another, each numbering
+ * its questions from 1 again. Without a segment boundary, identical printed
+ * paths ("1", "1(ii)") from the two sets would merge into one item and
+ * cross-attach each other's solutions. Segments are detected ORDERING-BASED
+ * during the page walk (see maybeAdvanceDomain) and are part of every
+ * cluster key, so each stream stitches strictly within itself.
+ */
+interface DomainState {
+  /** 0-based index of the current segment within the file. */
+  seq: number;
+  /** Highest arabic top-level value printed so far in the current segment. */
+  maxTopValue: number | null;
+}
+
 /** Injectable passage-binding heuristics (tests). */
 interface PassageHeuristics {
   containsSTEMIndicators(text: string): boolean;
@@ -120,10 +137,12 @@ interface ContentBlock {
   seq: number;
   fileId: string;
   pageNo: number;
-  /** Cluster identity: fileId :: sectionLabel :: canonical pathKey. */
+  /** Cluster identity: fileId #domain :: sectionLabel :: canonical pathKey. */
   clusterId: string;
   /** Section-scoped record key (recordKey / rewrite-job id lineage). */
   scopedKey: string;
+  /** Domain segment this block belongs to (see DomainState). */
+  domainId: number;
   path: string[];
   pathKey: string;
   /** Some ancestor labels were inherited rather than printed. */
@@ -140,6 +159,8 @@ interface AnswerKeyRow {
   seq: number;
   fileId: string;
   pageNo: number;
+  /** Domain segment the row was printed in (see DomainState). */
+  domainId: number;
   path?: string[];
   pathKey?: string;
   answerKey?: string;
@@ -162,6 +183,8 @@ interface Item {
   key: string;
   seq: number;
   fileId: string;
+  /** Domain segment this item belongs to (see DomainState). */
+  domainId: number;
   pageNos: number[];
   path: string[];
   pathKey: string;
@@ -169,6 +192,8 @@ interface Item {
   sectionEachMarks?: number;
 
   ownText: string[];
+  /** Stage-2 descriptions of the figures localized for this item's blocks. */
+  figureDescriptions: string[];
   questionFigures: BoundingBox[];
   options: Partial<Record<OptionKey, { text?: string }>>;
   optionFigures: Partial<Record<OptionKey, BoundingBox>>;
@@ -187,7 +212,7 @@ interface Item {
   solutionMarks?: number;
   isStandalone?: boolean;
 
-  figureResolved: boolean;
+  /** True when no figure was found for a requested part (figure_unresolved). */
   figureNotFound: boolean;
   /** Sequence of reasons why resolution was not fully confident. */
   ambiguous: string[];
@@ -305,6 +330,19 @@ function hasQuestionContent(item: Item): boolean {
 }
 
 /**
+ * Stage-2 figure description of an entity (the figure-localization stage is
+ * the only stage that sees the figure, so its description is the figure's
+ * durable record). It travels with the item so the standalone rewriter can
+ * reason about the required figure WITHOUT any parent images.
+ */
+function collectFigureDescriptions(entity: SuperEntity): string[] {
+  const out: string[] = [];
+  const description = entity.figureDescription?.trim();
+  if (description) out.push(description);
+  return out;
+}
+
+/**
  * Rough re-print check: do the two texts cover (mostly) the same words? A
  * solutions-paper re-print restates the printed stem almost verbatim, while
  * a genuine sub-question's text ("(ii) The past tense of go isâ€¦") shares
@@ -405,6 +443,11 @@ export function resolveEntities(input: BuildInput): StitchResult {
 
   // Walk state carried across pages.
   let activeSection: ActiveSection | null = null;
+  /**
+   * A section that names its startPath but has not been reached by the walk
+   * yet: questions printed before its start keep the previous section.
+   */
+  let pendingSection: ActiveSection | null = null;
   let numberingContext: string[] = [];
   /** The item the last processed page left open (its endState), if any. */
   let openItem: { clusterId: string; path: string[] } | null = null;
@@ -412,6 +455,21 @@ export function resolveEntities(input: BuildInput): StitchResult {
   /** Per-page scratch: cluster id / path of the last content block. */
   let lastBlockClusterId: string | null = null;
   let lastBlockPath: string[] | null = null;
+  /** Page number of the page currently being walked (for helper warnings). */
+  let walkPageNo: number | null = null;
+  /**
+   * Domain segmentation (content-rift handling): each file starts at
+   * segment 0; the segment advances only on an ORDERING regression — a new
+   * top-level arabic question number SMALLER than the highest one printed
+   * so far in the current segment, outside any continuation and without a
+   * fresh section activation to legitimize the restart. Identical printed
+   * paths from two numbering streams therefore land in different clusters.
+   */
+  const domain: DomainState = { seq: 0, maxTopValue: null };
+  /** The fileId of the previous page — files reset ALL walk state. */
+  let lastFileId: string | null = null;
+  /** True when a fresh (non-continuing) section activated on this page. */
+  let freshSectionThisPage = false;
 
   for (const page of pages) {
     if (
@@ -431,6 +489,23 @@ export function resolveEntities(input: BuildInput): StitchResult {
     const startState = parsed.startState;
     const endState = parsed.endState;
     const startsOpen = startState.obj != null;
+
+    // File boundary: pageNo restarts per file and files are self-contained
+    // papers — every piece of walk state (open continuation, active
+    // section, numbering context, domain segments) resets here.
+    if (page.fileId !== lastFileId) {
+      if (lastFileId !== null) {
+        activeSection = null;
+        pendingSection = null;
+        numberingContext = [];
+        openItem = null;
+        domain.seq = 0;
+        domain.maxTopValue = null;
+      }
+      lastFileId = page.fileId;
+    }
+    freshSectionThisPage = false;
+    walkPageNo = page.pageNo;
     // Alias that defeats TS narrowing: openItem is reassigned at the page
     // boundary below, and closures above read it across iterations.
     const openRecord = openItem as { clusterId: string; path: string[] } | null;
@@ -458,6 +533,16 @@ export function resolveEntities(input: BuildInput): StitchResult {
         continue;
       }
 
+      if (section.startPath?.length) {
+        // The section NAMES the question it starts at. It governs only from
+        // that question onward: questions printed earlier on this page (e.g.
+        // 56-59 while the section begins at 60) keep the previous section's
+        // label and marks. Activation is deferred until the walk reaches
+        // startPath — see promoteSectionForPath.
+        pendingSection = { ...section };
+        continue;
+      }
+
       if (activeSection && startsOpen && numberingContext.length > 0) {
         warnings.push(
           `Page ${page.pageNo}: section ${section.label} started while a continuation was open; path inheritance may be ambiguous.`,
@@ -468,6 +553,9 @@ export function resolveEntities(input: BuildInput): StitchResult {
         // A fresh section restarts printed numbering (1.a, 1.b from scratch).
         numberingContext = [];
       }
+      // A fresh section legitimately restarts numbering — it must never be
+      // read as a content rift.
+      freshSectionThisPage = true;
     }
 
     const entities = parsed.entities ?? [];
@@ -485,18 +573,32 @@ export function resolveEntities(input: BuildInput): StitchResult {
       // (same label kind, greater value) â€” later questions no longer inherit
       // the section's eachMarks.
       expireSectionForPath(resolvedPath);
+      // Activate a deferred section once the walk reaches its startPath â€”
+      // questions printed before the section's start keep the previous
+      // section's label and marks. Its activation also legitimizes a
+      // numbering restart, so it must run BEFORE rift detection.
+      promoteSectionForPath(resolvedPath);
+
+      // Ordering-based rift detection, then the cluster key. Fragments
+      // merged into an open item (clusterIdOverride) never advance the
+      // domain — they belong to the stream their item was opened in.
+      if (!clusterIdOverride) {
+        maybeAdvanceDomain(resolvedPath, derived, isContinuation);
+      }
 
       const pathKey_ = pathKey(resolvedPath);
       const sectionLabel = activeSection?.label ?? "";
       const clusterId =
-        clusterIdOverride ?? `${page.fileId}::${sectionLabel}::${pathKey_}`;
+        clusterIdOverride ??
+        `${page.fileId}#d${domain.seq}::${sectionLabel}::${pathKey_}`;
 
       blocks.push({
         seq: seq++,
         fileId: page.fileId,
         pageNo: page.pageNo,
         clusterId,
-        scopedKey: `${sectionLabel}|${pathKey_}`,
+        scopedKey: `d${domain.seq}|${sectionLabel}|${pathKey_}`,
+        domainId: domain.seq,
         path: resolvedPath,
         pathKey: pathKey_,
         derivedPath: derived,
@@ -505,6 +607,11 @@ export function resolveEntities(input: BuildInput): StitchResult {
         sectionEachMarks: activeSection?.eachMarks,
         entity,
       });
+      // Per-block numbering context: the NEXT suffix on this page (or a
+      // later page) inherits from the most recently printed chain, not just
+      // from the previous page's last block — "[28, i]" followed by "(ii)"
+      // on the same page must resolve to ["28", "ii"].
+      numberingContext = resolvedPath;
       lastBlockClusterId = clusterId;
       lastBlockPath = resolvedPath;
     };
@@ -524,6 +631,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
         seq: seq++,
         fileId: page.fileId,
         pageNo: page.pageNo,
+        domainId: domain.seq,
         path: rowPath && rowPath.length ? rowPath : undefined,
         pathKey: rowPath && rowPath.length ? pathKey(rowPath) : undefined,
         answerKey: entity.answerKey,
@@ -661,14 +769,22 @@ export function resolveEntities(input: BuildInput): StitchResult {
       numberingContext = lastBlockPath;
     } else if (endState.refPath?.length) {
       openItem = {
-        clusterId: `${page.fileId}::${activeSection?.label ?? ""}::${pathKey(
-          endState.refPath,
-        )}`,
+        clusterId: `${page.fileId}#d${domain.seq}::${
+          activeSection?.label ?? ""
+        }::${pathKey(endState.refPath)}`,
         path: endState.refPath,
       };
     } else {
       openItem = null;
     }
+  }
+
+  if (pendingSection) {
+    warnings.push(
+      `Section ${pendingSection.label} declares startPath ${JSON.stringify(
+        pendingSection.startPath,
+      )} but no question reached it; its marks were not applied.`,
+    );
   }
 
   // =========================================================================
@@ -684,12 +800,14 @@ export function resolveEntities(input: BuildInput): StitchResult {
       key: block.clusterId,
       seq: block.seq,
       fileId: block.fileId,
+      domainId: block.domainId,
       pageNos: [block.pageNo],
       path: [...block.path],
       pathKey: block.pathKey,
       sectionLabel: block.sectionLabel,
       sectionEachMarks: block.sectionEachMarks,
       ownText: entity.question?.text ? [entity.question.text] : [],
+      figureDescriptions: collectFigureDescriptions(entity),
       questionFigures: entity.question?.figures
         ? [...entity.question.figures]
         : [],
@@ -706,7 +824,6 @@ export function resolveEntities(input: BuildInput): StitchResult {
       marks: entity.question?.marks,
       solutionMarks: entity.solution?.marks,
       isStandalone: entity.question?.isStandalone,
-      figureResolved: entity.figureResolved !== false,
       figureNotFound: entity.figureNotFound === true,
       ambiguous: block.derivedPath
         ? [`path-inherited:ancestors from page ${block.pageNo}`]
@@ -786,9 +903,13 @@ export function resolveEntities(input: BuildInput): StitchResult {
     ) {
       item.isStandalone = entity.question.isStandalone;
     }
-    // The strongest (false) evidence wins for figure resolution.
-    if (entity.figureResolved === false) item.figureResolved = false;
+    // The strongest (true) evidence wins for figure resolution.
     if (entity.figureNotFound === true) item.figureNotFound = true;
+    for (const description of collectFigureDescriptions(entity)) {
+      if (!item.figureDescriptions.includes(description)) {
+        item.figureDescriptions.push(description);
+      }
+    }
   }
 
   for (const block of blocks) {
@@ -874,9 +995,13 @@ export function resolveEntities(input: BuildInput): StitchResult {
     if (!target.subject && source.subject) {
       target.subject = source.subject;
     }
-    // Strongest (false/true) evidence wins â€” same rule as block appends.
-    if (source.figureResolved === false) target.figureResolved = false;
+    // Strongest (true) evidence wins — same rule as block appends.
     if (source.figureNotFound === true) target.figureNotFound = true;
+    for (const description of source.figureDescriptions) {
+      if (!target.figureDescriptions.includes(description)) {
+        target.figureDescriptions.push(description);
+      }
+    }
     for (const pageNo of source.pageNos) {
       if (!target.pageNos.includes(pageNo)) target.pageNos.push(pageNo);
     }
@@ -890,15 +1015,24 @@ export function resolveEntities(input: BuildInput): StitchResult {
   }
 
   // ---- 1. Content-less items fold into the question item with the same
-  //         pathKey (same file preferred, cross-file next).
+  //         pathKey — preference tiers: same file AND same domain segment
+  //         (identical printed paths from two numbering streams must never
+  //         cross-attach), then same file, then cross-file.
   for (const item of [...items]) {
     if (hasQuestionContent(item) || !item.path.length) continue;
     const sameFile = items.filter(
       (r) => r !== item && hasQuestionContent(r) && r.pathKey === item.pathKey,
     );
     const sameFileInOwnFile = sameFile.filter((r) => r.fileId === item.fileId);
+    const sameDomainInOwnFile = sameFileInOwnFile.filter(
+      (r) => r.domainId === item.domainId,
+    );
     const candidates =
-      sameFileInOwnFile.length > 0 ? sameFileInOwnFile : sameFile;
+      sameDomainInOwnFile.length > 0
+        ? sameDomainInOwnFile
+        : sameFileInOwnFile.length > 0
+          ? sameFileInOwnFile
+          : sameFile;
     if (candidates.length === 1) {
       foldItem(candidates[0], item);
     } else if (candidates.length > 1) {
@@ -930,9 +1064,23 @@ export function resolveEntities(input: BuildInput): StitchResult {
       (r) => r !== item && parentKeyOf(r) === parentKey,
     );
     if (hasSiblings) continue;
-    const parents = items.filter(
+    const parentCandidates = items.filter(
       (r) => r !== item && hasQuestionContent(r) && r.pathKey === parentKey,
     );
+    // Prefer parents in the same file and domain segment: with content
+    // rifts, the same parent path exists once per stream.
+    const sameFileParents = parentCandidates.filter(
+      (r) => r.fileId === item.fileId,
+    );
+    const sameDomainParents = sameFileParents.filter(
+      (r) => r.domainId === item.domainId,
+    );
+    const parents =
+      sameDomainParents.length > 0
+        ? sameDomainParents
+        : sameFileParents.length > 0
+          ? sameFileParents
+          : parentCandidates;
     if (parents.length !== 1) continue;
     const parent = parents[0];
     const crossFileSolution =
@@ -947,19 +1095,27 @@ export function resolveEntities(input: BuildInput): StitchResult {
 
   // ---- 3. Question items with the same pathKey merge only when their
   //         stems re-print each other; dissimilar stems (multi-section /
-  //         multi-set papers) are genuinely different questions.
+  //         multi-set papers) are genuinely different questions. Candidates
+  //         in the same file AND domain segment are tried first — with
+  //         content rifts, a reprint merges into its own stream's twin,
+  //         never across the rift.
   for (const item of [...items]) {
     if (!hasQuestionContent(item)) continue;
     const others = items.filter(
       (r) => r !== item && hasQuestionContent(r) && r.pathKey === item.pathKey,
     );
     if (others.length === 0) continue;
+    const sameDomainOthers = others.filter(
+      (r) => r.fileId === item.fileId && r.domainId === item.domainId,
+    );
+    const orderedOthers = [...sameDomainOthers, ...others];
     const itemText = joinText(item.ownText);
     if (!itemText) continue;
-    for (const other of others) {
+    for (const other of orderedOthers) {
+      if (other === item) continue;
       const otherText = joinText(other.ownText);
       if (!otherText || !isReprintOf(itemText, otherText)) continue;
-      // The item with printed options is the question paper's â€” it wins.
+      // The item with printed options is the question paper's — it wins.
       const [target, source] =
         other.hasOptions && !item.hasOptions ? [other, item] : [item, other];
       foldItem(target, source);
@@ -1041,11 +1197,13 @@ export function resolveEntities(input: BuildInput): StitchResult {
     subject?: string;
     marks?: number;
     figureAnnotations: string[];
+    figureDescriptions: string[];
   } {
     const textParts: string[] = [];
     let subject: string | undefined;
     let marks: number | undefined;
     const figureAnnotations: string[] = [];
+    const figureDescriptions: string[] = [];
 
     const node = nodeForItem(item);
     const chain: Item[] = [];
@@ -1069,8 +1227,15 @@ export function resolveEntities(input: BuildInput): StitchResult {
           ),
         );
       }
+      // The rewriter reasons about ancestor figures from their stage-2
+      // descriptions — parent images are never sent.
+      for (const description of ancestor.figureDescriptions) {
+        if (!figureDescriptions.includes(description)) {
+          figureDescriptions.push(description);
+        }
+      }
     }
-    return { textParts, subject, marks, figureAnnotations };
+    return { textParts, subject, marks, figureAnnotations, figureDescriptions };
   }
 
   /** Previous and next sibling records in document order (rewrite context). */
@@ -1120,11 +1285,15 @@ export function resolveEntities(input: BuildInput): StitchResult {
     if (ownText) questionParts.push(ownText);
     const questionText = joinText(questionParts);
 
-    const options: QuestionOption[] = OPTION_KEYS.filter(
+    const options: QuestionOptionData[] = OPTION_KEYS.filter(
       (key) => item.options[key] !== undefined,
     ).map((key) => ({
       key,
-      text: item.options[key]?.text ?? "",
+      // Null when the option key is printed but carries no readable text —
+      // never an invented "" placeholder.
+      text: item.options[key]?.text ?? null,
+      // Filled later from the cropped option figures (func.ts figure phase).
+      diagram: null,
     }));
 
     // Cross-check: if the solution's final answer value matches an option
@@ -1135,7 +1304,9 @@ export function resolveEntities(input: BuildInput): StitchResult {
         : null;
     const crossCheckOption =
       finalValue !== null
-        ? options.find((opt) => opt.text.trim() === finalValue)?.key
+        ? options.find(
+            (opt) => opt.text !== null && opt.text.trim() === finalValue,
+          )?.key
         : undefined;
 
     const joinedSolution =
@@ -1174,11 +1345,13 @@ export function resolveEntities(input: BuildInput): StitchResult {
       label: formatPathDisplay(item.path),
       pathKey: item.pathKey,
       recordKey: item.key,
+      domainId: item.domainId,
       question: questionText,
       isStandalone: standalone,
       options,
-      correctOption:
-        item.answerKey ?? crossCheckOption ?? options[0]?.key ?? "A",
+      // Null when nothing evidences the answer — never defaulted to the
+      // first option or "A".
+      correctOption: item.answerKey ?? crossCheckOption ?? null,
       marks:
         item.solutionMarks ?? item.marks ?? stem.marks ?? item.sectionEachMarks ?? 1,
       subject: item.subject ?? stem.subject,
@@ -1193,12 +1366,10 @@ export function resolveEntities(input: BuildInput): StitchResult {
         : undefined,
       hint: null,
       solution: joinedSolution,
-      figureResolved: item.figureResolved,
       figureNotFound: item.figureNotFound || undefined,
       failureReasons: buildFailureReasons(
         initialReadiness.reasons,
         deriveFigureFailureReason({
-          figureResolved: item.figureResolved,
           figureNotFound: item.figureNotFound,
         }),
       ),
@@ -1219,7 +1390,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
     questions.push(resolved);
 
     // Fragment (non-standalone) questions queue for the LLM standalone
-    // rewrite pass â€” deterministic fallback text stays in place if it fails.
+    // rewrite pass — deterministic fallback text stays in place if it fails.
     if (!standalone) {
       const display = formatPathDisplay(item.path);
       standaloneRewrites.push({
@@ -1232,6 +1403,10 @@ export function resolveEntities(input: BuildInput): StitchResult {
           ? joinText(item.solutionText)
           : undefined,
         parentStem: stem.textParts.length ? joinText(stem.textParts) : undefined,
+        figureDescriptions: [
+          ...item.figureDescriptions,
+          ...stem.figureDescriptions,
+        ],
         figureAnnotations: [
           ...figureTokens(display, item.questionFigures.length),
           ...figureTokens(display, item.solutionFigures.length),
@@ -1271,7 +1446,6 @@ export function resolveEntities(input: BuildInput): StitchResult {
         match.failureReasons = buildFailureReasons(
           reasons,
           deriveFigureFailureReason({
-            figureResolved: match.figureResolved,
             figureNotFound: match.figureNotFound,
           }),
         );
@@ -1311,9 +1485,50 @@ export function resolveEntities(input: BuildInput): StitchResult {
   // Walk-time helpers (closures over stitch state)
   // =========================================================================
 
+  /**
+   * ORDERING-BASED CONTENT-RIFT DETECTION. A document can interleave two
+   * self-contained question sets (even different subjects) that both print
+   * questions from 1 — the same printed path then exists twice with
+   * UNRELATED content, and cluster scoping by section label alone cannot
+   * separate them (the rift often carries no section header at all).
+   *
+   * Signal: a verbatim, non-continuation question whose top-level ARABIC
+   * number is SMALLER than the highest top-level number printed so far in
+   * the current segment. Documents read forward, so a number going
+   * backwards is either a section restart (legitimate — a fresh section
+   * activated on this page, or a deferred section just promoted here) or a
+   * genuine rift. Only the rift case advances the segment: every later
+   * block is scoped to the new segment id, so each numbering stream
+   * stitches strictly within itself.
+   *
+   * Derived paths (ancestor labels reconstructed from context) and
+   * continuations are exempt — a derived "[4, iii]" after question 5 is not
+   * a regression to question 4.
+   */
+  function maybeAdvanceDomain(
+    resolvedPath: string[],
+    derived: boolean,
+    isContinuation: boolean,
+  ): void {
+    if (derived || isContinuation || resolvedPath.length === 0) return;
+    if (freshSectionThisPage) return;
+    const top = canonicalizeSegment(resolvedPath[0] ?? "");
+    if (labelKind(top) !== "arabic") return;
+    const value = labelValue(top);
+    if (value === null) return;
+
+    if (domain.maxTopValue !== null && value < domain.maxTopValue) {
+      warnings.push(
+        `Page ${walkPageNo}: top-level question number ${value} follows ${domain.maxTopValue} with no section restart in between — starting domain segment ${domain.seq + 1} (content rift). Later questions with the same printed paths form their own stream.`,
+      );
+      domain.seq += 1;
+      domain.maxTopValue = null;
+    }
+    domain.maxTopValue = Math.max(domain.maxTopValue ?? value, value);
+  }
+
   /** Structural suffix resolution from the in-progress numbering context. */
-  function resolveIncompletePath(visibleSuffix: string[]): string[] | null {
-    const candidates: Array<string[] | null | undefined> = [
+  function resolveIncompletePath(visibleSuffix: string[]): string[] | null {    const candidates: Array<string[] | null | undefined> = [
       numberingContext,
       openItem?.path,
     ];
@@ -1340,6 +1555,31 @@ export function resolveEntities(input: BuildInput): StitchResult {
     const valueB = labelValue(endTop);
     if (valueA !== null && valueB !== null && valueA > valueB) {
       activeSection = null;
+    }
+  }
+
+  /**
+   * Activates a deferred section once the walk reaches its printed startPath
+   * (same label kind, greater-or-equal value). A section declared on a page
+   * that still prints earlier questions (page starts at 56, section begins
+   * at 60) therefore stamps its label and eachMarks only from question 60.
+   */
+  function promoteSectionForPath(path: string[]): void {
+    const pending = pendingSection;
+    if (!pending?.startPath?.length) return;
+    const top = canonicalizeSegment(path[0] ?? "");
+    const startTop = canonicalizeSegment(pending.startPath[0]);
+    if (!top || !startTop) return;
+    if (labelKind(top) !== labelKind(startTop)) return;
+    const valueA = labelValue(top);
+    const valueB = labelValue(startTop);
+    if (valueA === null || valueB === null) return;
+    if (valueA >= valueB) {
+      activeSection = pending;
+      pendingSection = null;
+      // The deferred section legitimately restarts printed numbering at its
+      // startPath — never read that restart as a content rift.
+      freshSectionThisPage = true;
     }
   }
 
@@ -1435,8 +1675,13 @@ export function resolveEntities(input: BuildInput): StitchResult {
       );
       if (sameFile.length === 1) return sameFile[0];
       if (sameFile.length > 1) {
-        // Same path in the same file is ambiguous â€” but narrow by page
-        // proximity when possible.
+        // Same path in the same file is ambiguous — narrow by domain
+        // segment first (content rifts print the same path twice), then by
+        // page proximity.
+        const domainMatch = sameFile.filter(
+          (q) => q.domainId === row.domainId,
+        );
+        if (domainMatch.length === 1) return domainMatch[0];
         const pageMatch = sameFile.filter((q) =>
           q.pageNos.includes(row.pageNo),
         );

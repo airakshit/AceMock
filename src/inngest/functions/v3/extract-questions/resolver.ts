@@ -18,6 +18,7 @@ import {
 } from "../ocr-page/utils";
 import type { UnresolvedEntity } from "./types";
 import type { ResolvedQuestion } from "./types";
+import type { QuestionOptionData } from "@/features/questions/types";
 import {
   buildFailureReasons,
   deriveFigureFailureReason,
@@ -309,7 +310,9 @@ export async function resolveUnresolvedEntities(
       ? String(result.answerValue).trim()
       : null;
     const crossCheckOption = finalValue !== null
-      ? options.find((opt) => opt.text.trim() === finalValue)?.key
+      ? options.find(
+          (opt) => opt.text !== null && opt.text.trim() === finalValue,
+        )?.key
       : undefined;
 
     const { isReady, reasons } = deriveReadiness({
@@ -332,7 +335,9 @@ export async function resolveUnresolvedEntities(
       question: questionText,
       isStandalone: false,
       options,
-      correctOption: result.correctOption ?? crossCheckOption ?? options[0]?.key ?? "A",
+      // Null when nothing evidences the answer — never defaulted to the
+      // first option or "A".
+      correctOption: result.correctOption ?? crossCheckOption ?? null,
       marks: result.marks ?? 1,
       subject: result.subject ?? undefined,
       hint: null,
@@ -341,12 +346,10 @@ export async function resolveUnresolvedEntities(
       // Resolver-recovered questions carry no figure-resolution data; a
       // resolver can never confirm a figure, so mark it unresolved until a
       // human confirms otherwise.
-      figureResolved: entry.entity.figureResolved !== false,
       figureNotFound: entry.entity.figureNotFound === true,
       failureReasons: buildFailureReasons(
         reasons,
         deriveFigureFailureReason({
-          figureResolved: entry.entity.figureResolved !== false,
           figureNotFound: entry.entity.figureNotFound,
         }),
       ),
@@ -382,12 +385,14 @@ function parseResolverResponse(raw: string | null): ResolverRoot | null {
 
 function buildResolverOptions(
   options: ResolverEntityResult["options"],
-): Array<{ key: "A" | "B" | "C" | "D"; text: string }> {
+): QuestionOptionData[] {
   if (!options) return [];
-  const out: Array<{ key: "A" | "B" | "C" | "D"; text: string }> = [];
+  const out: QuestionOptionData[] = [];
   for (const key of ["A", "B", "C", "D"] as const) {
     const text = options[key]?.text?.trim();
-    if (text) out.push({ key, text });
+    // Resolver-recovered questions carry no cropped figures, so the option
+    // diagram is always null here.
+    if (text) out.push({ key, text, diagram: null });
   }
   return out;
 }

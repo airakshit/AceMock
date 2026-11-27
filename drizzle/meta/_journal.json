@@ -239,6 +239,13 @@
       "when": 1794651460629,
       "tag": "0033_eager_snowbird",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1794749994873,
+      "tag": "0034_premium_cannonball",
+      "breakpoints": true
     }
   ]
 }

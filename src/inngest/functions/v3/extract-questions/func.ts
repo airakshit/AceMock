@@ -8,22 +8,17 @@ import { JsonifyObject } from "inngest/types";
 import { documentRepository } from "@/features/documents/repositories/documents.repository";
 import {
   questionsRepository,
-  type CreateQuestionItem,
+  type CreateQuestionItem, 
 } from "@/features/questions/repositories/questions.repository";
 import { generateUUIDv7 } from "@/features/shared/utils";
+import type { QuestionOptionData } from "@/features/questions/types";
 import { mergeOcrResults } from "./merge-ocr-results";
 import type { ResolvedQuestion } from "./types";
-import {
-  QuestionPersistError,
-  QuestionMergeError,
-} from "./errors";
+import { QuestionPersistError, QuestionMergeError } from "./errors";
 import { ocrPage, OcrPageResult, OcrPageFailedError } from "../ocr-page";
 import type { ExtractedFigure } from "../ocr-page/types";
 import { EMPTY_PAGE_STATE } from "../ocr-page/super-schema";
-import {
-  GeminiLLMService,
-  GeminiModels,
-} from "@/services/llm/gemini.service";
+import { GeminiLLMService, GeminiModels } from "@/services/llm/gemini.service";
 import { env } from "@/config/env/server";
 import { mapExtractedFiguresToQuestions } from "./figures";
 import { resolveUnresolvedEntities } from "./resolver";
@@ -409,12 +404,14 @@ export const extractQuestions = inngest.createFunction(
         for (const entry of stitchResult.unresolved) {
           const before = resolvedQuestions.filter(
             (q) =>
-              q.fileId === entry.fileId && Math.min(...q.pageNos) <= entry.pageNo,
+              q.fileId === entry.fileId &&
+              Math.min(...q.pageNos) <= entry.pageNo,
           );
           const previous = before[before.length - 1];
           const after = resolvedQuestions.filter(
             (q) =>
-              q.fileId === entry.fileId && Math.min(...q.pageNos) >= entry.pageNo,
+              q.fileId === entry.fileId &&
+              Math.min(...q.pageNos) >= entry.pageNo,
           );
           const next = after[0];
           neighbors.set(entry.id, {
@@ -425,13 +422,16 @@ export const extractQuestions = inngest.createFunction(
           });
         }
 
-        const outcome = await step.run("resolve-unresolved-entities", async () => {
-          return await resolveUnresolvedEntities(
-            llmService,
-            stitchResult.unresolved,
-            { pageRawTexts, neighbors },
-          );
-        });
+        const outcome = await step.run(
+          "resolve-unresolved-entities",
+          async () => {
+            return await resolveUnresolvedEntities(
+              llmService,
+              stitchResult.unresolved,
+              { pageRawTexts, neighbors },
+            );
+          },
+        );
 
         log.info("LLM resolution pass over unresolved entities complete.", {
           documentId,
@@ -445,10 +445,14 @@ export const extractQuestions = inngest.createFunction(
       } catch (error) {
         // Resolver failure must not kill the whole extraction: log and
         // continue with the successfully stitched questions.
-        log.error("LLM resolution pass failed; continuing with stitched questions only.", {
-          documentId,
-          error: error instanceof Error ? error.message : String(error),
-        }, error);
+        log.error(
+          "LLM resolution pass failed; continuing with stitched questions only.",
+          {
+            documentId,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          error,
+        );
       }
     }
 
@@ -466,12 +470,15 @@ export const extractQuestions = inngest.createFunction(
           GeminiModels.GEMINI_3_5_FLASH_LITE,
         );
 
-        const outcome = await step.run("rewrite-standalone-questions", async () => {
-          return await rewriteStandaloneEntities(
-            rewriteService,
-            stitchResult.standaloneRewrites,
-          );
-        });
+        const outcome = await step.run(
+          "rewrite-standalone-questions",
+          async () => {
+            return await rewriteStandaloneEntities(
+              rewriteService,
+              stitchResult.standaloneRewrites,
+            );
+          },
+        );
 
         applyStandaloneRewrites(
           resolvedQuestions,
@@ -488,11 +495,15 @@ export const extractQuestions = inngest.createFunction(
       } catch (error) {
         // Rewrite failure must not kill the extraction: fragments keep
         // their deterministic stem-joined text.
-        log.error("Standalone rewrite pass failed; keeping stitched text.", {
-          documentId,
-          fragments: stitchResult.standaloneRewrites.length,
-          error: error instanceof Error ? error.message : String(error),
-        }, error);
+        log.error(
+          "Standalone rewrite pass failed; keeping stitched text.",
+          {
+            documentId,
+            fragments: stitchResult.standaloneRewrites.length,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          error,
+        );
       }
     }
 
@@ -590,10 +601,20 @@ export const extractQuestions = inngest.createFunction(
             : null;
 
           // Figure storage paths mapped during the figure phase
-          const diagrams =
-            !q.pathKey.startsWith("resolved:")
-              ? figurePaths.get(q.pathKey)
-              : undefined;
+          const diagrams = !q.pathKey.startsWith("resolved:")
+            ? figurePaths.get(q.pathKey)
+            : undefined;
+
+          // No invented text: an empty question stem is persisted as NULL.
+          const questionText = q.question.trim();
+
+          // Option diagrams come from the cropped figure paths; option text
+          // stays null when absent (never "").
+          const options: QuestionOptionData[] = q.options.map((opt) => ({
+            key: opt.key,
+            text: opt.text ?? null,
+            diagram: diagrams?.optionDiagrams[opt.key] ?? null,
+          }));
 
           if (q.needsReview) {
             logger.info(
@@ -612,8 +633,8 @@ export const extractQuestions = inngest.createFunction(
             passageId,
 
             fileId: q.fileId,
-            question: q.question,
-            options: q.options,
+            question: questionText || null,
+            options,
             correctOption: q.correctOption,
             marks: q.marks,
 
@@ -621,7 +642,6 @@ export const extractQuestions = inngest.createFunction(
             hint: q.hint ?? null,
             solution: q.solution ?? null,
             solutionDiagram: diagrams?.solutionDiagram ?? null,
-            figureResolved: q.figureResolved ?? true,
             failureReasons: q.failureReasons ?? [],
             isReady: q.isReady ?? false,
           });
@@ -636,17 +656,22 @@ export const extractQuestions = inngest.createFunction(
             question: q.question,
             options: q.options as Array<{
               key: string;
-              text: string;
+              text: string | null;
+              diagram: string | null;
             }>,
             subject: resolvedQuestions[idx]?.subject || null,
             passageContent: resolvedQuestions[idx]?.passageContent || null,
           })),
         };
       } catch (err) {
-        log.error("Failed to save resolved questions to database.", {
-          documentId,
-          error: err instanceof Error ? err.message : String(err),
-        }, err);
+        log.error(
+          "Failed to save resolved questions to database.",
+          {
+            documentId,
+            error: err instanceof Error ? err.message : String(err),
+          },
+          err,
+        );
 
         throw new QuestionPersistError(
           `Failed to persist questions to database: ${
