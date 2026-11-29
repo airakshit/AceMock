@@ -34,9 +34,9 @@ v3/document/process
                  fetch document + pages
                  for each page that needs OCR:
                    step.invoke(ocr-page-v3)
-                     ├─ stage 1  text/LaTeX, hasAnyFigure       (LLM)
-                     ├─ gate     hasAnyFigure && entities > 0?
-                     ├─ stage 2  figure analysis + boxes         (LLM)
+                     ├─ stage 1  text/LaTeX + content issues (LLM)
+                     ├─ gate     any content block on the page?
+                     ├─ stage 2  page image only → figs + boxes  (LLM)
                      ├─ merge    stage 1 + stage 2 → super-schema
                      ├─ persist  file_pages + extraction_steps
                      └─ crop     figures → storage + extraction_steps
@@ -44,6 +44,7 @@ v3/document/process
                  completeness gate (all pages completed + text)
                  mergeOcrResults → resolveEntities (pure stitcher)
                  resolver pass (LLM) for unresolved leftovers
+                 context pass (LLM, text only): parent figure + incomplete text
                  map cropped figures onto questions
                  create passages + insert questions
                  document → completed
@@ -54,9 +55,12 @@ Core principles:
 1. **Path identity** — every question/solution/option entity carries the
    verbatim printed label chain. Matching across stages/pages uses a lightly
    canonicalized key (`pathKey`), never rewritten numbers.
-2. **Two-stage OCR** — stage 1 is figure-blind and only transcribes text plus
-   a page-level `hasAnyFigure`; stage 2 owns every figure decision and emits
-   bounding boxes.
+2. **Two-stage OCR** — stage 1 transcribes text and reports `issues`
+   (`missing_figure`, `incomplete_text`) and a per-block `canNeedFigure`
+   possibility flag; stage 2 receives the page
+   image ONLY (no stage-1 output), re-reads the page and owns the figure
+   decision and bounding boxes. The merge applies stage 2's verdict to
+   stage 1's transcription.
 3. **Never invent data** — missing text stays `null`, missing answers stay
    `null`, no default option/marks/subject is fabricated. Readiness records
    the gaps instead.
@@ -176,7 +180,7 @@ only rows with `fnVersion === 3`, keyed by `stepName`:
 
 Stage 1 runs first and updates page status to `running`.
 
-### 3.2 Stage 1 — text / LaTeX (figure-blind)
+### 3.2 Stage 1 — text / LaTeX + issues
 
 Prompt: `structuredTextExtractionPromptV3`
 Schema: `pageSchema` / `partialOCRJsonSchema`
@@ -184,7 +188,17 @@ Schema: `pageSchema` / `partialOCRJsonSchema`
 Stage 1 extracts:
 
 - `pageNo`, `isRelevant`
-- `hasAnyFigure` — always a real boolean, the only figure judgement here
+- `hasAnyFigure` — always a real boolean (the page has some drawing)
+- per question AND solution block `canNeedFigure` — always a real boolean
+  (absent → `true`): a cheap POSSIBILITY screen, never a verdict. `true` when
+  the block has any chance of needing a figure (figure reference, named drawn
+  objects, a quantity printed nowhere, options differing only by drawing data,
+  or no words at all because it is figure-only); `false` only when the block is
+  certainly self-contained. It is stage 2's INPUT FILTER: only flagged blocks
+  are analysed
+- per entity/fragment `issues` — `missing_figure` and/or `incomplete_text`
+  (`missing_figure` requires `canNeedFigure: true`; stage 1 makes no resolved
+  figure verdict; stage 2 owns that decision)
 - `startRef` / `continuationEntity` / `endRef` — page-boundary contract
 - `sections[]` — label, startPath, endPath, continuesPathFromPrevious,
   eachMarks
@@ -247,51 +261,69 @@ Cache miss:
 
 ### 3.3 Stage-2 gate
 
-Stage 2 is considered only when `stage1.survivedValidation && stage1.data`.
-
-`collectStage2Entities(stage1Data)` builds the inventory stage 2 must analyse:
-
-- The page-top continuation fragment first, keyed by `startRef` when printed,
-  otherwise the synthetic `["@start"]` slot.
-- Then every stage-1 entity in printed order, with its path or `null` for an
-  unlabeled entity.
-- A present question/options block is always included even with empty text —
-  a figure-only block must still be analysed.
-- A solution block is included only when it prints text; a bare answer row
-  (`answerValue` only) never needs a figure.
-- Entries sharing a path are merged (question/solution text concatenated,
-  option texts merged).
-- At most one unlabeled entity can be addressed; extras are dropped with a
-  warning.
-
-Skip stage 2 when:
+Stage 2 is considered only when ALL hold:
 
 ```ts
-!stage1Data.hasAnyFigure || stage2Entities.length === 0
+stage1.survivedValidation && stage1.data
+hasContentToAnalyse            // entities.length > 0 || continuationEntity
+stage1Data.hasAnyFigure        // the page actually contains a drawing
+stage2Entities.length > 0      // some block is flagged canNeedFigure
 ```
 
-In that case:
+`stage2Entities` is `collectStage2Entities(stage1Data)`: the blocks stage 1
+flagged `canNeedFigure` (on the question or the solution), carrying only the
+flagged parts' text. A text-only page, or a page where no block was flagged,
+therefore pays for exactly one LLM call — no stage-2 call is made and none of
+its failures are possible. Skipping does NOT lose stage-1 signal — the empty
+merge below keeps the entity `issues`, so a `missing_figure` or
+`incomplete_text` reported by stage 1 still flows into the stitcher.
+
+`hasAnyFigure` is deliberately the page-level gate (a cheap, dedicated
+picture/no-picture decision), not a per-entity one. `canNeedFigure` is the
+per-block gate, and it is a SCREEN, not a verdict: it only decides whether a
+block is worth a closer look, so a block can be flagged and still turn out to
+need no figure at all. When stage 2 does run, its reading remains
+authoritative and may contradict stage 1's issues in both directions.
+`collectStage2Entities` builds the block inventory handed to stage 2, and the
+same list is the BINDING CONTRACT for the merge — the set of paths stage 2's
+items may attach to, so a block stage 1 ruled out can never have figures
+attached to it.
+
+When stage 2 is skipped:
 
 - `mergedData = mergeStage1AndStage2(stage1Data, { items: [] })`
 - `ocr-merge` is cached if not already present
 - no stage-2 cache row is written
-
-This covers both “page has no figures” and “page has figures but no entity
-worth analysing”.
 
 ### 3.4 Stage 2 — figure analysis + bounding boxes
 
 Prompt: `buildStage2BoundingBoxPrompt(pageNo, stage2Entities)`
 Schema: `stage2RootSchema` / `stage2BoundingBoxRootJsonSchema`
 
-The prompt receives the page image plus the complete inventory, including
-truncated question/solution/option text. The model must:
+The prompt receives the page image AND the stage-1 blocks
+(`collectStage2Entities`: path + question text, solution text, option texts).
+Only blocks flagged `canNeedFigure` are supplied, and only their flagged parts
+(an unflagged question text is sent as `null`). It carries no `issues` and no
+stage-1 figure verdict. The model must:
 
-- emit one item per inventory entity, including `needsFigure: false` items
-- echo each entity's path character-for-character (or `null` / `["@start"]`)
-- judge figure requirement from the entity's own text, not from adjacency
-- assign each diagram to exactly one owner by content match
-- box every scattered piece of a figure
+- treat the supplied list as a SUSPICION LIST, not a verdict: a supplied block
+  MAY OR MAY NOT actually have a figure — some are self-contained, some have a
+  diagram elsewhere that belongs to another block, some have none on the page
+- treat the supplied blocks as the ONLY content: it does NOT re-read the page
+  to discover question/solution/option blocks and emits one item per supplied
+  block, echoing the given path verbatim
+- decide figure need from the supplied question/solution/option text ALONE —
+  what is drawn on the page is not evidence about what a block needs
+- consult the page only for blocks judged `needsFigure: true`: search for
+  candidate diagrams (anywhere on the page) and VERIFY that a candidate
+  matches the specified labels/vertices, shape or topology, printed values and
+  axis/direction names
+- refuse a mismatching figure: a diagram whose labels, shape or values
+  contradict the text is not extracted (`needsFigure: true`,
+  `noMatchingFigure: true`, no boxes, no description) — never substitute a
+  similar-looking diagram
+- assign each diagram to exactly one owner by content match, and box every
+  scattered piece of a figure
 - report `noMatchingFigure` when a required figure is not on this page
 - describe a figure only after at least one box is found
 - emit integer coordinates on a 0–1000 grid scaled to the full page
@@ -340,32 +372,57 @@ The merge produces the super-schema shape (`super-schema.ts`):
 
 Rules:
 
-1. Every path stage 2 was asked about is in `analyzedKeys`.
-2. Duplicate stage-2 path → `OcrMergeError` (one item per entity is the
-   binding contract).
-3. Stage-2 item for a path not in the inventory → warn and ignore the whole
-   item; its boxes are hallucinations.
-4. `needsFigure === false` → clear all boxes and description;
-   `figureNotFound = false`.
-5. `noMatchingFigure === true` → clear all boxes and description;
-   `figureNotFound = true`.
-6. `needsFigure === true` with no boxes → `figureNotFound = true`.
-7. `needsFigure` absent with no boxes → leave figure state unknown (no
-   invented failure).
-8. Any accepted boxes → `figureNotFound = false`; keep
-   `figureDescription` only when a figure was actually found and kept.
-9. Boxes are deduplicated by IoU ≥ `0.85` (`boxesOverlap`).
-10. Stage-2 boxes for a question/solution block that stage 1 does not have
+1. `analyzedKeys` (`collectStage2Entities`, i.e. only the `canNeedFigure`
+   blocks) is the binding contract: a stage-2 item for any other path is warned
+   about and ignored whole. Blocks stage 1 ruled out keep their stage-1 issues
+   and never receive figures.
+2. Duplicate stage-2 path → WARN and keep the first item (one item per
+   supplied block is the contract, so a repeat is model noise).
+3. `needsFigure === false` → clear all boxes and description; the entity's
+   `missing_figure` issue is removed.
+4. `noMatchingFigure === true` → clear all boxes and description;
+   `missing_figure` is recorded.
+5. `needsFigure === true` with no boxes → `missing_figure` recorded.
+6. Any accepted box for the path → `missing_figure` removed, even when stage 1
+   reported it (a resolved figure satisfies the issue).
+7. `incomplete_text` is untouched by stage 2 and survives to the context
+   pass.
+8. Final `issues` attach to every entity and continuation fragment;
+   `figureNotFound` is DERIVED from `issues.includes("missing_figure")`, so the
+   failure reason and the issue can never disagree.
+9. `figureDescription` is kept only when a figure was actually found and kept.
+10. Boxes are deduplicated by IoU ≥ `0.85` (`boxesOverlap`).
+11. Stage-2 boxes for a question/solution block that stage 1 does not have
     are ignored with a warning; same for option figures for missing options.
-11. Only the first pathless stage-1 entity may consume the single null
+12. Only the first pathless stage-1 entity may consume the single null
     stage-2 item.
-12. The page-top continuation fragment is merged exactly like an entity,
-    keyed by `refPath` or `["@start"]`.
+13. The page-top continuation fragment is merged exactly like an entity,
+    keyed by `refPath` or `["@start"]`, and carries its own issues.
+
+**Issues → context pass.** After `mergeOcrResults` has stitched every page
+(and the resolver pass has salvaged leftovers), `extract-questions` runs a
+text-only context pass (`context-pass.ts`) over questions that still carry
+`issues`:
+
+- it passes the question, its issues, the nearest parent stem, stage-2
+  figure DESCRIPTIONS (never an image) and the neighbouring questions;
+- `requiresParentFigure: true` inherits the parent's resolved figure boxes,
+  clears `missing_figure`, and reuses the parent's crops through
+  `inheritedFigurePathKey`;
+- `incomplete_text` is re-tried: `resolved` rewrites the stem and clears the
+  issue, `unresolved` keeps the issue and flags the question for review.
+  The model must state one of the two — silence is not acceptance.
+- An unresolved `incomplete_text` is PERSISTED: `not_ready_reason` receives
+  the `incomplete_text` code and `is_ready` is false (migration 0036 adds the
+  enum value). It no longer exists only in logs.
+
+A context-pass failure only logs: the stitched questions are still persisted.
 
 `figureDescription` is stage 2's durable description of the diagram it saw.
-It is carried into the super-schema, but currently the stitcher only collects
-it into `Item.figureDescriptions` and does not persist or otherwise consume
-it (the former standalone rewrite pass is gone).
+The stitcher collects it into `Item.figureDescriptions`; `ResolvedQuestion`
+carries them (`figureDescriptions`, plus the nearest parent's inside
+`parentContext`) so the post-merge context pass can reason about figures
+WITHOUT re-sending an image.
 
 ### 3.6 Page persistence
 
@@ -389,7 +446,9 @@ The function assembles:
 - `ocrModel`
 - `survivedValidation`
 - `isRelevant`
-- `fnVersion: 3`
+- `fnVersion: OCR_FN_VERSION` (currently `4`; a bump invalidates every cached
+  page stage, and `extract-questions` only rebuilds page results whose step
+  rows carry the current version)
 
 A page can therefore be `ocrStatus = "completed"` while
 `survivedValidation = false` (best-effort text on the final stage-1 attempt).
@@ -399,11 +458,12 @@ A page can therefore be `ocrStatus = "completed"` while
 Gated on:
 
 ```ts
-extraction.survivedValidation && extraction.parsedData && hasAnyFigure
+extraction.survivedValidation && mergedPage has ≥ 1 resolved box
 ```
 
-where `hasAnyFigure` comes from the **stage-1** partial data, not from the
-merged data.
+The gate is the MERGED entity/fragment figure state (question, solution and
+option boxes), not the stage-1 `hasAnyFigure` flag: stage 2 is the figure
+authority.
 
 Cached `extract-figures` output is reused when it is an array. Otherwise:
 
@@ -1055,17 +1115,21 @@ not the actual step id used for caching.
 4. **The completeness gate ignores `survivedValidation` and `isRelevant`.** It
    only checks status + non-empty text. An irrelevant page with empty text
    fails the document.
-5. **Stage 2 is page-wide gated.** If `hasAnyFigure` is false or the
-   inventory is empty, no stage-2 call happens and no figures are produced,
-   even if the page actually contains a diagram.
+5. **Stage 2 is analysis-driven and triple-gated.** It runs only when the
+   page has a content block, stage 1 reports `hasAnyFigure`, AND at least one
+   block is flagged `canNeedFigure`; text-only pages and pages whose blocks
+   were all ruled out never pay for it. It receives the page image plus only
+   the flagged blocks' transcribed text — the list is a suspicion list, and a
+   supplied block may turn out to need no figure at all.
 6. **Stage-2 path discipline.** Unknown paths are dropped with a warning;
-   duplicate paths are a non-retriable `OcrMergeError`. Path echo must be
-   exact after canonicalization.
+   duplicate paths keep the first item with a warning. Paths must be exact
+   after canonicalization or the boxes cannot bind to transcribed content.
 7. **Coordinates are normalized before the merge.** Stage 2 asks for 0–1000
    integers; parsing converts to 0–1 fractions page-wide (or per item for
    stray scales). The merge never rescales; crops assume 0–1.
-8. **Figure extraction needs stage-2 boxes.** No stage 2 → no crops. The gate
-   uses stage-1 `hasAnyFigure`, not the merged entity figure state.
+8. **Figure extraction needs resolved boxes.** No accepted box → no crops.
+   The gate is the merged figure state; a `missing_figure` issue has no crop
+   to fall back on inside its own page.
 9. **Page image is fetched once per figure crop.** Correct but N fetches per
    page.
 10. **`step.invoke` recovery reuses a step id.** The “missing parsed data”

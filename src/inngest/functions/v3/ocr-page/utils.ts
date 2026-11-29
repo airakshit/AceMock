@@ -8,6 +8,7 @@
  * boxes), which is exactly what downstream stitching consumes.
  */
 import {
+  EntityIssue,
   PartialEntity,
   PartialPageParseResult,
   Stage2BoundingBoxResult,
@@ -15,7 +16,6 @@ import {
   pageSchema,
   stage2RootSchema,
 } from "./partial-schemas";
-import { OcrMergeError } from "./errors";
 import {
   BoundingBox,
   OptionContent,
@@ -564,10 +564,13 @@ function repairStage2ItemScale(item: Stage2Item): void {
 }
 
 /**
- * One entity stage 2 must analyse. Stage 1 makes NO figure judgement, so
- * every entity carrying transcribable content is sent: stage 2 decides
- * whether each one requires a figure, resolves ambiguity, and assigns the
- * page's diagrams to the correct entity/part.
+ * A stage-1 content entity that stage-2 items may bind to, keyed by path.
+ *
+ * Stage 2 RECEIVES this inventory (prompts.buildStage2BoundingBoxPrompt) so it
+ * judges figure need from the transcribed text instead of re-reading the
+ * page, and the same list is the BINDING CONTRACT used by the merge: a
+ * stage-2 item is accepted only for a path that exists here, because that is
+ * the only way its boxes can be attached to transcribed content.
  *
  * `path: null` is the unlabeled continuation entity. At most one such entity
  * can be addressed (a null stage-2 item binds to exactly one entity), so
@@ -577,50 +580,82 @@ function repairStage2ItemScale(item: Stage2Item): void {
 export interface Stage2Entity {
   /** Verbatim printed path, or null for the unlabeled continuation entity. */
   path: string[] | null;
-  /** Stage-1 question stem text, when printed — stage 2 analyses figure need from it. */
+  /**
+   * Stage-1 question stem text, supplied only when stage 1 flagged the
+   * question `canNeedFigure`. Empty string when the block exists but prints no
+   * words (a figure-only block) — stage 2 analyses figure need from this text
+   * and must still receive such a block. `undefined` means the question was
+   * not supplied (no question block, or stage 1 ruled one out).
+   */
   questionText?: string;
-  /** Stage-1 solution body text, when printed — judged independently of the question. */
+  /**
+   * Stage-1 solution body text, supplied only when stage 1 flagged the
+   * solution `canNeedFigure` — judged independently of the question.
+   */
   solutionText?: string;
-  /** Stage-1 printed text of each option, keyed by option letter. */
+  /**
+   * Stage-1 printed text of each option, keyed by option letter. Supplied with
+   * a flagged question (or an options-only page-top fragment).
+   */
   optionTexts?: Partial<Record<"A" | "B" | "C" | "D", string>>;
 }
 
 type ContentHolder = {
-  question?: { text?: string | null } | null;
-  solution?: { text?: string | null } | null;
+  question?: { text?: string | null; canNeedFigure?: boolean } | null;
+  solution?: { text?: string | null; canNeedFigure?: boolean } | null;
   options?: Record<string, { text?: string | null } | null> | null;
 };
 
 /**
- * Builds a stage-2 entity from one content holder, or null when the holder
- * carries nothing worth analysing.
+ * Builds a stage-2 entity from one content holder, or null when stage 1 saw no
+ * chance of a figure there.
  *
- * A present question/options block is ALWAYS kept — even with empty text —
- * because a block that prints no words is very likely a figure-only block
- * and stage 2 must be told it exists so it can find its diagram. A solution
- * block is kept only when it prints text; a bare answer-row solution
- * (answerValue only) never needs a figure.
+ * The holder's `canNeedFigure` flags (stage 1's possibility screen) are the
+ * filter: a block is handed over only when its own flag is not `false`, and
+ * only the flagged parts are. The two flags are independent — a question that
+ * may need a figure does not drag in a self-contained solution, and a
+ * solution that may need one is analysed even when its question is ruled out.
+ *
+ * A flagged question is ALWAYS kept — even with empty text — because a block
+ * that prints no words is very likely a figure-only block and stage 2 must be
+ * told it exists so it can find its diagram. Its text is kept as the empty
+ * string so the prompt can distinguish "question block with no words" from
+ * "no question block". A flagged solution is kept only when it prints text; a
+ * bare answer-row solution (answerValue only) never needs a figure. An
+ * options-only holder (the page-top continuation of a question whose stem was
+ * on the previous page) carries no flag of its own and is always kept, since a
+ * diagram-only option has nothing to flag.
  */
 function stage2EntityFrom(
   path: string[] | null,
   holder: ContentHolder,
 ): Stage2Entity | null {
-  const hasQuestionBlock = holder.question != null;
-  const hasOptionsBlock = holder.options != null;
   const solutionText = holder.solution?.text?.trim() || undefined;
-  if (!hasQuestionBlock && !hasOptionsBlock && !solutionText) return null;
+  const questionSuspected =
+    holder.question != null && holder.question.canNeedFigure !== false;
+  const solutionSuspected =
+    solutionText != null && holder.solution?.canNeedFigure !== false;
+  const optionsOnlyHolder =
+    holder.question == null && holder.solution == null && holder.options != null;
+  if (!questionSuspected && !solutionSuspected && !optionsOnlyHolder) {
+    return null;
+  }
 
-  const questionText = holder.question?.text?.trim() || undefined;
+  const questionText = questionSuspected
+    ? (holder.question?.text?.trim() ?? "")
+    : undefined;
   const optionTexts: Partial<Record<"A" | "B" | "C" | "D", string>> = {};
-  for (const key of ["A", "B", "C", "D"] as const) {
-    const text = holder.options?.[key]?.text?.trim();
-    if (text) optionTexts[key] = text;
+  if (questionSuspected || optionsOnlyHolder) {
+    for (const key of ["A", "B", "C", "D"] as const) {
+      const text = holder.options?.[key]?.text?.trim();
+      if (text) optionTexts[key] = text;
+    }
   }
 
   return {
     path,
     questionText,
-    solutionText,
+    solutionText: solutionSuspected ? solutionText : undefined,
     optionTexts: Object.keys(optionTexts).length > 0 ? optionTexts : undefined,
   };
 }
@@ -647,10 +682,12 @@ function mergeStage2Entity(
 }
 
 /**
- * Collects EVERY entity stage 2 must analyse, derived from a stage-1 result.
- * The page-top continuation fragment comes first (addressed by its refPath,
- * or the synthetic "@start" slot), followed by the page's entities in
- * printed order. Entities sharing a printed path are merged into one entry.
+ * Collects every entity stage 2 must analyse, derived from a stage-1 result:
+ * only the blocks stage 1 flagged `canNeedFigure` (its possibility screen),
+ * with just the flagged parts' text. The page-top continuation fragment comes
+ * first (addressed by its refPath, or the synthetic "@start" slot), followed
+ * by the page's entities in printed order. Entities sharing a printed path are
+ * merged into one entry.
  */
 export function collectStage2Entities(
   stage1: PartialPageParseResult,
@@ -756,22 +793,25 @@ function toBoundingBoxes(
  * Merges stage-1 text extraction with stage-2 figure analysis into the
  * super-schema shape.
  *
- * Stage 1 is figure-blind; stage 2 owns every figure decision. MERGE RULES
- * (stage-2 slip-ups are tolerated with warnings; they must never fail the
- * page, only degrade figure resolution):
- *  1. Duplicate path in stage-2 items → OcrMergeError (one item per entity is
- *     the binding contract; duplicates are ambiguous, not lossy)
- *  2. Stage-2 item whose path is not in the analysed inventory (see
- *     collectStage2Entities) → WARN + ignore the whole item; its boxes are
- *     hallucinations
+ * Stage 2 receives only the blocks stage 1 flagged as possibly needing a
+ * figure and owns the figure verdict; the merge applies it per entity and
+ * never fails the page over a stage-2 slip:
+ *  1. Duplicate path in stage-2 items → WARN + keep the first item
+ *  2. Stage-2 item whose path stage 1 never transcribed → WARN + ignore the
+ *     whole item (there is no text to attach its boxes to)
  *  3. Stage-2 needsFigure=false → the entity needs no figure: any boxes it
- *     still reported are contradictory and dropped, no failure is recorded
+ *     still reported are contradictory and dropped, `missing_figure` cleared
  *  4. Stage-2 noMatchingFigure=true → a figure was required but none on this
- *     page matches: boxes (if any) are dropped and `figureNotFound` is set
- *  5. Stage-2 needsFigure=true with no boxes → `figureNotFound` (the
- *     `figure_unresolved` failure reason downstream)
- *  6. Multiple pathless content entities: only the first can be addressed by
+ *     page matches: boxes (if any) are dropped, `missing_figure` recorded
+ *  5. Stage-2 needsFigure=true with no boxes → `missing_figure` recorded
+ *  6. Resolved boxes for the path → `missing_figure` cleared (even when
+ *     stage 1 reported it)
+ *  7. `incomplete_text` from stage 1 always survives the page merge — it is
+ *     re-tried after cross-page stitching by the context pass
+ *  8. Multiple pathless content entities: only the first can be addressed by
  *     the single null stage-2 item (collectStage2Entities keeps the first)
+ *  9. `figureNotFound` is DERIVED from the final issues list, so the failure
+ *     reason downstream and the issue can never disagree
  *
  * `figureDescription` is carried only when a figure was actually found and
  * kept (≥1 box, no needsFigure=false/noMatchingFigure): stage 2 is the only
@@ -792,19 +832,25 @@ export function mergeStage1AndStage2(
     collectStage2Entities(stage1).map((entity) => pathKey(entity.path)),
   );
 
+  // A path outside the inventory is unusable (no text to attach a figure to)
+  // and a repeated path is model noise, so both are warned about and dropped
+  // instead of failing the page.
   const stage2Map = new Map<string, Stage2Item>();
   for (const item of stage2.items ?? []) {
     const key = pathKey(item.path);
     if (stage2Map.has(key)) {
-      throw new OcrMergeError(
-        `Duplicate stage-2 entry for path ${key === "[]" ? "<unlabeled>" : JSON.stringify(item.path ?? [])}.`,
+      console.warn(
+        `[v3-ocr] Stage-2 reported ${
+          key === "[]" ? "the unlabeled continuation entity" : `path ${key}`
+        } more than once; keeping the first item and ignoring the duplicate.`,
       );
+      continue;
     }
     if (!analyzedKeys.has(key)) {
       console.warn(
-        `[v3-ocr] Stage-2 reported bounding boxes for ${
-          key === "[]" ? "the unlabeled continuation entity" : `path ${JSON.stringify(item.path ?? [])}`
-        } which was not in the analysed inventory; ignoring that item.` +
+        `[v3-ocr] Stage-2 reported figures for ${
+          key === "[]" ? "the unlabeled continuation entity" : `path ${key}`
+        } which stage 1 never transcribed; ignoring that item.` +
           ` Stage-2 item: ${JSON.stringify(item)}`,
       );
       continue;
@@ -812,26 +858,20 @@ export function mergeStage1AndStage2(
     stage2Map.set(key, item);
   }
 
-  // Per-path figure resolution + description. Stage 2 is the only stage that
-  // SEES the figure, so its description is the durable record of what the
-  // localized diagram depicts — but only when a figure was actually FOUND
-  // and kept (≥1 box, no needsFigure=false, no noMatchingFigure).
-  const figureDescriptionByKey = new Map<string, string>();
-  const figureNotFoundByKey = new Map<string, boolean>();
+  /** Boxes stage 2 reported for the parts of one item (before overrides). */
+  const countBoxes = (item: Stage2Item): number =>
+    (item.questionFigures?.length ?? 0) +
+    (item.solutionFigures?.length ?? 0) +
+    Object.values(item.optionFigures ?? {}).filter(Boolean).length;
+
+  // needsFigure=false and noMatchingFigure=true both invalidate whatever
+  // boxes were reported. Clear them ONCE here, so every consumer below only
+  // ever sees accepted boxes.
   for (const [key, item] of stage2Map) {
     const describe =
       key === "[]" ? "the unlabeled continuation entity" : `path ${key}`;
-    const keptBoxes =
-      (item.questionFigures?.length ?? 0) > 0 ||
-      (item.solutionFigures?.length ?? 0) > 0 ||
-      Object.values(item.optionFigures ?? {}).some(Boolean);
-
-    // needsFigure=false → the entity needs no figure; any boxes are
-    // contradictory output and are dropped (no failure recorded).
-    // noMatchingFigure=true → a figure was required but none matched; any
-    // boxes are untrustworthy and dropped, and the failure is recorded.
     if (item.needsFigure === false || item.noMatchingFigure === true) {
-      if (keptBoxes) {
+      if (countBoxes(item) > 0) {
         console.warn(
           `[v3-ocr] Stage-2 reported ${
             item.needsFigure === false ? "needsFigure=false" : "noMatchingFigure=true"
@@ -847,27 +887,45 @@ export function mergeStage1AndStage2(
         D: undefined,
       };
       item.figureDescription = undefined;
-      figureNotFoundByKey.set(key, item.needsFigure === false ? false : true);
-      continue;
-    }
-
-    if (keptBoxes) {
-      figureNotFoundByKey.set(key, false);
-      const description = item.figureDescription?.trim();
-      if (description) figureDescriptionByKey.set(key, description);
-      continue;
-    }
-
-    // needsFigure=true with no boxes: the required figure was not resolved.
-    // needsFigure absent with no boxes: stage 2 gave no verdict at all — leave
-    // the entity's figure state unknown rather than inventing a failure.
-    if (item.needsFigure === true) {
-      figureNotFoundByKey.set(key, true);
+    } else if (item.needsFigure === true && countBoxes(item) === 0) {
       console.warn(
-        `[v3-ocr] Stage-2 judged needsFigure=true for ${describe} but resolved no diagram; marking figureNotFound=true there.`,
+        `[v3-ocr] Stage-2 judged needsFigure=true for ${describe} but resolved no diagram; recording missing_figure there.`,
       );
     }
   }
+
+  /**
+   * Final `issues` for one entity, from its stage-1 issues plus stage 2's
+   * independent figure verdict:
+   *  1. resolved boxes            → missing_figure removed (figure exists)
+   *  2. needsFigure=false         → missing_figure removed (none needed)
+   *  3. needsFigure=true, no box  → missing_figure added (needed, not found)
+   *  4. noMatchingFigure=true     → missing_figure added (confident negative)
+   * `incomplete_text` is a text-level issue stage 2 has no evidence about, so
+   * it always survives to the post-merge context pass.
+   */
+  const resolveIssues = (
+    stage1Issues: readonly EntityIssue[],
+    item: Stage2Item | undefined,
+  ): EntityIssue[] => {
+    const issues = new Set<EntityIssue>(stage1Issues);
+    if (!item) return [...issues]; // no verdict → keep stage 1's reading
+    if (countBoxes(item) > 0 || item.needsFigure === false) {
+      issues.delete("missing_figure");
+    } else if (item.needsFigure === true || item.noMatchingFigure === true) {
+      issues.add("missing_figure");
+    }
+    return [...issues];
+  };
+
+  /** A figure exists for this entity when stage 2 attached any box. */
+  const figureNotFoundFor = (
+    issues: EntityIssue[],
+    item: Stage2Item | undefined,
+  ): boolean | undefined => {
+    if (issues.includes("missing_figure")) return true;
+    return item ? false : undefined;
+  };
 
   let unlabeledStage1Consumed = false;
 
@@ -994,6 +1052,7 @@ export function mergeStage1AndStage2(
       entity.path,
     );
     const options = mergeOptions(entity.options, stage2Item, entity.path);
+    const issues = resolveIssues(entity.issues ?? [], stage2Item);
 
     return {
       path: entity.path,
@@ -1002,9 +1061,11 @@ export function mergeStage1AndStage2(
       solution,
       options,
       answerKey: entity.answerKey,
-      figureDescription:
-        figureDescriptionByKey.get(pathKey(entity.path)) ?? undefined,
-      figureNotFound: figureNotFoundByKey.get(pathKey(entity.path)) ?? undefined,
+      issues,
+      // Only a figure actually FOUND and kept carries a description: stage 2
+      // is the only stage that SEES the diagram.
+      figureDescription: stage2Item?.figureDescription?.trim() || undefined,
+      figureNotFound: figureNotFoundFor(issues, stage2Item),
     };
   });
 
@@ -1041,6 +1102,8 @@ export function mergeStage1AndStage2(
     );
     const options = mergeOptions(fragment.options, stage2Item, refPath ?? undefined, describe);
 
+    const issues = resolveIssues(fragment.issues ?? [], stage2Item);
+
     return {
       refPath,
       obj: {
@@ -1049,8 +1112,9 @@ export function mergeStage1AndStage2(
         solution,
         options,
         answerKey: fragment.answerKey,
-        figureDescription: figureDescriptionByKey.get(key) ?? undefined,
-        figureNotFound: figureNotFoundByKey.get(key) ?? undefined,
+        issues,
+        figureDescription: stage2Item?.figureDescription?.trim() || undefined,
+        figureNotFound: figureNotFoundFor(issues, stage2Item),
       },
     };
   };

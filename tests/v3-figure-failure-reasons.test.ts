@@ -6,8 +6,10 @@ import {
 import {
   buildFailureReasons,
   deriveFigureFailureReason,
+  deriveTextFailureReason,
   FIGURE_FAILURE_REASONS,
   READINESS_REASONS,
+  TEXT_FAILURE_REASONS,
 } from "../src/inngest/functions/v3/extract-questions/readiness";
 
 /**
@@ -17,8 +19,12 @@ import {
  * repository inserts pipeline values straight into the enum array.
  */
 describe("failure reasons: pipeline <-> db enum sync", () => {
-  it("readiness + figure groups exactly partition the canonical list", () => {
-    const union = [...READINESS_REASONS, ...FIGURE_FAILURE_REASONS].sort();
+  it("readiness + figure + text groups exactly partition the canonical list", () => {
+    const union = [
+      ...READINESS_REASONS,
+      ...FIGURE_FAILURE_REASONS,
+      ...TEXT_FAILURE_REASONS,
+    ].sort();
     expect(union).toEqual([...FAILURE_REASONS].sort());
   });
 
@@ -34,6 +40,15 @@ describe("failure reasons: pipeline <-> db enum sync", () => {
       "missing answer key",
     ]);
     expect(buildFailureReasons([], "figure_unresolved")).toEqual(["figure_unresolved"]);
+    expect(buildFailureReasons([], null, "incomplete_text")).toEqual([
+      "incomplete_text",
+    ]);
+  });
+
+  it("derivation: unresolved incomplete text -> incomplete_text", () => {
+    expect(deriveTextFailureReason(true)).toBe("incomplete_text");
+    expect(deriveTextFailureReason(false)).toBeNull();
+    expect(deriveTextFailureReason(undefined)).toBeNull();
   });
 
   it("derivation: figureNotFound true -> figure_unresolved", () => {

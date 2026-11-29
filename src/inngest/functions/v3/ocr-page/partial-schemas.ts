@@ -50,6 +50,26 @@ const subjectEnum = z.enum([
 ]);
 
 /**
+ * Per-entity CONTENT ISSUES. Stage 1 transcribes the page and reports, for
+ * each entity, whether its content is perceptibly broken:
+ *
+ *  - `missing_figure`: the text needs a figure to be understood, but no
+ *    figure is present with it. Stage 2 corroborates or refutes this (see
+ *    mergeStage1AndStage2): a stage-2 "needs no figure" verdict clears it, a
+ *    stage-2 "needs a figure" verdict without a box sets it, and a resolved
+ *    box clears it.
+ *  - `incomplete_text`: the question/options/solution read as cut off or
+ *    lacking context (a mangled cross-page join, a stem that starts
+ *    mid-sentence, missing premises). These are re-tried after stitching by
+ *    the context pass, which must state resolved or unresolved.
+ */
+export const ENTITY_ISSUES = ["missing_figure", "incomplete_text"] as const;
+
+export const entityIssueSchema = z.enum(ENTITY_ISSUES);
+
+export type EntityIssue = (typeof ENTITY_ISSUES)[number];
+
+/**
  * The strict JSON schema expresses "absent" with the STRING "null" for
  * enum/number fields (and nullable types with JSON null). Map both — plus
  * empty strings — to undefined BEFORE the inner schema, so a schema-permitted
@@ -134,9 +154,10 @@ const answerValueSchema = z.preprocess(
 );
 
 /**
- * A text block — content transcribed verbatim. Stage 1 makes NO figure
- * judgement at all: figure requirement, ambiguity analysis and figure
- * assignment are entirely stage 2's job.
+ * A text block — content transcribed verbatim. Stage 1 makes NO RESOLVED figure
+ * judgement: which figure belongs where, how many there are and whether one is
+ * missing are entirely stage 2's job. Stage 1 only screens for POSSIBILITY
+ * (`canNeedFigure`, below).
  */
 const textBlockSchema = z.object({
   text: z
@@ -144,14 +165,33 @@ const textBlockSchema = z.object({
     .optional(),
 });
 
+/**
+ * Cheap POSSIBILITY screen — NOT a verdict. `true` when the block has ANY
+ * chance of needing a figure (it references/describes/assumes a drawing, its
+ * options differ only by data a drawing would supply, or it prints no words at
+ * all because it is figure-only); `false` only when the block is certainly
+ * self-contained. Stage 2 receives just the flagged blocks
+ * (utils.collectStage2Entities) and makes the real decision.
+ *
+ * Absent → `true`: a non-compliant response must not silently hide a block
+ * from figure analysis.
+ */
+const canNeedFigureSchema = booleanSchema
+  .nullish()
+  .transform((value) => value ?? true);
+
 const questionSchema = textBlockSchema.extend({
   marks: numberSchema,
   subject: subjectSchema,
+  /** Any chance this question needs a figure? Stage-2 input filter. */
+  canNeedFigure: canNeedFigureSchema,
 });
 
 const solutionSchema = textBlockSchema.extend({
   marks: numberSchema,
   subject: subjectSchema,
+  /** Any chance this solution needs a figure? Stage-2 input filter. */
+  canNeedFigure: canNeedFigureSchema,
   // Final solution value if possible.
   answerValue: answerValueSchema.optional(),
 });
@@ -174,6 +214,12 @@ const optionsSchema = z.preprocess(
   }),
 );
 
+/** Issue list: null/absent collapses to [] and duplicates are removed. */
+const issuesSchema = z
+  .array(entityIssueSchema)
+  .nullish()
+  .transform((value) => Array.from(new Set(value ?? [])));
+
 /**
  * One page-boundary FRAGMENT: exactly the entity shape minus `path`.
  *
@@ -181,8 +227,8 @@ const optionsSchema = z.preprocess(
  * (question / solution / options / answerKey / passage) — there is no
  * separate `kind` flag, so a kind/fields mismatch is impossible. Content
  * printed at a page edge (a cut entity) lives here, never in `entities`.
- * Figure requirement, ambiguity and figure assignment are entirely stage 2's
- * job: this stage records content only.
+ * Stage 1 records content and any content issues it can see (`issues`); it
+ * makes NO figure verdict — stage 2 decides figures from the page image.
  */
 export const fragmentSchema = z.object({
   passage: passageSchema.optional(),
@@ -190,6 +236,8 @@ export const fragmentSchema = z.object({
   solution: solutionSchema.optional(),
   options: optionsSchema.optional(),
   answerKey: answerKeySchema,
+  /** Content issues observed while transcribing this entity. */
+  issues: issuesSchema,
 });
 
 /**
@@ -460,8 +508,13 @@ const questionAndSolutionJsonSchema = {
       description:
         "SOLUTION block only. The FINAL VALUE of the worked solution (subjective / numeric). Only when 100% confirmed correct from the printed derivation; never guessed; not for explanation-type answers. Used downstream to cross-check which option is correct.",
     },
+    canNeedFigure: {
+      type: "boolean",
+      description:
+        'POSSIBILITY screen, not a verdict: true when this block has ANY chance of needing a figure, false only when it is certainly self-contained. True for a text reference to a figure/diagram/graph/circuit; named drawn objects (triangle ABC, circle O, the shaded region); a quantity asked for whose value is printed nowhere; options differing only by data a drawing supplies; and for a block that prints no words at all (figure-only). False for self-contained text, grammar/comprehension content, and solutions that are pure algebra over printed data. When in doubt use true — false permanently hides the block from figure analysis, true only costs a closer look. Never true merely because a diagram sits beside the block (adjacency is zero evidence). A block whose issues include "missing_figure" must be true.',
+    },
   },
-  required: ["text", "marks", "subject"],
+  required: ["text", "marks", "subject", "canNeedFigure"],
   additionalProperties: false,
 } as const;
 
@@ -514,8 +567,21 @@ const fragmentJsonSchema = {
       description:
         "Printed MCQ answer key. Answer-ROW entities (key tables / standalone printed answers) carry only path + answerKey and/or solution.answerValue — never question/options content. Never set for a question entity unless the key is printed on it.",
     },
+    issues: {
+      type: "array",
+      items: { type: "string", enum: ["missing_figure", "incomplete_text"] },
+      description:
+        'Content problems you can SEE for this entity. "missing_figure": the text needs a figure/diagram to be understood or answered, but none is present with the entity on this page. "incomplete_text": the text is cut off, starts mid-sentence, or visibly lacks context needed to understand it. Empty array when nothing is wrong; never omit.',
+    },
   },
-  required: ["passage", "question", "solution", "options", "answerKey"],
+  required: [
+    "passage",
+    "question",
+    "solution",
+    "options",
+    "answerKey",
+    "issues",
+  ],
   additionalProperties: false,
 } as const;
 
@@ -672,13 +738,13 @@ const stage2ItemJsonSchema = {
       type: ["array", "null"],
       items: { type: "string" },
       description:
-        "The entity's printed label chain echoed EXACTLY, character-for-character (same labels, form, order) — a mismatched echo loses the figure entirely. Null echoes the unlabeled continuation entity; [\"@start\"] echoes the page-top fragment slot. Always echo the OWNING entity's path — the entity whose content the figure matches — never the path printed next to the figure (a figure may sit under a neighboring question's label).",
+        'The supplied block\'s printed label chain, echoed VERBATIM (same labels, form and order): e.g. ["4","ii"]. Copy it from the supplied block list — never re-derive it from the page image. Null for the unlabeled continuation block at the page top. Exactly one item per supplied block.',
     },
     questionFigures: {
       type: ["array", "null"],
       items: stage2BoundingBoxJsonSchema,
       description:
-        "ONE box per separate diagram belonging to the entity's question stem, decided by analysing the stem text (explicit figure references, named drawn objects, data only a drawing supplies). Empty array when the stem needs no figure or its diagram is not on THIS page (e.g. it sits on the other page of a split entity). Box every scattered piece that belongs to the stem.",
+        "ONE box per separate diagram belonging to the entity's question stem. The stem text is supplied: judge the need from it (explicit figure references, named drawn objects, data only a drawing supplies), then localize a diagram that matches its specified labels/shape/values. Empty array when the stem needs no figure or its diagram is not on THIS page (e.g. it sits on the other page of a split entity). Box every scattered piece that belongs to the stem.",
     },
     solutionFigures: {
       type: ["array", "null"],
@@ -694,12 +760,12 @@ const stage2ItemJsonSchema = {
     needsFigure: {
       type: ["boolean", "null"],
       description:
-        "YOUR analysis verdict — does this entity's content REQUIRE a figure to be understood/answered, or assume one exists? Stage 1 made NO figure judgement; this is the only decision point in the pipeline. True evidence: explicit figure references (\"from the figure\", \"as shown\"); named drawn objects (\"triangle ABC\", \"the shaded region\"); missing data only a drawing supplies (the correct option cannot be determined from the printed text alone). False evidence: fully self-contained text; options derivable by algebra over printed data; a nearby diagram whose labels do not appear in this text (adjacency is ZERO evidence — that figure belongs to a neighboring question). FALSE means the entity needs no figure: all figure arrays empty/null, noMatchingFigure false.",
+        "YOUR analysis verdict — does this block's content REQUIRE a figure to be understood/answered, or assume one exists? Decided from the block's own printed text, never from where diagrams sit. True evidence: explicit figure references (\"from the figure\", \"as shown\"); named drawn objects (\"triangle ABC\", \"the shaded region\"); missing data only a drawing supplies (the correct option cannot be determined from the printed text alone). False evidence: fully self-contained text; options derivable by algebra over printed data; a nearby diagram whose labels do not appear in this text (adjacency is ZERO evidence — that figure belongs to a neighboring question). FALSE means the block needs no figure: all figure arrays empty/null, noMatchingFigure false.",
     },
     noMatchingFigure: {
       type: ["boolean", "null"],
       description:
-        "When needsFigure is true — set true after reading the supplied texts and examining the whole page and finding NO diagram that genuinely corresponds. Never guess boxes. False whenever a genuine match exists (and when needsFigure is false).",
+        "When needsFigure is true — set true after reading the supplied text and examining the whole page and finding NO diagram that genuinely corresponds. A diagram whose labels, shape/topology or printed values contradict what the text specifies does NOT correspond, and nor does a merely similar one: never extract it. Never guess boxes. False whenever a genuine match exists (and when needsFigure is false).",
     },
     figureDescription: {
       type: ["string", "null"],

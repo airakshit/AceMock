@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { OcrMergeError } from "../src/inngest/functions/v3/ocr-page/errors";
 import {
   collectStage2Entities,
   mergeStage1AndStage2,
@@ -118,12 +117,15 @@ describe("v3 two-stage OCR: stage-1 parsing", () => {
           },
           answerKey: "C",
           answerValue: null,
+          // Stage 1 makes no figure verdict any more; the key is stripped.
+          needsFigure: true,
         },
       ],
     });
 
     const entity = parsed.entities[0];
     expect(entity.path).toEqual(["4", "ii"]);
+    expect(entity).not.toHaveProperty("needsFigure");
     expect(entity.question?.text).toBe("Sub question (ii).");
     expect(entity.question).not.toHaveProperty("needsFigure");
     expect(entity.options?.A?.text).toBe("a");
@@ -214,6 +216,55 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     ]);
   });
 
+  it("sends only the blocks stage 1 flagged as possibly needing a figure", () => {
+    const parsed = stage1({
+      pageNo: 1,
+      isRelevant: true,
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
+      sections: null,
+      entities: [
+        {
+          path: ["1"],
+          question: { text: "q1", canNeedFigure: false },
+          solution: null,
+          options: null,
+          answerKey: null,
+        },
+        {
+          path: ["2"],
+          question: { text: "q2", canNeedFigure: true },
+          solution: null,
+          options: null,
+          answerKey: null,
+        },
+        {
+          // A flagged solution is analysed on its own, without the question
+          // stage 1 ruled out — the two flags are independent.
+          path: ["3"],
+          question: { text: "q3", canNeedFigure: false },
+          solution: { text: "s3", canNeedFigure: true },
+          options: null,
+          answerKey: null,
+        },
+        {
+          path: ["4"],
+          question: { text: "q4", canNeedFigure: false },
+          solution: { text: "s4", canNeedFigure: false },
+          options: { A: { text: "a4" } },
+          answerKey: null,
+        },
+      ],
+    });
+
+    expect(collectStage2Entities(parsed)).toEqual([
+      { path: ["2"], questionText: "q2" },
+      { path: ["3"], solutionText: "s3" },
+    ]);
+  });
+
   it("keeps a figure-only block so stage 2 can find its diagram", () => {
     const parsed = stage1({
       pageNo: 1,
@@ -235,8 +286,11 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     });
 
     // The block prints no words — very likely a diagram-only stem. Stage 2
-    // must know it exists even though there is no text to analyse.
-    expect(collectStage2Entities(parsed)).toEqual([{ path: ["4", "ii"] }]);
+    // must know it exists even though there is no text to analyse; the empty
+    // string distinguishes "question block with no words" from "no question".
+    expect(collectStage2Entities(parsed)).toEqual([
+      { path: ["4", "ii"], questionText: "" },
+    ]);
   });
 
   it("keeps only the first unlabeled content entity (one null stage-2 slot)", () => {
@@ -428,10 +482,9 @@ describe("v3 two-stage OCR: merge (strict)", () => {
     expect(merged.entities[0].question?.figures).toEqual([unitBox]);
   });
 
-  it("keeps the duplicate stage-2 path hard error (ambiguous, not lossy)", () => {
-    // Stage-1 requests ["1"]; stage-2 echoes it twice â€” the first echo
-    // binds, the second cannot be merged losslessly, so this stays a hard
-    // error (duplicates are ambiguous, not skippable).
+  it("tolerates a duplicated stage-2 path (stage 2 reads the page alone)", () => {
+    // Stage 2 no longer echoes an inventory: a repeated path is model noise.
+    // The first item wins, the duplicate is warned about, the page survives.
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
@@ -464,7 +517,8 @@ describe("v3 two-stage OCR: merge (strict)", () => {
         optionFigures: null,
       },
     ]);
-    expect(() => mergeStage1AndStage2(s1, s2)).toThrow(OcrMergeError);
+    const merged = mergeStage1AndStage2(s1, s2);
+    expect(merged.entities[0].question?.figures).toEqual([unitBox]);
   });
 
   it("keeps two unlabeled entities when stage 2 reports nothing (no false failures)", () => {
@@ -1173,39 +1227,58 @@ describe("v3 two-stage OCR: page-boundary fragments", () => {
 });
 
 describe("v3 two-stage OCR: prompt contracts", () => {
-  it("stage 1 performs no figure analysis", () => {
-    // Stage 1 is figure-blind: no flags, no descriptions, no coordinates.
+  it("stage 1 reports content issues but makes no figure verdict", () => {
     expect(structuredTextExtractionPromptV3).not.toContain("needsFigure");
-    expect(structuredTextExtractionPromptV3).not.toContain("figureDescription");
+    expect(structuredTextExtractionPromptV3).toContain("missing_figure");
+    expect(structuredTextExtractionPromptV3).toContain("incomplete_text");
     expect(structuredTextExtractionPromptV3).toContain("hasAnyFigure");
     expect(structuredTextExtractionPromptV3).toContain(
-      "## NEEDSFIGURE \u2014 only page-level `hasAnyFigure` here",
+      "ADJACENCY IS ZERO EVIDENCE",
+    );
+    // The possibility screen that filters stage 2's input.
+    expect(structuredTextExtractionPromptV3).toContain("canNeedFigure");
+    expect(structuredTextExtractionPromptV3).toContain(
+      "POSSIBILITY SCREEN, not a verdict",
     );
   });
 
-  it("stage 2 receives every entity and owns the figure decision", () => {
+  it("stage 2 receives the stage-1 blocks and decides need from their text", () => {
     const prompt = buildStage2BoundingBoxPrompt(7, [
-      { path: ["4", "ii"], questionText: "From the given circuit, find x." },
       {
-        path: ["5"],
-        questionText: "A car accelerates uniformly.",
-        optionTexts: { A: "80 m", B: "160 m" },
+        path: ["4", "ii"],
+        questionText: "From the given circuit, the current is:",
+        optionTexts: { A: "$2\\text{ A}$" },
       },
-      { path: null, solutionText: "...continued solution." },
+      { path: null, questionText: "A sphere rolls down the incline shown." },
     ]);
 
-    // Every entity is listed with its echoed path and transcribed text.
     expect(prompt).toContain("page 7");
-    expect(prompt).toContain("4 \u203a ii");
-    expect(prompt).toContain('question text: "From the given circuit, find x."');
-    expect(prompt).toContain('option A text: "80 m"');
-    expect(prompt).toContain("(unlabeled continuation entity)");
-    expect(prompt).toContain('solution text: "...continued solution."');
-    // The full decision is delegated to stage 2.
-    expect(prompt).toContain("Stage 1 made NO figure judgement");
-    expect(prompt).toContain("Emit ONE item for EVERY entity");
-    // Path echo binds boxes to the owning entity, not the printed neighbour.
-    expect(prompt).toContain("ECHO the path of the entity THE FIGURE BELONGS TO");
+    // The transcribed blocks ARE passed in, with their paths and text.
+    expect(prompt).toContain('"path": [\n   "4",\n   "ii"\n  ]');
+    expect(prompt).toContain("From the given circuit, the current is:");
+    expect(prompt).toContain("A sphere rolls down the incline shown.");
+    // The model must not identify blocks itself and must judge from the text.
+    expect(prompt).toContain("do NOT identify blocks");
+    expect(prompt).toContain("ONLY source of content");
+    expect(prompt).toContain("JUDGE ONLY THE SUPPLIED TEXT");
+    expect(prompt).toContain("VERIFY THE MATCH BEFORE BOXING");
+    expect(prompt).toContain("A DIAGRAM THAT DISAGREES IS NOT THAT BLOCK'S FIGURE");
+    expect(prompt).not.toContain("There is no transcription");
+    // A figure may be printed anywhere, including beside another question.
+    expect(prompt).toContain("printed ANYWHERE on the page");
+    // A block may need no figure at all — the list is only a suspicion.
+    expect(prompt).toContain("A QUESTION MAY NEED NO FIGURE AT ALL");
+    expect(prompt).toContain("SUSPICION LIST, NOT A VERDICT");
+    expect(prompt).toContain("MAY OR MAY NOT ACTUALLY HAVE A FIGURE");
+  });
+
+  it("stage 2 inventory never carries stage-1 issues or a figure verdict", () => {
+    const prompt = buildStage2BoundingBoxPrompt(3, [
+      { path: ["9"], questionText: "Find the shaded area." },
+    ]);
+
+    expect(prompt).not.toContain("incomplete_text");
+    expect(prompt).not.toContain("missing_figure");
   });
 
   it("deduplicates identical or overlapping stage-2 bounding boxes during merge", () => {
@@ -1249,5 +1322,115 @@ describe("v3 two-stage OCR: prompt contracts", () => {
 
     const merged = mergeStage1AndStage2(s1, s2);
     expect(merged.entities[0].question?.figures).toHaveLength(1);
+  });
+});
+
+describe("v3 two-stage OCR: issue reconciliation", () => {
+  /** Stage-1 page with one entity carrying the supplied issue fields. */
+  function pageWithEntity(entity: Record<string, unknown>) {
+    return stage1({
+      pageNo: 1,
+      isRelevant: true,
+      hasAnyFigure: true,
+      startRef: ["1"],
+      continuationEntity: null,
+      endRef: ["1"],
+      sections: null,
+      entities: [
+        {
+          path: ["1"],
+          passage: null,
+          question: { text: "From the given circuit, find the current." },
+          solution: null,
+          options: null,
+          answerKey: null,
+          ...entity,
+        },
+      ],
+    });
+  }
+
+  it("parses issues on stage-1 entities and drops a needsFigure echo", () => {
+    const parsed = pageWithEntity({
+      needsFigure: true,
+      issues: ["missing_figure"],
+    });
+
+    expect(parsed.entities[0]).not.toHaveProperty("needsFigure");
+    expect(parsed.entities[0].issues).toEqual(["missing_figure"]);
+  });
+
+  it("clears a stage-1 missing_figure when stage 2 says no figure is needed", () => {
+    const s1 = pageWithEntity({
+      needsFigure: true,
+      issues: ["missing_figure"],
+    });
+    const s2 = stage2([
+      {
+        path: ["1"],
+        questionFigures: [],
+        solutionFigures: [],
+        optionFigures: null,
+        needsFigure: false,
+        noMatchingFigure: false,
+      },
+    ]);
+
+    const entity = mergeStage1AndStage2(s1, s2).entities[0];
+    expect(entity.issues).toEqual([]);
+    expect(entity.figureNotFound).toBe(false);
+  });
+
+  it("records missing_figure when stage 2 needs a figure but reports no box", () => {
+    const s1 = pageWithEntity({ needsFigure: false, issues: [] });
+    const s2 = stage2([
+      {
+        path: ["1"],
+        questionFigures: [],
+        solutionFigures: [],
+        optionFigures: null,
+        needsFigure: true,
+        noMatchingFigure: false,
+      },
+    ]);
+
+    const entity = mergeStage1AndStage2(s1, s2).entities[0];
+    expect(entity.issues).toEqual(["missing_figure"]);
+    expect(entity.figureNotFound).toBe(true);
+  });
+
+  it("clears a stage-1 missing_figure when stage 2 resolves the path's figure", () => {
+    const s1 = pageWithEntity({
+      needsFigure: true,
+      issues: ["missing_figure", "incomplete_text"],
+    });
+    const s2 = stage2([
+      {
+        path: ["1"],
+        questionFigures: [nativeBox],
+        solutionFigures: [],
+        optionFigures: null,
+        needsFigure: true,
+        noMatchingFigure: false,
+        figureDescription: "A circuit with a 12 V battery and R1.",
+      },
+    ]);
+
+    const entity = mergeStage1AndStage2(s1, s2).entities[0];
+    // The figure is now present; the text issue is untouched by stage 2.
+    expect(entity.issues).toEqual(["incomplete_text"]);
+    expect(entity.figureNotFound).toBe(false);
+    expect(entity.question?.figures).toEqual([unitBox]);
+  });
+
+  it("keeps stage-1 missing_figure when stage 2 has no item for the path", () => {
+    const s1 = pageWithEntity({
+      needsFigure: true,
+      issues: ["missing_figure"],
+    });
+
+    const entity = mergeStage1AndStage2(s1, { items: [] }).entities[0];
+    expect(entity.issues).toEqual(["missing_figure"]);
+    expect(entity.figureNotFound).toBe(true);
   });
 });

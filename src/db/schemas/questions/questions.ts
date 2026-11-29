@@ -34,6 +34,9 @@ export const questionDifficutlyEnum = pgEnum("question_difficulty_enum", [
  * - figure resolution: "figure_unresolved" (no figure was found for a
  *                      requested part — stage 2 reported no matching
  *                      diagram on the page, or never delivered boxes)
+ * - text integrity:    "incomplete_text" (the stem reads as cut off /
+ *                      lacking context and the post-merge context pass
+ *                      could not reconstruct it)
  */
 export const FAILURE_REASONS = [
   "missing question",
@@ -41,6 +44,7 @@ export const FAILURE_REASONS = [
   "missing solution",
   "missing answer key",
   "figure_unresolved",
+  "incomplete_text",
 ] as const;
 
 export type QuestionFailureReason = (typeof FAILURE_REASONS)[number];

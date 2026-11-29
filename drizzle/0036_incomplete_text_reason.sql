@@ -1,0 +1,1 @@
+ALTER TYPE "public"."failure_reason_enum" ADD VALUE 'incomplete_text';

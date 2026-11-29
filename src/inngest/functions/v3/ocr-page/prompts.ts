@@ -12,24 +12,18 @@
  * contract, section range strictness, formatting
  * — plus few-shot examples. Do not restate field semantics here.
  *
- * Stage 1 emits NO coordinates and makes NO figure judgement. Figure
- * requirement analysis, ambiguity resolution and figure assignment are
- * entirely stage 2's job.
+ * Stage 1 emits NO coordinates and makes NO RESOLVED figure verdict — only a
+ * cheap possibility screen on each question/solution block (`canNeedFigure`)
+ * and the content issues it can see (`issues`). Stage 2 receives the page image
+ * and ONLY the blocks stage 1 flagged, decides figure need from that supplied
+ * text alone and assigns coordinates by path. The merge applies stage 2's
+ * verdict to stage 1's transcription (see utils.mergeStage1AndStage2).
  */
 
 import type { Stage2Entity } from "./utils";
-/** Verbatim display of an entity's path ("4", "4(ii)"), "(unlabeled)", or the
- *  synthetic page-boundary fragment slots. */
-function displayPath(path: string[] | null): string {
-  if (!path || path.length === 0) return "(unlabeled continuation entity)";
-  if (path.length === 1 && path[0] === "@start") {
-    return 'page-top continuation fragment — echo ["@start"]';
-  }
-  return path.join(" \u203a ");
-}
 
 /**
- * STAGE 1 — text / LaTeX extraction (figure-blind).
+ * STAGE 1 — text / LaTeX extraction + content issues.
  * Identity is the PATH: the chain of printed labels, verbatim.
  */
 export const structuredTextExtractionPromptV3 = `You are an expert OCR and exam parsing engine.
@@ -99,6 +93,8 @@ A page edge can cut ONE entity in half per boundary. The cut piece at the page T
 
 One JSON object. Root keys: "pageNo", "isRelevant", "hasAnyFigure", "startRef", "continuationEntity", "endRef", "sections", "entities" — emit EVERY key on every object you emit, using null for not-applicable values (the full field semantics live in the JSON schema's descriptions). Never omit a key, never emit the string "null".
 
+Every entity AND every continuationEntity additionally carries "issues" (array of issue codes) — see the FIGURE VERDICT & CONTENT ISSUES section below.
+
 Business rules the schema cannot express:
 - Do NOT output duplicate entities for the same path; merge content that the page prints together.
 - Only extract what is on the page. Do not solve questions.
@@ -108,10 +104,27 @@ Business rules the schema cannot express:
 - PATH matching for solutions: a solution block, hint block, or answer block that re-prints (or clearly refers to) a question's label MUST use that QUESTION's own printed path chain VERBATIM — e.g. a solution for question 12 has "path": ["12"], NOT ["Sol.12"], ["Solution 12"], ["H&W12"] or any decorated variant. The same applies inside a "Solutions"/"Hints & Solutions" section: each entry keeps the exact path of the question it answers. Wrong paths silently detach solutions from their questions downstream.
 
 ---
-## NEEDSFIGURE — only page-level \`hasAnyFigure\` here
+## FIGURE VERDICT & CONTENT ISSUES (per entity)
 
-Set the root \`hasAnyFigure\` boolean to \`true\` if ANY figure, diagram, graph, circuit, geometric drawing, or visual illustration appears anywhere on this page, or \`false\` if the page has no figures at all (NEVER \`null\`).
-Beyond \`hasAnyFigure\`, this stage performs NO per-entity figure analysis. Do not decide which specific question, solution, or option needs a diagram, and never emit per-entity figure flags, descriptions, or coordinates. When \`hasAnyFigure\` is \`true\`, a later stage receives the full page image plus your transcription, analyses every entity for figure requirement, resolves any ambiguity, and assigns each figure to its correct question/solution/option. Your only job here is an accurate, clean, render-ready transcription of the printed content plus \`hasAnyFigure\`.
+1. \`hasAnyFigure\` (page level): \`true\` if ANY figure, diagram, graph, circuit, geometric drawing, or visual illustration appears anywhere on this page; \`false\` if the page has none. NEVER \`null\`.
+
+2. \`canNeedFigure\` (per QUESTION and per SOLUTION block, ALWAYS a real boolean, never null) — a cheap POSSIBILITY SCREEN, not a verdict: \`true\` when that block has ANY chance of needing a figure, \`false\` only when it is certainly self-contained.
+   - \`true\` when: the text references a figure/diagram/graph/circuit; it names drawn objects that only a drawing defines (triangle ABC, circle O, the shaded region, the given wave, points/segments/angles it never measures); it asks for a quantity whose value is printed NOWHERE (an angle, a length, a current direction, a graph reading, a position); its options differ only by data a drawing would supply; or the block prints NO words at all (a figure-only block).
+   - \`false\` only when: every quantity, value and relation needed to answer is printed; the content is grammar/comprehension/other plain text with no figure reference; or a solution is pure algebra over printed data.
+   - WHEN IN DOUBT USE \`true\`. This is a filter: a wrongly-false block is never examined by the figure stage again and its figure is lost for good, while a wrongly-true block only costs one closer look later.
+   - Judge each block INDEPENDENTLY: a stem may be \`true\` while its own solution is \`false\`, and vice versa.
+   - ADJACENCY IS STILL ZERO EVIDENCE: never set \`true\` merely because a diagram is printed beside the entity.
+   - Consistency: if you report \`missing_figure\` for a block, that block's \`canNeedFigure\` MUST be \`true\`. The reverse is NOT required — a block whose figure is printed right beside it is still \`true\`.
+   - This flag says only "worth checking". Do NOT decide WHICH figure belongs to the block, HOW MANY there are, or whether a matching figure exists.
+
+3. \`issues\` (per entity, \`[]\` when nothing is wrong) — ONLY these codes exist:
+   - "missing_figure": this entity's own text refers to, depends on, or assumes a figure (a drawing, diagram, graph, circuit, geometric sketch) that is not present with it. Judge from the text only — ADJACENCY IS ZERO EVIDENCE: a diagram printed beside the entity may belong to a NEIGHBOR. Never report it when a figure matching this entity's content is present.
+   - "incomplete_text": the question/option/solution is cut off, starts or ends mid-sentence, or plainly lacks a premise needed to understand it. Not for merely short text, not for a missing answer, never for text that is only continued on the next page (the boundary contract already covers that).
+   Never invent another code, never duplicate a code, and never report "missing_figure" for a figure that is present and matches this entity's text.
+
+A later stage receives ONLY the blocks you flagged \`canNeedFigure: true\`, together with this page image, and decides every figure question from that text. Your \`issues\` are reconciled with its verdict: a resolved figure clears "missing_figure", a confident "no figure needed" clears it too, and a required figure with no box keeps it. Report your honest reading; never drop an entity just because its figure is missing — and never relax a \`canNeedFigure\` flag to avoid a missing figure, because a block you flag false is never examined again.
+
+Do NOT emit bounding boxes, coordinates, figure descriptions, or any RESOLVED figure verdict in this stage. Content transcription, the \`canNeedFigure\` possibility screen and the content issues you can see are your only product.
 
 ---
 ## SECTIONS — header/range declarations (business rules)
@@ -156,6 +169,8 @@ The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
 
 ---
 ## JSON OUTPUT EXAMPLES
+
+For brevity the examples below omit the per-entity \`"issues"\` key (and the same key on \`continuationEntity\`) and the question/solution \`"canNeedFigure"\` flag. Your output MUST include both: \`"issues": []\` (or the applicable codes) on every entity and fragment, and \`"canNeedFigure": true|false\` on EVERY question block and EVERY solution block.
 
 ### Example 1 — hierarchical sub-questions with a stem, MCQ options, no figures; clean boundaries
 \`\`\`json
@@ -406,96 +421,107 @@ The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
 (A circuit diagram is printed right beside question 40 but is not transcribed in this stage — only printed text is recorded, and the diagram's owner is decided later. Question 41's stem says "From the given circuit" and is transcribed as printed; its options print only their values. Both entities keep their own printed paths regardless of where the diagram sits.)`;
 
 /**
- * STAGE 2 — figure analysis + bounding-box extraction.
+ * Renders the stage-1 blocks for the stage-2 prompt as compact JSON: the
+ * path (verbatim), the transcribed question/solution text and the option
+ * texts. Nothing else is handed over — no figure verdict, no issues, no
+ * coordinates.
+ */
+function renderStage2EntityInventory(entities: Stage2Entity[]): string {
+  const rows = entities.map((entity) => ({
+    path: entity.path,
+    question: entity.questionText ?? null,
+    solution: entity.solutionText ?? null,
+    options: entity.optionTexts ?? null,
+  }));
+  return JSON.stringify(rows, null, 1);
+}
+
+/**
+ * STAGE 2 — figure analysis + bounding-box extraction, driven by stage-1 text.
  *
- * Stage 1 is figure-blind. This stage receives the page image plus the
- * complete inventory of question/solution/option entities transcribed from
- * it, and owns the ENTIRE figure decision: for every entity it judges
- * whether a figure is required, resolves ambiguity, searches the whole page
- * and assigns each figure to the correct entity/part. The model must echo
- * each entity's path character-for-character so the merge can bind boxes
- * back. Coordinates are native Gemini grounding integers on a 0-1000 grid,
- * in perfect sync with the stage-2 schema.
+ * This stage receives the PAGE IMAGE and only the blocks stage 1 flagged as
+ * possibly needing a figure (paths + question/solution/option text). The list
+ * is a suspicion list: a supplied block may have no figure at all. It never
+ * re-reads the page to discover blocks, and it never decides figure need from
+ * what it sees drawn: the verdict comes from the SUPPLIED text alone. The page image is consulted
+ * only AFTER a block is judged to need a figure — to localize candidate
+ * diagram(s) and verify that one actually matches what the block specifies
+ * (labels, shape, printed values). A candidate that disagrees is not
+ * extracted: the block reports needsFigure + noMatchingFigure instead. A
+ * question may need no figure at all, and a figure printed beside one
+ * question may belong to another. Coordinates are native Gemini grounding
+ * integers on a 0-1000 grid.
+ *
+ * The inventory is also the binding contract: the merge accepts an item only
+ * for a path stage 1 transcribed (utils.mergeStage1AndStage2).
  */
 export function buildStage2BoundingBoxPrompt(
   pageNo: number,
   entities: Stage2Entity[],
 ): string {
-  const entityLines = entities
-    .map((entity, index) => {
-      const contextLines: string[] = [];
-      if (entity.questionText?.trim()) {
-        contextLines.push(
-          `     question text: "${entity.questionText.trim().slice(0, 600)}"`,
-        );
-      }
-      if (entity.solutionText?.trim()) {
-        contextLines.push(
-          `     solution text: "${entity.solutionText.trim().slice(0, 600)}"`,
-        );
-      }
-      for (const [option, text] of Object.entries(
-        entity.optionTexts ?? {},
-      ) as Array<["A" | "B" | "C" | "D", string | undefined]>) {
-        if (text?.trim()) {
-          contextLines.push(
-            `     option ${option} text: "${text.trim().slice(0, 300)}"`,
-          );
-        }
-      }
-      if (contextLines.length === 0) {
-        contextLines.push(
-          "     content: (no printed text — the entity prints only a diagram or blank space)",
-        );
-      }
-      return [`  ${index + 1}. path: ${displayPath(entity.path)}`, ...contextLines]
-        .join("\n");
-    })
-    .join("\n");
+  return `You are a figure-analysis engine. You receive ONE page image from an examination or study document (page ${pageNo}) plus the TEXT BLOCKS already transcribed from that page — and nothing else. The supplied blocks are your ONLY source of content: never re-read the page to discover questions, solutions or options, and never decide figure need from something you see drawn on it. The page image is a picture library you consult ONLY to localize a diagram that the supplied text has already told you is needed.
 
-  const hasUnlabeled = entities.some(
-    (entity) => !entity.path || entity.path.length === 0,
-  );
-  const hasFragmentSlots = entities.some(
-    (entity) => entity.path?.[0] === "@start",
-  );
+Your job has two halves, in this order:
+1. For each supplied block, decide from its SUPPLIED TEXT ALONE whether it requires a figure.
+2. For a block that does need one, look at the page image, find the candidate diagram(s), and VERIFY that a candidate matches what the block specifies. Only a matching diagram is extracted.
 
-  return `You are a figure-analysis engine. A previous OCR stage transcribed page ${pageNo}; you receive the SAME page image plus the COMPLETE inventory of its question/solution/option entities below. Stage 1 made NO figure judgement whatsoever. YOU own the entire figure decision: for EVERY entity, decide whether its content requires a figure, resolve any ambiguity, search the whole page, and assign each figure to the correct entity and part (question stem, solution, or option).
+## Supplied blocks — the ONLY content you judge
 
-## Entity inventory (EVERY entity on the page — analyse all of them)
-${entityLines}
-${
-  hasFragmentSlots
-    ? '\nAn entity whose path is ["@start"] is the page-top continuation fragment (content continuing at the top of the page, belonging to an entity whose label is not printed there). It still refers to real printed content on THIS page — analyse it like any other entity and ECHO its exact path.\n'
-    : ""
-}${hasUnlabeled ? '\nOne entity has path null: it is the content whose label is not printed on this page (an unlabeled continuation). Report it with "path": null.\n' : ""}
-## Figure requirement — evidence rules (applied per entity, from its text ALONE)
-A figure is required when a solver would need a DRAWING to fully understand the entity or determine its answer. Decide from the entity's OWN text (question stem, option texts, solution steps) — NEVER from where diagrams happen to sit on the page.
+${renderStage2EntityInventory(entities)}
+
+- \`path\` is the block's printed label chain as stage 1 read it. Echo it VERBATIM in your item — never re-derive, re-order or decorate it.
+- \`path: null\` is the unlabeled continuation block at the very top of the page (its label is on the previous page).
+- An empty \`question\` / \`solution\` string means that block prints no words at all — very likely a figure-only block, which almost always owns a diagram.
+- \`null\` for \`question\` / \`solution\` means that part was NOT supplied: it does not exist on this page, or stage 1 saw no chance of it needing a figure. Judge only the parts that were supplied.
+
+THE LIST IS A SUSPICION LIST, NOT A VERDICT. Every supplied block was flagged by an earlier text-only pass as merely POSSIBLY needing a figure. That flag is a reason to LOOK, never a reason to CONCLUDE: A SUPPLIED BLOCK MAY OR MAY NOT ACTUALLY HAVE A FIGURE. Expect a mix — some supplied blocks are fully answerable from their printed text, some have a diagram printed elsewhere on the page that belongs to another block, and some have no diagram anywhere on this page. Decide each block honestly from its own text.
+
+## Step 1 — emit ONE item per supplied block (do NOT identify blocks)
+
+- The blocks are given above. Emit exactly one item for every supplied block, in the supplied order.
+- \`path\` is echoed VERBATIM from the supplied block. Never re-derive it, "fix" it or decorate it, and never report a path that is not in the list.
+- \`path: null\` (the unlabeled continuation block) must be echoed as null.
+- Do NOT emit items for blocks you happen to notice printed on the page but that are not in the list: they were not transcribed, so their boxes could never be attached.
+- Do NOT emit items for answer-key rows, tables, headers, section titles or passages: they carry no figure of their own and are not in the list.
+- Do NOT merge two supplied blocks into one item, and never emit the same path twice.
+
+## Step 2 — does the block need a figure? (decide from the SUPPLIED TEXT ONLY)
+
+JUDGE ONLY THE SUPPLIED TEXT. Being on the supplied list is not evidence of anything: the block may have no figure at all. What is drawn on the page is NOT evidence about what a block needs: a diagram existing somewhere is never a reason to set needsFigure = true, and a figure being referenced is not proof that the block's transcription is complete. Decide YES/NO from the supplied words first; consult the page only in Step 3.
+
+A figure is required when a solver would need a DRAWING to understand the block or determine its answer.
 - REQUIRED when: the text explicitly references a figure ("from the figure", "as shown in the diagram", "in the given circuit", "the following graph"); the text names drawn objects that only exist once drawn ("triangle ABC", "circle O", "the shaded region", "the given wave", "the ray diagram", points/segments/angles it names but never defines numerically); or the text asks for a quantity (angle, length, current direction, position, shape, reading) whose measurements are printed NOWHERE in the text.
-- OPTION-DERIVABILITY is the decisive test: could the CORRECT OPTION be determined from the printed text ALONE? If the option values differ only by data a figure would supply (lengths, angles, meter readings, directions) and that data is nowhere printed, the entity assumes a figure.
-- NOT required when: every quantity, value and relation needed to answer is printed; options are derivable by algebra over printed data (even for geometry-flavoured topics); or the text merely sits near a diagram. ADJACENCY IS ZERO EVIDENCE — exam pages routinely print a figure beside a NEIGHBORING question. A diagram next to an entity whose text never references it belongs to another entity.
+- OPTION-DERIVABILITY is the decisive test: could the CORRECT OPTION be determined from the printed text ALONE? If the option values differ only by data a figure would supply (lengths, angles, meter readings, directions) and that data is nowhere printed, the block assumes a figure.
+- NOT REQUIRED when: every quantity, value and relation needed to answer is printed; options are derivable by algebra over printed data (even for geometry-flavoured topics); or the text is short but self-contained.
+- A QUESTION MAY NEED NO FIGURE AT ALL. Never mark a block as needing a figure just because a drawing appears somewhere on the page.
 - Judge each part independently: a question stem may need a figure while its algebraic solution does not, and vice versa. Options are judged individually — a diagram-only option (no printed text) always has its own figure.
 - Grammar, comprehension and other text-only subjects require no figure unless the text itself references one.
 
-## Assigning figures (READ before boxing)
-- ANALYSE FIRST, THEN SEARCH THE WHOLE PAGE. For every entity you judged to require a figure, search both columns and every region — the correct diagram may be printed under a DIFFERENT entity's label, in the other column, or at the very top/bottom of the page.
-- ASSIGN BY CONTENT, NOT POSITION. A figure belongs to the entity whose text it matches: same named objects and labels (triangle ABC, points P and Q, circle O, R1/R2, axis names, arrow directions, printed values). A diagram sitting under one entity's label but depicting another entity's text belongs to the LATTER. A nearby diagram whose labels do not appear in the text is a decoy for that entity.
-- One figure has exactly ONE owner. Never assign the same diagram to two entities. When two diagrams could match, choose the one whose labels/objects appear in the entity's text; when a diagram genuinely matches nothing, do not grab a similar-looking one.
+## Step 3 — find and assign the figures (SEARCH THE WHOLE PAGE)
+
+- STEP 3 RUNS ONLY FOR BLOCKS JUDGED needsFigure = true. A block judged false is finished: no searching, no boxes, no description.
+- VERIFY THE MATCH BEFORE BOXING. A candidate diagram must reproduce what the supplied text specifies: the same named labels/vertices/points (A, B, C, P, Q, O, R1/R2), the same shape or topology described (triangle, circle, parallelogram, circuit layout, ray diagram), the same printed values and units, the same axis names and directions. Check every label and quantity the text names.
+- A DIAGRAM THAT DISAGREES IS NOT THAT BLOCK'S FIGURE. Different labels, a different shape or topology, different values, or missing named parts mean the candidate does not belong to the block — do not box it, do not "adjust" it, and do not settle for it. Report the block as needsFigure = true, noMatchingFigure = true, with no boxes and no description.
+- NEVER substitute a similar-looking diagram that only partially matches, and never box a diagram just because it is the closest one on the page. If nothing on this page matches, that is a normal outcome (the figure may be on the other page of a split item).
+- ANALYSE FIRST, THEN SEARCH EVERY REGION. A needed figure can be printed ANYWHERE on the page: under a DIFFERENT block's label, in the other column, above the text, at the very top or bottom, or between lines of an unrelated block.
+- ASSIGN BY CONTENT, NOT POSITION. A figure belongs to the block whose text it matches: same named objects and labels (triangle ABC, points P and Q, circle O, R1/R2, axis names, arrow directions, printed values). A diagram sitting directly under one block's label but depicting another block's text belongs to the LATTER.
+- ADJACENCY IS ZERO EVIDENCE IN BOTH DIRECTIONS. A block whose text never references the drawing beside it does NOT own it; a block whose text references a drawing does own it even when the drawing sits far away or beside a different label.
+- One figure has exactly ONE owner. Never assign the same diagram to two items. When two diagrams could match, choose the one whose labels/objects appear in the block's text; when a diagram genuinely matches nothing, do not grab a similar-looking one.
 - A figure may be SCATTERED: split into several separate pieces (sub-diagrams, a figure interrupted by text or labels, a diagram plus its caption/legend elsewhere). The figure arrays are ARRAYS precisely so you can report EVERY piece belonging to one part — box all of them, wherever they sit; never report only the largest or nearest piece.
-- A figure may be printed on the OTHER page of a split entity. Report only what is visible on THIS page; leave the part's array empty when its figure is not here.
-- Diagrams that belong to no listed entity (e.g. a passage illustration, a decorative header) must NOT be reported at all.
+- A block's figure may be printed on the OTHER page of a split item. Report only what is visible on THIS page; leave the part's array empty when its figure is not here.
+- Diagrams that belong to no emitted block (a passage illustration, a decorative header, a logo) must NOT be reported at all.
 
 ## Output rules (STRICT)
+
 1. Output one JSON object matching this shape:
    { "items": [ { "path": ["4","ii"] | null, "questionFigures": [...], "solutionFigures": [...], "optionFigures": { "A": ..., "B": ..., "C": ..., "D": ... }, "needsFigure": true, "noMatchingFigure": false, "figureDescription": "..." } ] }
-2. Emit ONE item for EVERY entity in the inventory — including entities you judged need no figure (for those: "needsFigure": false, empty figure arrays, null option figures, "noMatchingFigure": false, "figureDescription": null). Never invent items for entities that are not listed.
-3. ECHO the entity's path EXACTLY, character-for-character (same labels, same form, same order — copy it, never re-type or re-format it). For the unlabeled entity echo null. A path that does not match a listed path EXACTLY cannot be bound to any entity and its boxes are DISCARDED.
-   ECHO the path of the entity THE FIGURE BELONGS TO — never the path printed next to the figure. Example: question 24's circuit diagram is printed right beside question 25's text; question 25 needs no figure and question 24 says "From the given circuit" — the figure BELONGS to entity ["24"], so you echo ["24"], NEVER ["25"].
-4. "questionFigures" / "solutionFigures": ARRAY of one box per separate diagram that belongs to the entity's question stem / solution block. Empty array when that part needs no figure or its diagram is not on THIS page.
+2. Emit ONE item for EVERY supplied block — including blocks you judged need no figure (for those: "needsFigure": false, empty figure arrays, option figures null, "noMatchingFigure": false, "figureDescription": null). Never invent items for blocks that are not in the supplied list.
+3. "path" must echo the supplied block's path VERBATIM (same form, same order, same case). A path that does not match the transcription downstream cannot be bound and its boxes are DISCARDED, so copy the supplied labels exactly.
+4. "questionFigures" / "solutionFigures": ARRAY of one box per separate diagram belonging to the block's question stem / solution. Empty array when that part needs no figure or its diagram is not on THIS page.
 5. "optionFigures": object with keys "A","B","C","D". A key holds ONE box when that option's printed content carries or requires its own diagram; null for every option with no diagram. A diagram-only option (no printed text) still gets its box here.
-6. "needsFigure": YOUR verdict for the entity. Set true whenever its content genuinely requires or assumes a figure (any part). Set false only when the content is fully self-contained and references no drawn object — then leave "questionFigures"/"solutionFigures" empty, "optionFigures" values null and "noMatchingFigure" false, and never box anything for it.
-7. "noMatchingFigure": after reading the entity's texts and examining the whole page, set true when needsFigure is true and NO diagram on the page genuinely corresponds to the entity's content. When true, leave the figure arrays empty/null for that item — never guess boxes for a diagram you cannot confidently match. Set false whenever a genuine matching diagram exists (and when needsFigure is false).
-8. "figureDescription" — DESCRIBE ONLY WHAT YOU FOUND, and only AFTER you found it. Write it ONLY when needsFigure is true AND you reported at least one box for the entity ("questionFigures"/"solutionFigures"/"optionFigures" non-empty). Build it from what you SEE inside the box(es) you just localized — its drawn objects, the labels printed inside it (triangle ABC, points P and Q, R1/R2, axis names, resistor values shown), and the data it supplies. NEVER reconstruct a figure from the question/solution/option text alone: before a figure is found there is nothing to describe, and inventing a description from the text would describe an imaginary diagram. If needsFigure is false, or noMatchingFigure is true, or you reported no boxes at all — set "figureDescription" to null. Two sentences at most, covering every piece you boxed for the entity; this description is the figure's durable record downstream (figures are never re-sent; a later rewrite pass reads it to complete sentences that reference the figure).
+6. "needsFigure": YOUR verdict for the block — true whenever its content genuinely requires or assumes a figure (any part), false only when the content is fully self-contained and references no drawn object. When false: empty figure arrays, null option figures, "noMatchingFigure": false, no boxes at all.
+7. "noMatchingFigure": after judging the block's supplied text and searching the page, set true when needsFigure is true and NO diagram on the page genuinely corresponds to what the text specifies. A diagram whose labels, shape or values contradict the text does NOT genuinely correspond, and nor does a merely similar one. When true, leave the figure arrays empty/null for that item — never guess boxes for a diagram you cannot confidently match. Set false whenever a genuine matching diagram exists (and when needsFigure is false).
+8. "figureDescription" — DESCRIBE ONLY WHAT YOU FOUND, and only AFTER you found it. Write it ONLY when needsFigure is true AND you reported at least one box for the block ("questionFigures"/"solutionFigures"/"optionFigures" non-empty). Build it from what you SEE inside the box(es) you just localized — its drawn objects, the labels printed inside it (triangle ABC, points P and Q, R1/R2, axis names, resistor values shown), and the data it supplies. NEVER reconstruct a figure from the question/solution/option text alone: before a figure is found there is nothing to describe, and inventing a description from the text would describe an imaginary diagram. If needsFigure is false, or noMatchingFigure is true, or you reported no boxes at all — set "figureDescription" to null. Two sentences at most, covering every piece you boxed for the block; this description is the figure's durable record downstream (figures are never re-sent; a later pass reads it to reason about the figure and to complete questions that reference it).
 
 ## Coordinate system & Bounding Box Precision (CRITICAL)
 - Output INTEGER coordinates on a 0-1000 grid scaled to the FULL page (origin top-left, x grows right, y grows down). Example: a box covering the whole page is {"xMin":0,"yMin":0,"xMax":1000,"yMax":1000}.

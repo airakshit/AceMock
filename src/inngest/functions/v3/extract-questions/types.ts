@@ -5,6 +5,7 @@ import type { QuestionOptionData } from "@/features/questions/types";
 import type { QuestionFailureReason } from "@/db/schemas/questions/questions";
 import type {
   BoundingBox,
+  EntityIssue,
   SuperEntity,
 } from "../ocr-page/super-schema";
 
@@ -61,6 +62,37 @@ export interface ResolvedQuestion {
    * 2 re-judged needsFigure=false.
    */
   figureNotFound?: boolean;
+  /**
+   * Content issues remaining after OCR + figure reconciliation:
+   *  - `missing_figure`: a figure is required but was never resolved;
+   *  - `incomplete_text`: the text reads as cut off / lacking context (the
+   *    post-merge context pass re-tries it and reports resolved/unresolved).
+   */
+  issues?: EntityIssue[];
+  /**
+   * Stage-2 description(s) of this question's own resolved figure(s). Kept
+   * so the post-merge context pass can describe a parent/neighbor figure
+   * WITHOUT ever re-sending an image.
+   */
+  figureDescriptions?: string[];
+  /**
+   * Nearest parent stem's context: used by the post-merge context pass to
+   * decide whether this child depends on the parent's figure.
+   */
+  parentContext?: {
+    label: string;
+    question: string;
+    figureDescriptions: string[];
+    /** Boxes of the parent's figure, when stage 2 resolved one. */
+    questionFigures?: BoundingBox[];
+    /** Figure-map key of the parent, for reusing its crops. */
+    pathKey: string;
+  };
+  /**
+   * Figure-map key to inherit crops from when the context pass confirmed this
+   * question uses its parent's figure but owns no crop of its own.
+   */
+  inheritedFigurePathKey?: string;
   /**
    * All failure codes accumulated for this row — readiness gaps
    * ("missing question", "missing option", "missing solution",

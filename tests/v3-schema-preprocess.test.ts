@@ -207,6 +207,8 @@ describe("v3 schema preprocessing (ported from v2)", () => {
     ).toThrow();
 
     expect(partialOCRJsonSchema.schema.required).toContain("hasAnyFigure");
+    // Stage 1 no longer emits a per-entity figure verdict.
+    expect(partialOCRJsonSchema.schema.required).not.toContain("needsFigure");
     const props = partialOCRJsonSchema.schema.properties as Record<
       string,
       { type?: string }

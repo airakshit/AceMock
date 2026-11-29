@@ -115,6 +115,30 @@ export function deriveFigureFailureReason(
   if (input.figureNotFound === true) return "figure_unresolved";
   return null;
 }
+
+// ---------------------------------------------------------------------------
+// TEXT integrity failures — the `incomplete_text` issue that survived the
+// post-merge context pass. Persisted in the same `not_ready_reason` array, so
+// an unresolved rewrite is visible on the question row instead of only in
+// logs.
+// ---------------------------------------------------------------------------
+
+export const TEXT_FAILURE_REASONS = [
+  /**
+   * The question text reads as cut off / lacking context and the context
+   * pass could not reconstruct it (the model answered `unresolved`, or the
+   * pass never produced a verdict).
+   */
+  "incomplete_text",
+] as const satisfies readonly QuestionFailureReason[];
+
+export type TextFailureReason = (typeof TEXT_FAILURE_REASONS)[number];
+
+export function deriveTextFailureReason(
+  incompleteText: boolean | undefined,
+): TextFailureReason | null {
+  return incompleteText === true ? "incomplete_text" : null;
+}
  
 /**
  * The single failure-code list persisted into the questions table's
@@ -124,9 +148,11 @@ export function deriveFigureFailureReason(
 export function buildFailureReasons(
   readinessReasons: readonly ReadinessReason[],
   figureFailureReason: FigureFailureReason | null,
+  textFailureReason: TextFailureReason | null = null,
 ): QuestionFailureReason[] {
   return [
     ...readinessReasons,
     ...(figureFailureReason ? [figureFailureReason] : []),
+    ...(textFailureReason ? [textFailureReason] : []),
   ];
 }

@@ -50,7 +50,10 @@ export interface OcrPageEventData {
 
 export const TOTAL_RETRIES = 2;
 export const PAGE_OCR_EVENT = "v3/page/ocr";
-export const OCR_FN_VERSION = 3;
+// Bumped whenever the extraction schema/prompts change: cached stage outputs
+// from an older version must never be reused (stage 2 now receives the
+// stage-1 blocks, so stage-1 outputs are no longer interchangeable).
+export const OCR_FN_VERSION = 7;
 
 export const ocrPage = inngest.createFunction(
   {
@@ -141,7 +144,7 @@ export const ocrPage = inngest.createFunction(
     );
 
     // ---------------------------------------------------------------------
-    // STAGE 1 — text / LaTeX extraction + needsFigure detection (PATH identity)
+    // STAGE 1 — text / LaTeX extraction + content issues (PATH identity)
     // ---------------------------------------------------------------------
     const stage1 = await step.run(
       "llm-ocr-stage-1-text",
@@ -316,7 +319,10 @@ export const ocrPage = inngest.createFunction(
 
     // ---------------------------------------------------------------------
     // STAGE 2 — figure analysis + bounding boxes for EVERY page entity.
-    // Stage 1 is figure-blind; stage 2 decides which entities need figures.
+    // Stage 2 receives the page image plus stage 1's transcribed blocks, so it
+    // decides figure need from the text and only searches the page to localize
+    // (and verify) the diagram; its verdict is authoritative and stage 1's
+    // issues are reconciled against it.
     // ---------------------------------------------------------------------
     let mergedData: StructuredPageParseResult | undefined;
 
@@ -324,7 +330,6 @@ export const ocrPage = inngest.createFunction(
       // Inngest types step returns as JsonifyObject — the parse output is
       // genuinely JSON-safe, so a direct widening is safe.
       const stage1Data = stage1.data as PartialPageParseResult;
-      const stage2Entities = collectStage2Entities(stage1Data);
 
       const cachedStage2 = cachedStepsByName[OCR_PAGE_STEP_NAMES.OCR_STAGE_2]?.stepOutput as
         | { rawText?: string; parsed?: any }
@@ -333,15 +338,37 @@ export const ocrPage = inngest.createFunction(
         | { mergedData?: StructuredPageParseResult }
         | undefined;
 
-      if (!stage1Data.hasAnyFigure || stage2Entities.length === 0) {
-        // Either stage 1 reported no figures on this page or there are no
-        // entities to analyse — skip stage 2 LLM and merge with empty items.
-        if (!stage1Data.hasAnyFigure) {
-          log.info("Stage 1 reported hasAnyFigure=false; skipping stage 2 LLM", {
-            pageNo,
-            entityCount: stage2Entities.length,
-          });
-        }
+      // The blocks stage 2 receives: only those stage 1 flagged with
+      // `canNeedFigure` (a possibility screen, not a verdict). This same list
+      // is the merge's binding contract, so a block stage 1 ruled out can never
+      // have figures attached to it.
+      const stage2Entities = collectStage2Entities(stage1Data);
+      const hasContentToAnalyse =
+        stage1Data.entities.length > 0 || stage1Data.continuationEntity != null;
+      // Two cheap gates, both required: the page must actually contain a
+      // drawing, and stage 1 must have suspected at least one block. A page
+      // with no drawing or no suspected block has nothing a figure could
+      // belong to, so it must not pay for a second LLM call (nor risk failing
+      // on it). Stage-1 issues (missing_figure / incomplete_text) are preserved
+      // by the empty merge below; when stage 2 runs, it still owns the real
+      // decision.
+      const shouldRunStage2 =
+        hasContentToAnalyse &&
+        stage1Data.hasAnyFigure &&
+        stage2Entities.length > 0;
+
+      if (!shouldRunStage2) {
+        log.info("Skipping stage 2 LLM", {
+          pageNo,
+          hasContentToAnalyse,
+          hasAnyFigure: stage1Data.hasAnyFigure,
+          stage2EntityCount: stage2Entities.length,
+          reason: !hasContentToAnalyse
+            ? "page has no content blocks"
+            : !stage1Data.hasAnyFigure
+              ? "page reports no figures"
+              : "no block flagged as possibly needing a figure",
+        });
         mergedData = mergeStage1AndStage2(stage1Data, { items: [] });
         if (!cachedMerge?.mergedData) {
           try {
@@ -351,7 +378,11 @@ export const ocrPage = inngest.createFunction(
               pageId,
               stepName: OCR_PAGE_STEP_NAMES.OCR_MERGE,
               fnVersion: OCR_FN_VERSION,
-              stepInput: { pageNo, hasAnyFigure: stage1Data.hasAnyFigure },
+              stepInput: {
+                pageNo,
+                hasAnyFigure: stage1Data.hasAnyFigure,
+                stage2EntityCount: stage2Entities.length,
+              },
               stepOutput: { mergedData },
             });
           } catch (cacheErr) {
@@ -368,9 +399,18 @@ export const ocrPage = inngest.createFunction(
           cachedMerge?.mergedData ??
           mergeStage1AndStage2(stage1Data, cachedStage2.parsed);
       } else {
-        log.info("Stage-2 entity inventory derived", {
-          entityCount: stage2Entities.length,
-          entities: stage2Entities.map((entity) => entity.path),
+        // Stage 2 is ANALYSIS-DRIVEN: it receives only the blocks stage 1
+        // flagged `canNeedFigure` (paths and transcribed text) and decides
+        // figure need from that text alone. The page image is handed over only
+        // so it can localize a diagram once a block is judged to need one, and
+        // reject a candidate whose labels or shape contradict the text. Stage
+        // 1's issues are deliberately NOT passed, so the figure verdict stays
+        // an independent reading.
+        log.info("Running text-driven stage-2 figure analysis", {
+          pageNo,
+          stage1EntityCount: stage1Data.entities.length,
+          stage2EntityCount: stage2Entities.length,
+          hasAnyFigure: stage1Data.hasAnyFigure,
         });
 
         const stage2Prompt = buildStage2BoundingBoxPrompt(
@@ -412,7 +452,6 @@ export const ocrPage = inngest.createFunction(
         log.debug("Stage-2 raw output received", {
           outputLength: stage2Raw?.length ?? 0,
           outputPreview: stage2Raw?.slice(0, 500),
-          entityCount: stage2Entities.length,
         });
 
         const stage2Parsed = parseStage2BoundingBoxes(stage2Raw);
@@ -490,7 +529,11 @@ export const ocrPage = inngest.createFunction(
             pageId,
             stepName: OCR_PAGE_STEP_NAMES.OCR_STAGE_2,
             fnVersion: OCR_FN_VERSION,
-            stepInput: { model: llmService.model, pageNo, entityCount: stage2Entities.length },
+            stepInput: {
+              model: llmService.model,
+              pageNo,
+              stage2EntityCount: stage2Entities.length,
+            },
             stepOutput: {
               rawText: stage2Raw ?? "",
               parsed: stage2Parsed.parsedStructuredData,
@@ -540,11 +583,28 @@ export const ocrPage = inngest.createFunction(
       });
     });
 
-    // 4. Extract figures if validation survived, hasAnyFigure is true, and we have structured data with bounding boxes
+    // 4. Extract figures when the merged parse actually carries boxes. The
+    // stage-1 page-level hasAnyFigure flag is NOT the gate: stage 2 is the
+    // figure authority now, and it reports boxes for its own verdicts.
     let extractedFigures: ExtractedFigure[] = [];
-    const hasAnyFigure =
-      (stage1.data as PartialPageParseResult | undefined)?.hasAnyFigure ?? false;
-    if (extraction.survivedValidation && extraction.parsedData && hasAnyFigure) {
+    const mergedPage = extraction.parsedData as
+      | StructuredPageParseResult
+      | undefined;
+    const blockHasFigure = (block: {
+      question?: { figures?: unknown[] };
+      solution?: { figures?: unknown[] };
+      options?: Record<string, { figure?: unknown } | undefined>;
+    }): boolean =>
+      (block.question?.figures?.length ?? 0) > 0 ||
+      (block.solution?.figures?.length ?? 0) > 0 ||
+      Object.values(block.options ?? {}).some((option) => option?.figure);
+    const hasResolvedFigures = Boolean(
+      mergedPage &&
+        (mergedPage.entities.some(blockHasFigure) ||
+          (mergedPage.startState.obj != null &&
+            blockHasFigure(mergedPage.startState.obj))),
+    );
+    if (extraction.survivedValidation && mergedPage && hasResolvedFigures) {
       const cachedFiguresStep = cachedStepsByName[
         OCR_PAGE_STEP_NAMES.EXTRACT_FIGURES
       ]?.stepOutput as { extractedFigures?: ExtractedFigure[] } | undefined;

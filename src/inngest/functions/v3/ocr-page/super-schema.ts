@@ -1,8 +1,8 @@
 /**
  * V3 SUPER SCHEMA — the merged production output of the two-stage OCR flow.
  *
- * Shape mirrors ./partial-schemas (stage 1) but every `needsFigure` boolean is
- * replaced by actual figure data merged in from stage 2:
+ * Shape mirrors ./partial-schemas (stage 1) plus the figure data merged in
+ * from stage 2 (stage 1 makes no figure judgement):
  *   - question/solution:  figures: BoundingBox[]
  *   - options:            figure?: BoundingBox  (one box per option)
  *
@@ -11,6 +11,9 @@
  * rescale happens exactly once, in the stage-1/stage-2 merge.
  */
 import { z } from "zod";
+import { entityIssueSchema } from "./partial-schemas";
+
+export type { EntityIssue } from "./partial-schemas";
 
 export const boundingBoxSchema = z.object({
   xMin: z.number(),
@@ -94,6 +97,14 @@ export const superEntitySchema = z.object({
   solution: richContentSchema.optional(),
   options: superOptionsSchema.optional(),
   answerKey: z.enum(["A", "B", "C", "D"]).optional(),
+  /**
+   * Final content issues for this entity after the stage-1 / stage-2 merge:
+   *  - `missing_figure`: a figure is required but none was resolved here
+   *    (mirrors `figureNotFound`).
+   *  - `incomplete_text`: the text reads as cut off / lacking context; the
+   *    post-stitch context pass re-tries it and states resolved/unresolved.
+   */
+  issues: z.array(entityIssueSchema).optional(),
   /**
    * Stage-2 description of the figure(s) it localized for this entity —
    * what the matching diagram depicts (its drawn objects, labels, the data

@@ -1,8 +1,8 @@
 import { z } from "zod";
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB
-const MAX_PDFS = 2;
-const MAX_IMAGES = 10;
+const MAX_PDFS = 4;
+const MAX_IMAGES = 20;
 
 /**
  * One unified file schema — the form has a single dropzone where PDFs and

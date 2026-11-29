@@ -49,6 +49,7 @@ import {
   START_FRAGMENT_SLOT,
 } from "../ocr-page/path-utils";
 import type {
+  EntityIssue,
   SuperEntity,
   StructuredPageParseResult,
 } from "../ocr-page/super-schema";
@@ -70,6 +71,7 @@ import {
   buildFailureReasons,
   deriveFigureFailureReason,
   deriveReadiness,
+  deriveTextFailureReason,
   type ReadinessReason,
 } from "./readiness";
 
@@ -212,6 +214,8 @@ interface Item {
 
   /** True when no figure was found for a requested part (figure_unresolved). */
   figureNotFound: boolean;
+  /** Content issues from stage 1, reconciled with stage 2's figure verdict. */
+  issues: Set<EntityIssue>;
   /** Sequence of reasons why resolution was not fully confident. */
   ambiguous: string[];
 }
@@ -823,6 +827,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
       marks: entity.question?.marks,
       solutionMarks: entity.solution?.marks,
       figureNotFound: entity.figureNotFound === true,
+      issues: new Set(entity.issues ?? []),
       ambiguous: block.derivedPath
         ? [`path-inherited:ancestors from page ${block.pageNo}`]
         : [],
@@ -897,6 +902,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
     }
     // The strongest (true) evidence wins for figure resolution.
     if (entity.figureNotFound === true) item.figureNotFound = true;
+    for (const issue of entity.issues ?? []) item.issues.add(issue);
     for (const description of collectFigureDescriptions(entity)) {
       if (!item.figureDescriptions.includes(description)) {
         item.figureDescriptions.push(description);
@@ -986,6 +992,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
     }
     // Strongest (true) evidence wins — same rule as block appends.
     if (source.figureNotFound === true) target.figureNotFound = true;
+    for (const issue of source.issues) target.issues.add(issue);
     for (const description of source.figureDescriptions) {
       if (!target.figureDescriptions.includes(description)) {
         target.figureDescriptions.push(description);
@@ -1224,6 +1231,16 @@ export function resolveEntities(input: BuildInput): StitchResult {
     const node = nodeForItem(item);
     const stem = stemFor(item);
 
+    // Nearest ancestor item — the parent stem a child may depend on. Only its
+    // TEXT and figure DESCRIPTION travel to the context pass, never an image.
+    let parentItem: Item | null = null;
+    for (let cursor = node?.parent ?? null; cursor; cursor = cursor.parent) {
+      if (cursor.item) {
+        parentItem = cursor.item;
+        break;
+      }
+    }
+
     const isStemOnly =
       !item.hasOptions &&
       item.answerKey === undefined &&
@@ -1276,6 +1293,23 @@ export function resolveEntities(input: BuildInput): StitchResult {
 
     const needsReview = item.ambiguous.length > 0;
 
+    // Final content issues for the emitted question. A figure resolved for
+    // ANY part of the question satisfies a stage-1 `missing_figure` report.
+    const finalIssues = new Set<EntityIssue>(item.issues);
+    const hasResolvedFigure =
+      item.questionFigures.length > 0 ||
+      item.solutionFigures.length > 0 ||
+      Object.keys(item.optionFigures).length > 0;
+    // Legacy/paginated input may carry `figureNotFound` without an issues
+    // list (older cached merges) — keep the two representations consistent.
+    // A hard "not found" verdict wins over a stray box (a contradictory merge
+    // can only happen with stale cached output).
+    if (item.figureNotFound) {
+      finalIssues.add("missing_figure");
+    } else if (hasResolvedFigure) {
+      finalIssues.delete("missing_figure");
+    }
+
     const initialReadiness = deriveReadiness({
       question: questionText,
       questionFigureCount: item.questionFigures.length,
@@ -1316,12 +1350,30 @@ export function resolveEntities(input: BuildInput): StitchResult {
         : undefined,
       hint: null,
       solution: joinedSolution,
-      figureNotFound: item.figureNotFound || undefined,
+      issues: [...finalIssues],
+      figureDescriptions:
+        item.figureDescriptions.length > 0
+          ? [...item.figureDescriptions]
+          : undefined,
+      parentContext: parentItem
+        ? {
+            label: formatPathDisplay(parentItem.path),
+            question: joinText(parentItem.ownText),
+            figureDescriptions: [...parentItem.figureDescriptions],
+            questionFigures:
+              parentItem.questionFigures.length > 0
+                ? parentItem.questionFigures
+                : undefined,
+            pathKey: parentItem.pathKey,
+          }
+        : undefined,
+      figureNotFound: finalIssues.has("missing_figure") || undefined,
       failureReasons: buildFailureReasons(
         initialReadiness.reasons,
         deriveFigureFailureReason({
-          figureNotFound: item.figureNotFound,
+          figureNotFound: finalIssues.has("missing_figure"),
         }),
+        deriveTextFailureReason(finalIssues.has("incomplete_text")),
       ),
       answerValue:
         item.solutionAnswerValue !== undefined
@@ -1329,7 +1381,9 @@ export function resolveEntities(input: BuildInput): StitchResult {
           : null,
       needsReview,
       reviewReasons: needsReview ? [...item.ambiguous] : undefined,
-      isReady: initialReadiness.isReady,
+      // A cut-off stem is not a ready question, even when all four parts are
+      // technically present: the text still needs review.
+      isReady: initialReadiness.isReady && !finalIssues.has("incomplete_text"),
     };
 
     readinessStates.set(resolved, {

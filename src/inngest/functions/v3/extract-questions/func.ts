@@ -20,6 +20,7 @@ import {
   ocrPage,
   OcrPageResult,
   OcrPageFailedError,
+  OCR_FN_VERSION,
   OCR_PAGE_STEP_NAMES,
 } from "../ocr-page";
 import type { ExtractedFigure } from "../ocr-page/types";
@@ -31,6 +32,12 @@ import { GeminiLLMService, GeminiModels } from "@/services/llm/gemini.service";
 import { env } from "@/config/env/server";
 import { mapExtractedFiguresToQuestions } from "./figures";
 import { resolveUnresolvedEntities } from "./resolver";
+import {
+  applyContextPass,
+  reviewQuestionContext,
+  type ContextPassEntry,
+  type ContextPassOutcome,
+} from "./context-pass";
 import { createOcrLogger } from "@/lib/logger";
 
 export interface ExtractDocumentQuestionEventData {
@@ -247,7 +254,14 @@ export const extractQuestions = inngest.createFunction(
     const docStepsByName: Record<string, Record<string, unknown> | null> = {};
 
     for (const row of extractionStepRows) {
-      if (row.fnVersion !== 3) continue;
+      // Page-level stage outputs are only reusable at the CURRENT OCR
+      // function version (a schema/prompt bump invalidates them); document-
+      // level steps of this workflow stay on version 3.
+      if (row.pageId) {
+        if (row.fnVersion !== OCR_FN_VERSION) continue;
+      } else if (row.fnVersion !== 3) {
+        continue;
+      }
       if (row.pageId) {
         const existing = pageStepsByPageId.get(row.pageId) ?? {};
         existing[row.stepName] = row.stepOutput;
@@ -540,6 +554,114 @@ export const extractQuestions = inngest.createFunction(
       }
     }
 
+    // -----------------------------------------------------------------------
+    // CONTEXT PASS — every page has been OCR'd, stitched and figure-merged.
+    // Questions that still carry `missing_figure` (the diagram may live with
+    // the parent stem) or `incomplete_text` are re-examined with TEXT ONLY:
+    // the parent stem, stage-2 figure DESCRIPTIONS and neighbouring questions.
+    // The model must state whether a parent figure is required and, for
+    // incomplete text, whether the question is now resolved or unresolved.
+    // -----------------------------------------------------------------------
+    const contextEntries: ContextPassEntry[] = [];
+    resolvedQuestions.forEach((question, index) => {
+      if ((question.issues?.length ?? 0) === 0) return;
+
+      let previous: ResolvedQuestion | undefined;
+      for (let i = index - 1; i >= 0; i -= 1) {
+        if (resolvedQuestions[i].fileId === question.fileId) {
+          previous = resolvedQuestions[i];
+          break;
+        }
+      }
+      let next: ResolvedQuestion | undefined;
+      for (let i = index + 1; i < resolvedQuestions.length; i += 1) {
+        if (resolvedQuestions[i].fileId === question.fileId) {
+          next = resolvedQuestions[i];
+          break;
+        }
+      }
+
+      contextEntries.push({
+        id: question.recordKey ?? question.pathKey,
+        label: question.label,
+        question: question.question,
+        options: question.options.map(
+          (option) => `${option.key}. ${option.text ?? "(diagram only)"}`,
+        ),
+        issues: [...(question.issues ?? [])],
+        parent: question.parentContext
+          ? {
+              label: question.parentContext.label,
+              question: question.parentContext.question,
+              figureDescriptions: question.parentContext.figureDescriptions,
+            }
+          : undefined,
+        neighbors: [previous, next]
+          .filter((neighbor): neighbor is ResolvedQuestion => Boolean(neighbor))
+          .map((neighbor) => ({
+            role: neighbor === previous ? "previous" : "next",
+            label: neighbor.label,
+            question: neighbor.question,
+            figureDescriptions: neighbor.figureDescriptions ?? [],
+          })),
+      });
+    });
+
+    if (contextEntries.length > 0) {
+      try {
+        const contextLlm = new GeminiLLMService(
+          env.GEMINI_API_KEY,
+          GeminiModels.GEMINI_3_5_FLASH_LITE,
+        );
+
+        const cachedContextOut = docStepsByName[
+          EXTRACT_QUESTIONS_STEP_NAMES.CONTEXT_PASS
+        ] as unknown as ContextPassOutcome | undefined;
+
+        const outcome =
+          cachedContextOut && Array.isArray(cachedContextOut.verdicts)
+            ? cachedContextOut
+            : await step.run("review-question-context", async () => {
+              const res = await reviewQuestionContext(
+                contextLlm,
+                contextEntries,
+              );
+              try {
+                await documentRepository.commands.upsertExtractionStep(db, {
+                  documentId,
+                  stepName: EXTRACT_QUESTIONS_STEP_NAMES.CONTEXT_PASS,
+                  fnVersion: 3,
+                  stepInput: { entriesReviewed: contextEntries.length },
+                  stepOutput: res as unknown as Record<string, unknown>,
+                });
+              } catch (err) {
+                log.warn("Failed to persist context-pass extraction step", {
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
+              return res;
+            });
+
+        const application = applyContextPass(resolvedQuestions, outcome.verdicts);
+
+        log.info("Question context pass complete.", {
+          documentId,
+          ...application,
+          failed: outcome.failed.length,
+        });
+      } catch (error) {
+        // The context pass is a refinement: it must never kill a document.
+        log.error(
+          "Question context pass failed; keeping stitched questions as-is.",
+          {
+            documentId,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          error,
+        );
+      }
+    }
+
     log.info("All pages merged and questions resolved successfully.", {
       documentId,
       totalDocPages: allDocPages.length,
@@ -553,6 +675,40 @@ export const extractQuestions = inngest.createFunction(
       resolvedQuestions,
       allExtractedFigures,
     );
+
+    // A question confirmed to depend on its parent's figure owns no crop of
+    // its own — reuse the parent's already-uploaded diagrams instead of
+    // extracting the same region twice.
+    for (const question of resolvedQuestions) {
+      if (!question.inheritedFigurePathKey) continue;
+      const key = question.recordKey ?? question.pathKey;
+      if (figurePaths.has(key)) continue;
+      const inherited = figurePaths.get(question.inheritedFigurePathKey);
+      if (inherited) {
+        figurePaths.set(key, {
+          ...inherited,
+          optionDiagrams: { ...inherited.optionDiagrams },
+        });
+        continue;
+      }
+      // The parent may be a stem-only item (never emitted as a question), so
+      // it has no entry in the figure map — fall back to its crops directly.
+      const inheritedFigures = allExtractedFigures.filter(
+        (figure) =>
+          figure.pathKey === question.inheritedFigurePathKey &&
+          figure.figureType === "question" &&
+          figure.fileId === question.fileId,
+      );
+      if (inheritedFigures.length > 0) {
+        figurePaths.set(key, {
+          questionDiagram: inheritedFigures
+            .map((figure) => figure.storagePath)
+            .join(","),
+          solutionDiagram: null,
+          optionDiagrams: {},
+        });
+      }
+    }
 
     await step.run("record-map-figures-step", async () => {
       try {
