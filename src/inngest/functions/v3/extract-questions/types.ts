@@ -3,7 +3,10 @@
  */
 import type { QuestionOptionData } from "@/features/questions/types";
 import type { QuestionFailureReason } from "@/db/schemas/questions/questions";
-import type { BoundingBox, SuperEntity } from "../ocr-page/super-schema";
+import type {
+  BoundingBox,
+  SuperEntity,
+} from "../ocr-page/super-schema";
 
 /**
  * A resolved question entity ready for database persistence after merging
@@ -30,12 +33,6 @@ export interface ResolvedQuestion {
   /** Section-scoped record key of the stitching origin (for rewrite jobs & debugging). */
   recordKey?: string;
   question: string;
-  /**
-   * True when this question/subquestion can stand alone without the parent
-   * stem or content from other pages. Used during stitching to decide
-   * whether to join the parent stem into subquestion text.
-   */
-  isStandalone: boolean;
   options: QuestionOptionData[];
   /** Null when no printed key / cross-checked answer exists — never defaulted. */
   correctOption: string | null;
@@ -92,45 +89,6 @@ export interface ResolvedQuestion {
 }
 
 /**
- * A non-standalone (fragment) question whose text needs an LLM polish pass:
- * the entity's own content plus the parent stem / sibling questions are
- * gathered so the model can write complete, self-contained question and
- * solution text.
- */
-export interface StandaloneRewriteJob {
-  /** Section-scoped record key — matches ResolvedQuestion.recordKey. */
-  id: string;
-  pathKey: string;
-  fileId: string;
-  pageNo: number;
-  /** What the entity itself printed — parent stems NOT joined in. */
-  ownQuestionText: string;
-  ownSolutionText?: string;
-  /** Ancestor directive/stem content (top-down), stems only — no figures. */
-  parentStem?: string;
-  /**
-   * Stage-1 descriptions of the figures this fragment and its ancestors
-   * carry (what each figure depicts / the data it supplies). The rewriter
-   * uses these instead of the parent images, which are never sent.
-   */
-  figureDescriptions: string[];
-  /**
-   * `[[FIG:<path>]]` annotation tokens covering this record's and its
-   * ancestors' figures. Figures themselves are never sent to the LLM.
-   */
-  figureAnnotations: string[];
-  /** Neighboring complete siblings (document order) for context. */
-  surrounding: Array<{
-    label: string;
-    question: string;
-    solution?: string | null;
-  }>;
-  /** Deterministic merged text the stitcher already computed — the fallback. */
-  fallbackQuestion: string;
-  fallbackSolution?: string | null;
-}
-
-/**
  * An entity the stitcher could NOT resolve into any question: orphan
  * fragments, unmatched answer rows, unidentified continuations... These are
  * sent to a dedicated LLM resolution call, and whatever it salvages is
@@ -151,8 +109,6 @@ export interface StitchResult {
   questions: ResolvedQuestion[];
   /** Entities that require an LLM resolution call. */
   unresolved: UnresolvedEntity[];
-  /** Non-standalone questions queued for the LLM standalone-rewrite pass. */
-  standaloneRewrites: StandaloneRewriteJob[];
   /** Non-fatal diagnostics from stitching (logged, not thrown). */
   warnings: string[];
 }

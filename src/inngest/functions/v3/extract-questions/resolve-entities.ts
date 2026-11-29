@@ -1,4 +1,4 @@
-﻿/**
+/**
  * V3 ENTITY RESOLUTION ("stitcher") â€” NEW ALGORITHM.
  *
  * Turns per-page super-schema parses into a flat list of resolved questions
@@ -63,7 +63,6 @@ import {
 } from "../ocr-page/path-utils";
 import type {
   ResolvedQuestion,
-  StandaloneRewriteJob,
   StitchResult,
   UnresolvedEntity,
 } from "./types";
@@ -210,7 +209,6 @@ interface Item {
   marks?: number;
   /** Marks printed on the SOLUTION block â€” top priority. */
   solutionMarks?: number;
-  isStandalone?: boolean;
 
   /** True when no figure was found for a requested part (figure_unresolved). */
   figureNotFound: boolean;
@@ -439,6 +437,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
     fileId: string;
     pageNo: number;
     targetPathKey: string;
+    domainId: number;
   }> = [];
 
   // Walk state carried across pages.
@@ -688,6 +687,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
             fileId: page.fileId,
             pageNo: page.pageNo,
             targetPathKey: pathKey(openRecord.path),
+            domainId: domain.seq,
           });
         }
       }
@@ -769,9 +769,8 @@ export function resolveEntities(input: BuildInput): StitchResult {
       numberingContext = lastBlockPath;
     } else if (endState.refPath?.length) {
       openItem = {
-        clusterId: `${page.fileId}#d${domain.seq}::${
-          activeSection?.label ?? ""
-        }::${pathKey(endState.refPath)}`,
+        clusterId: `${page.fileId}#d${domain.seq}::${activeSection?.label ?? ""
+          }::${pathKey(endState.refPath)}`,
         path: endState.refPath,
       };
     } else {
@@ -823,7 +822,6 @@ export function resolveEntities(input: BuildInput): StitchResult {
       subject: entity.question?.subject,
       marks: entity.question?.marks,
       solutionMarks: entity.solution?.marks,
-      isStandalone: entity.question?.isStandalone,
       figureNotFound: entity.figureNotFound === true,
       ambiguous: block.derivedPath
         ? [`path-inherited:ancestors from page ${block.pageNo}`]
@@ -897,12 +895,6 @@ export function resolveEntities(input: BuildInput): StitchResult {
     if (entity.question?.subject && !item.subject) {
       item.subject = entity.question.subject;
     }
-    if (
-      item.isStandalone === undefined &&
-      entity.question?.isStandalone !== undefined
-    ) {
-      item.isStandalone = entity.question.isStandalone;
-    }
     // The strongest (true) evidence wins for figure resolution.
     if (entity.figureNotFound === true) item.figureNotFound = true;
     for (const description of collectFigureDescriptions(entity)) {
@@ -951,9 +943,6 @@ export function resolveEntities(input: BuildInput): StitchResult {
       for (const box of source.questionFigures) {
         pushUniqueBox(target.questionFigures, box);
       }
-    }
-    if (target.isStandalone === undefined && source.isStandalone !== undefined) {
-      target.isStandalone = source.isStandalone;
     }
     if (source.solutionText.length) {
       target.solutionText.push(...source.solutionText);
@@ -1098,17 +1087,25 @@ export function resolveEntities(input: BuildInput): StitchResult {
   //         multi-set papers) are genuinely different questions. Candidates
   //         in the same file AND domain segment are tried first — with
   //         content rifts, a reprint merges into its own stream's twin,
-  //         never across the rift.
+  //         never across the rift.  Items in different domain segments of
+  //         the same file are NEVER merged — they are, by definition,
+  //         separate numbering streams.
   for (const item of [...items]) {
     if (!hasQuestionContent(item)) continue;
     const others = items.filter(
       (r) => r !== item && hasQuestionContent(r) && r.pathKey === item.pathKey,
     );
     if (others.length === 0) continue;
+    // Same-domain candidates within the same file first; cross-file is a
+    // legitimate solutions-paper reprint.  Cross-domain within the same
+    // file is NEVER a valid merge target — the rift boundary separates them.
     const sameDomainOthers = others.filter(
       (r) => r.fileId === item.fileId && r.domainId === item.domainId,
     );
-    const orderedOthers = [...sameDomainOthers, ...others];
+    const crossFileOthers = others.filter(
+      (r) => r.fileId !== item.fileId,
+    );
+    const orderedOthers = [...sameDomainOthers, ...crossFileOthers];
     const itemText = joinText(item.ownText);
     if (!itemText) continue;
     for (const other of orderedOthers) {
@@ -1131,27 +1128,28 @@ export function resolveEntities(input: BuildInput): StitchResult {
   const sectionRoots = new Map<string, PathNode>();
   const nodesByClusterKey = new Map<string, PathNode>();
 
-  function rootForSection(section: string): PathNode {
-    let root = sectionRoots.get(section);
+  function rootForSection(domainId: number, section: string): PathNode {
+    const rootKey = `d${domainId}:${section}`;
+    let root = sectionRoots.get(rootKey);
     if (!root) {
       root = {
-        key: `root:${section}`,
+        key: `root:${rootKey}`,
         section,
         segments: [],
         item: null,
         parent: null,
         children: new Map(),
       };
-      sectionRoots.set(section, root);
+      sectionRoots.set(rootKey, root);
     }
     return root;
   }
 
-  function ensureNode(section: string, segments: string[]): PathNode {
-    let node = rootForSection(section);
+  function ensureNode(domainId: number, section: string, segments: string[]): PathNode {
+    let node = rootForSection(domainId, section);
     for (let depth = 1; depth <= segments.length; depth++) {
       const partial = segments.slice(0, depth);
-      const nodeKey = `${section}|${pathKey(partial)}`;
+      const nodeKey = `d${domainId}|${section}|${pathKey(partial)}`;
       let next = nodesByClusterKey.get(nodeKey);
       if (!next) {
         next = {
@@ -1171,7 +1169,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
   }
 
   for (const item of items) {
-    ensureNode(item.sectionLabel, segmentsFromKey(item.pathKey)).item = item;
+    ensureNode(item.domainId, item.sectionLabel, segmentsFromKey(item.pathKey)).item = item;
   }
 
   // Document-ordered direct children per parent node.
@@ -1184,26 +1182,22 @@ export function resolveEntities(input: BuildInput): StitchResult {
     else orderedChildren.set(parent.key, [item.key]);
   }
 
-  /** The path-tree node an item is attached under (section-scoped). */
+  /** The path-tree node an item is attached under (domain- and section-scoped). */
   function nodeForItem(item: Item): PathNode | null {
     return (
-      nodesByClusterKey.get(`${item.sectionLabel}|${item.pathKey}`) ?? null
+      nodesByClusterKey.get(`d${item.domainId}|${item.sectionLabel}|${item.pathKey}`) ?? null
     );
   }
 
-  /** Ancestor stem text/subject/marks + figure annotations (top-down). */
+  /** Ancestor stem text/subject/marks (top-down). */
   function stemFor(item: Item): {
     textParts: string[];
     subject?: string;
     marks?: number;
-    figureAnnotations: string[];
-    figureDescriptions: string[];
   } {
     const textParts: string[] = [];
     let subject: string | undefined;
     let marks: number | undefined;
-    const figureAnnotations: string[] = [];
-    const figureDescriptions: string[] = [];
 
     const node = nodeForItem(item);
     const chain: Item[] = [];
@@ -1219,58 +1213,17 @@ export function resolveEntities(input: BuildInput): StitchResult {
       if (text) textParts.push(text);
       subject ??= ancestor.subject;
       marks ??= ancestor.marks;
-      if (ancestor.questionFigures.length > 0) {
-        figureAnnotations.push(
-          ...figureTokens(
-            formatPathDisplay(ancestor.path),
-            ancestor.questionFigures.length,
-          ),
-        );
-      }
-      // The rewriter reasons about ancestor figures from their stage-2
-      // descriptions — parent images are never sent.
-      for (const description of ancestor.figureDescriptions) {
-        if (!figureDescriptions.includes(description)) {
-          figureDescriptions.push(description);
-        }
-      }
     }
-    return { textParts, subject, marks, figureAnnotations, figureDescriptions };
-  }
-
-  /** Previous and next sibling records in document order (rewrite context). */
-  function siblingContextFor(item: Item): StandaloneRewriteJob["surrounding"] {
-    const parent = nodeForItem(item)?.parent;
-    if (!parent) return [];
-    const siblings = orderedChildren.get(parent.key) ?? [];
-    const index = siblings.indexOf(item.key);
-    if (index === -1) return [];
-
-    const context: StandaloneRewriteJob["surrounding"] = [];
-    for (const offset of [-1, 1] as const) {
-      const sibling = itemsByClusterId.get(siblings[index + offset] ?? "");
-      if (!sibling) continue;
-      context.push({
-        label: formatPathDisplay(sibling.path),
-        question: joinText(sibling.ownText),
-        solution: sibling.solutionText.length
-          ? joinText(sibling.solutionText)
-          : undefined,
-      });
-    }
-    return context;
+    return { textParts, subject, marks };
   }
 
   const questions: ResolvedQuestion[] = [];
   const readinessStates = new Map<ResolvedQuestion, ReadinessState>();
-  const standaloneRewrites: StandaloneRewriteJob[] = [];
 
   for (const item of [...items].sort((a, b) => a.seq - b.seq)) {
     const node = nodeForItem(item);
     const stem = stemFor(item);
 
-    // Pure directive/stem records (children carry the actual subquestions)
-    // are not questions themselves â€” their text is joined into children.
     const isStemOnly =
       !item.hasOptions &&
       item.answerKey === undefined &&
@@ -1279,9 +1232,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
     if (isStemOnly) continue;
 
     const ownText = joinText(item.ownText);
-    // Only join the parent stem when this record is NOT standalone.
-    const standalone = item.isStandalone ?? false;
-    const questionParts = standalone ? [] : [...stem.textParts];
+    const questionParts = [...stem.textParts];
     if (ownText) questionParts.push(ownText);
     const questionText = joinText(questionParts);
 
@@ -1305,8 +1256,8 @@ export function resolveEntities(input: BuildInput): StitchResult {
     const crossCheckOption =
       finalValue !== null
         ? options.find(
-            (opt) => opt.text !== null && opt.text.trim() === finalValue,
-          )?.key
+          (opt) => opt.text !== null && opt.text.trim() === finalValue,
+        )?.key
         : undefined;
 
     const joinedSolution =
@@ -1347,7 +1298,6 @@ export function resolveEntities(input: BuildInput): StitchResult {
       recordKey: item.key,
       domainId: item.domainId,
       question: questionText,
-      isStandalone: standalone,
       options,
       // Null when nothing evidences the answer — never defaulted to the
       // first option or "A".
@@ -1388,35 +1338,6 @@ export function resolveEntities(input: BuildInput): StitchResult {
     });
 
     questions.push(resolved);
-
-    // Fragment (non-standalone) questions queue for the LLM standalone
-    // rewrite pass — deterministic fallback text stays in place if it fails.
-    if (!standalone) {
-      const display = formatPathDisplay(item.path);
-      standaloneRewrites.push({
-        id: item.key,
-        pathKey: resolved.pathKey,
-        fileId: item.fileId,
-        pageNo: item.pageNos[0] ?? 0,
-        ownQuestionText: ownText,
-        ownSolutionText: item.solutionText.length
-          ? joinText(item.solutionText)
-          : undefined,
-        parentStem: stem.textParts.length ? joinText(stem.textParts) : undefined,
-        figureDescriptions: [
-          ...item.figureDescriptions,
-          ...stem.figureDescriptions,
-        ],
-        figureAnnotations: [
-          ...figureTokens(display, item.questionFigures.length),
-          ...figureTokens(display, item.solutionFigures.length),
-          ...stem.figureAnnotations,
-        ],
-        surrounding: siblingContextFor(item),
-        fallbackQuestion: questionText,
-        fallbackSolution: joinedSolution ?? undefined,
-      });
-    }
   }
 
   // ---- Answer-key rows â†’ match to questions. A matched key/value removes
@@ -1464,22 +1385,38 @@ export function resolveEntities(input: BuildInput): StitchResult {
   //      keyed under the synthetic "@start"/"@end" slots; now that their
   //      fragments are merged into items with real paths, rewrite the crop
   //      keys in place so figure mapping can attach them to the questions.
-  if (input.figures && figureRebinds.length > 0) {
-    for (const rebind of figureRebinds) {
+  if (input.figures) {
+    if (figureRebinds.length > 0) {
+      for (const rebind of figureRebinds) {
+        for (const fig of input.figures) {
+          if (
+            fig.pathKey === rebind.syntheticKey &&
+            fig.fileId === rebind.fileId &&
+            fig.pageNo === rebind.pageNo
+          ) {
+            fig.pathKey = rebind.targetPathKey;
+            fig.path = segmentsFromKey(rebind.targetPathKey);
+            fig.domainId = rebind.domainId;
+          }
+        }
+      }
+    }
+
+    // Stamp domainId from matching content blocks onto extracted figures
+    for (const block of blocks) {
       for (const fig of input.figures) {
         if (
-          fig.pathKey === rebind.syntheticKey &&
-          fig.fileId === rebind.fileId &&
-          fig.pageNo === rebind.pageNo
+          fig.fileId === block.fileId &&
+          fig.pageNo === block.pageNo &&
+          fig.pathKey === block.pathKey
         ) {
-          fig.pathKey = rebind.targetPathKey;
-          fig.path = segmentsFromKey(rebind.targetPathKey);
+          fig.domainId = block.domainId;
         }
       }
     }
   }
 
-  return { questions, unresolved, standaloneRewrites, warnings };
+  return { questions, unresolved, warnings };
 
   // =========================================================================
   // Walk-time helpers (closures over stitch state)
@@ -1528,7 +1465,8 @@ export function resolveEntities(input: BuildInput): StitchResult {
   }
 
   /** Structural suffix resolution from the in-progress numbering context. */
-  function resolveIncompletePath(visibleSuffix: string[]): string[] | null {    const candidates: Array<string[] | null | undefined> = [
+  function resolveIncompletePath(visibleSuffix: string[]): string[] | null {
+    const candidates: Array<string[] | null | undefined> = [
       numberingContext,
       openItem?.path,
     ];
@@ -1613,29 +1551,28 @@ export function resolveEntities(input: BuildInput): StitchResult {
         question:
           item.ownText.length || item.questionFigures.length
             ? {
-                text: joinText(item.ownText),
-                figures: item.questionFigures,
-                isStandalone: false,
-              }
+              text: joinText(item.ownText),
+              figures: item.questionFigures,
+            }
             : undefined,
         solution:
           item.solutionText.length || item.solutionFigures.length
             ? {
-                text: joinText(item.solutionText),
-                figures: item.solutionFigures,
-                answerValue:
-                  item.solutionAnswerValue !== undefined
-                    ? String(item.solutionAnswerValue)
-                    : undefined,
-              }
+              text: joinText(item.solutionText),
+              figures: item.solutionFigures,
+              answerValue:
+                item.solutionAnswerValue !== undefined
+                  ? String(item.solutionAnswerValue)
+                  : undefined,
+            }
             : undefined,
         options: item.hasOptions
           ? {
-              A: { text: item.options.A?.text },
-              B: { text: item.options.B?.text },
-              C: { text: item.options.C?.text },
-              D: { text: item.options.D?.text },
-            }
+            A: { text: item.options.A?.text },
+            B: { text: item.options.B?.text },
+            C: { text: item.options.C?.text },
+            D: { text: item.options.D?.text },
+          }
           : undefined,
         answerKey: item.answerKey as SuperEntity["answerKey"],
       },
@@ -1654,10 +1591,10 @@ export function resolveEntities(input: BuildInput): StitchResult {
         solution:
           row.answerValue !== undefined
             ? {
-                text: undefined,
-                figures: [],
-                answerValue: row.answerValue,
-              }
+              text: undefined,
+              figures: [],
+              answerValue: row.answerValue,
+            }
             : undefined,
       },
       reasons: ["unmatched-answer-row"],

@@ -2,6 +2,8 @@ import {
   documentFiles,
   documents,
   filePages,
+  extractionSteps,
+  type ExtractionStepRow,
   questions,
   uploadSessions,
 } from "@/db/schemas";
@@ -39,6 +41,7 @@ import {
   DocumentFilterProcessingStatus,
   DocumentProcessingStatus,
 } from "../types";
+import type { V3StepName } from "@/inngest/functions/v3";
 
 
 const documentFilesAggregate = sql<unknown>`
@@ -644,6 +647,54 @@ export class DocumentQueries {
       .limit(query.pagination.pageSize + 1);
 
     return { documents: validateDocumentSearchRows(rows) };
+  }
+
+  async getPageExtractionSteps(
+    db: DbExecutor,
+    pageId: string,
+  ): Promise<ExtractionStepRow[]> {
+    return await db
+      .select()
+      .from(extractionSteps)
+      .where(eq(extractionSteps.pageId, pageId));
+  }
+
+  async getDocumentExtractionSteps(
+    db: DbExecutor,
+    documentId: string,
+  ): Promise<ExtractionStepRow[]> {
+    return await db
+      .select()
+      .from(extractionSteps)
+      .where(eq(extractionSteps.documentId, documentId));
+  }
+
+  async getExtractionStep(
+    db: DbExecutor,
+    params: {
+      documentId: string;
+      fileId?: string | null;
+      pageId?: string | null;
+      stepName: V3StepName;
+    },
+  ): Promise<ExtractionStepRow | null> {
+    const [row] = await db
+      .select()
+      .from(extractionSteps)
+      .where(
+        and(
+          eq(extractionSteps.documentId, params.documentId),
+          params.fileId
+            ? eq(extractionSteps.fileId, params.fileId)
+            : isNull(extractionSteps.fileId),
+          params.pageId
+            ? eq(extractionSteps.pageId, params.pageId)
+            : isNull(extractionSteps.pageId),
+          eq(extractionSteps.stepName, params.stepName),
+        ),
+      )
+      .limit(1);
+    return row ?? null;
   }
 }
 

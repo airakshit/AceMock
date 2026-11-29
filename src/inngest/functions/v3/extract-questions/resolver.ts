@@ -173,7 +173,7 @@ function describeEntity(entity: UnresolvedEntity["entity"]): unknown {
     path: entity.path ?? null,
     passage: entity.passage ? { text: entity.passage.text } : null,
     question: entity.question
-      ? { text: entity.question.text ?? null, isStandalone: entity.question.isStandalone ?? null }
+      ? { text: entity.question.text ?? null }
       : null,
     solution: entity.solution
       ? {
@@ -333,7 +333,6 @@ export async function resolveUnresolvedEntities(
       label: formatPathDisplay(entry.entity.path ?? null) || "(resolved)",
       pathKey: `resolved:${result.id}`,
       question: questionText,
-      isStandalone: false,
       options,
       // Null when nothing evidences the answer — never defaulted to the
       // first option or "A".

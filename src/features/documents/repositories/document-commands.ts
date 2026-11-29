@@ -1,5 +1,6 @@
-import { documents, documentFiles, filePages } from "@/db/schemas";
-import { and, eq, inArray } from "drizzle-orm";
+import { documents, documentFiles, filePages, extractionSteps, type ExtractionStepRow } from "@/db/schemas";
+import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { generateUUIDv7 } from "@/features/shared/utils";
 import {
   CreateDocumentCommand,
   CreateDocumentFileCommand,
@@ -13,6 +14,7 @@ import {
   DeleteFilePageCommand,
   UpdateFilesUploadStatusCommand,
   ReconcileVerifiedFilesCommand,
+  UpsertExtractionStepCommand,
 } from "../dto/commands";
 import { DbExecutor } from "../../shared/types";
 import { FilePageOCRStatus } from "../types";
@@ -233,31 +235,31 @@ export class DocumentCommands {
     const verified =
       data.verifiedFileIds.length > 0
         ? await db
-            .update(documentFiles)
-            .set({ uploadStatus: "uploaded" })
-            .where(
-              and(
-                eq(documentFiles.documentId, data.documentId),
-                inArray(documentFiles.id, data.verifiedFileIds),
-                eq(documentFiles.uploadStatus, "uploaded"),
-              ),
-            )
-            .returning(documentFileDTOReturning)
+          .update(documentFiles)
+          .set({ uploadStatus: "uploaded" })
+          .where(
+            and(
+              eq(documentFiles.documentId, data.documentId),
+              inArray(documentFiles.id, data.verifiedFileIds),
+              eq(documentFiles.uploadStatus, "uploaded"),
+            ),
+          )
+          .returning(documentFileDTOReturning)
         : [];
 
     const failed =
       data.failedFileIds.length > 0
         ? await db
-            .update(documentFiles)
-            .set({ uploadStatus: "failed" })
-            .where(
-              and(
-                eq(documentFiles.documentId, data.documentId),
-                inArray(documentFiles.id, data.failedFileIds),
-                eq(documentFiles.uploadStatus, "uploaded"),
-              ),
-            )
-            .returning(documentFileDTOReturning)
+          .update(documentFiles)
+          .set({ uploadStatus: "failed" })
+          .where(
+            and(
+              eq(documentFiles.documentId, data.documentId),
+              inArray(documentFiles.id, data.failedFileIds),
+              eq(documentFiles.uploadStatus, "uploaded"),
+            ),
+          )
+          .returning(documentFileDTOReturning)
         : [];
 
     return [...verified, ...failed];
@@ -395,6 +397,57 @@ export class DocumentCommands {
       .returning(filePageProjectionReturning);
 
     return page || null;
+  }
+
+  async upsertExtractionStep(
+    db: DbExecutor,
+    data: UpsertExtractionStepCommand,
+  ): Promise<ExtractionStepRow> {
+    const id = generateUUIDv7();
+    const updateSet = {
+      ...(data.stepInput !== undefined && { stepInput: data.stepInput }),
+      ...(data.stepOutput !== undefined && { stepOutput: data.stepOutput }),
+      ...(data.stepMeta !== undefined && { stepMeta: data.stepMeta }),
+      ...(data.fnVersion !== undefined && { fnVersion: data.fnVersion }),
+      updatedAt: new Date(),
+    };
+
+    const [row] = await db
+      .insert(extractionSteps)
+      .values({
+        id,
+        documentId: data.documentId,
+        fileId: data.fileId ?? null,
+        pageId: data.pageId ?? null,
+        stepName: data.stepName,
+        fnVersion: data.fnVersion ?? 3,
+        stepInput: data.stepInput ?? null,
+        stepOutput: data.stepOutput ?? null,
+        stepMeta: data.stepMeta ?? null,
+      })
+      .onConflictDoUpdate(
+        data.pageId
+          ? {
+            target: [
+              extractionSteps.documentId,
+              extractionSteps.fileId,
+              extractionSteps.pageId,
+              extractionSteps.stepName,
+            ],
+            targetWhere: isNotNull(extractionSteps.pageId),
+            set: updateSet,
+          }
+          : {
+            target: [
+              extractionSteps.documentId,
+              extractionSteps.stepName,
+            ],
+            targetWhere: isNull(extractionSteps.pageId),
+            set: updateSet,
+          },
+      )
+      .returning();
+    return row;
   }
 }
 

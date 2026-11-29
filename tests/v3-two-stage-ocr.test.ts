@@ -1,4 +1,4 @@
-﻿import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { OcrMergeError } from "../src/inngest/functions/v3/ocr-page/errors";
 import {
   collectStage2Entities,
@@ -43,8 +43,10 @@ describe("v3 two-stage OCR: stage-1 parsing", () => {
       JSON.stringify({
         pageNo: 9,
         isRelevant: true,
-        startState: { refPath: null, obj: null },
-        endState: { refPath: null, obj: null },
+        hasAnyFigure: true,
+        startRef: null,
+        continuationEntity: null,
+        endRef: null,
         sections: null,
         entities: [null, null],
       }),
@@ -58,8 +60,10 @@ describe("v3 two-stage OCR: stage-1 parsing", () => {
       JSON.stringify({
         pageNo: 9,
         isRelevant: true,
-        startState: { refPath: null, obj: null },
-        endState: { refPath: null, obj: null },
+        hasAnyFigure: true,
+        startRef: null,
+        continuationEntity: null,
+        endRef: null,
         sections: null,
         entities: [
           null,
@@ -87,8 +91,10 @@ describe("v3 two-stage OCR: stage-1 parsing", () => {
     const parsed = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -130,8 +136,10 @@ describe("v3 two-stage OCR: stage-1 parsing", () => {
     const parsed = stage1({
       pageNo: 2,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -159,8 +167,10 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     const parsed = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -208,8 +218,10 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     const parsed = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -231,8 +243,10 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     const ambiguous = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -261,8 +275,10 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     const parsed = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -291,24 +307,21 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     const parsed = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: {
-        refPath: null,
-        obj: {
-          passage: null,
-          question: null,
-          solution: null,
-          options: {
-            A: { text: "alpha" },
-            B: null,
-            C: null,
-            D: null,
-          },
-          answerKey: null,
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: {
+        passage: null,
+        question: null,
+        solution: null,
+        options: {
+          A: { text: "alpha" },
+          B: null,
+          C: null,
+          D: null,
         },
+        answerKey: null,
       },
-      endState: {
-        refPath: ["30"],
-      },
+      endRef: ["30"],
       sections: null,
       entities: [
         {
@@ -339,8 +352,10 @@ describe("v3 two-stage OCR: merge (strict)", () => {
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -385,8 +400,10 @@ describe("v3 two-stage OCR: merge (strict)", () => {
     const s1 = stage1({
       pageNo: 2,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -418,8 +435,10 @@ describe("v3 two-stage OCR: merge (strict)", () => {
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -455,8 +474,10 @@ describe("v3 two-stage OCR: merge (strict)", () => {
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -488,8 +509,10 @@ describe("v3 two-stage OCR: merge (strict)", () => {
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -530,8 +553,10 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [],
     });
@@ -553,8 +578,10 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -589,8 +616,10 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -622,8 +651,10 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -663,8 +694,10 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -718,8 +751,10 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -761,8 +796,10 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -802,8 +839,10 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -857,8 +896,10 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: { refPath: null, obj: null },
-      endState: { refPath: null, obj: null },
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: null,
+      endRef: null,
       sections: null,
       entities: [
         {
@@ -933,35 +974,34 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
 });
 
 describe("v3 two-stage OCR: page-boundary fragments", () => {
-  it("parses startState/endState fragments and collapses refPath noise", () => {
+  it("parses continuationEntity and collapses ref noise", () => {
     const parsed = stage1({
       pageNo: 2,
       isRelevant: true,
-      startState: {
-        refPath: null,
-        obj: {
-          passage: null,
-          question: {
-            text: "...continued.",
-            needsFigure: true,
-            marks: null,
-            subject: null,
-            isStandalone: false,
-          },
-          solution: null,
-          options: null,
-          answerKey: null,
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: {
+        passage: null,
+        question: {
+          text: "...continued.",
+          needsFigure: true,
+          marks: null,
+          subject: null,
+          isStandalone: false,
         },
+        solution: null,
+        options: null,
+        answerKey: null,
       },
       // The model echoed the string "null" — still a clean boundary.
-      endState: { refPath: "null", obj: null },
+      endRef: "null",
       sections: null,
       entities: [],
     });
 
-    expect(parsed.startState.refPath).toBeNull();
-    expect(parsed.startState.obj?.question?.text).toBe("...continued.");
-    expect(parsed.endState.refPath).toBeNull();
+    expect(parsed.startRef).toBeNull();
+    expect(parsed.continuationEntity?.question?.text).toBe("...continued.");
+    expect(parsed.endRef).toBeNull();
   });
 
   it("collapses a content-less fragment to a clean boundary", () => {
@@ -969,48 +1009,44 @@ describe("v3 two-stage OCR: page-boundary fragments", () => {
       JSON.stringify({
         pageNo: 1,
         isRelevant: true,
-        startState: {
-          refPath: null,
-          obj: {
-            passage: null,
-            question: null,
-            solution: null,
-            options: null,
-            answerKey: null,
-          },
+        hasAnyFigure: true,
+        startRef: null,
+        continuationEntity: {
+          passage: null,
+          question: null,
+          solution: null,
+          options: null,
+          answerKey: null,
         },
-        endState: null,
+        endRef: null,
         sections: null,
         entities: [],
       }),
     );
     expect(result.survivedValidation).toBe(true);
-    expect(result.parsedStructuredData!.startState.obj).toBeNull();
-    expect(result.parsedStructuredData!.endState.refPath).toBeNull();
+    expect(result.parsedStructuredData!.continuationEntity).toBeNull();
+    expect(result.parsedStructuredData!.endRef).toBeNull();
   });
 
   it("keys fragment entities by refPath or the synthetic slot", () => {
     const parsed = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: {
-        refPath: null,
-        obj: {
-          passage: null,
-          question: null,
-          solution: null,
-          options: {
-            A: { text: "alpha" },
-            B: null,
-            C: null,
-            D: null,
-          },
-          answerKey: null,
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: {
+        passage: null,
+        question: null,
+        solution: null,
+        options: {
+          A: { text: "alpha" },
+          B: null,
+          C: null,
+          D: null,
         },
+        answerKey: null,
       },
-      endState: {
-        refPath: ["30"],
-      },
+      endRef: ["30"],
       sections: null,
       entities: [
         {
@@ -1039,24 +1075,21 @@ describe("v3 two-stage OCR: page-boundary fragments", () => {
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: {
-        refPath: null,
-        obj: {
-          passage: null,
-          question: null,
-          solution: null,
-          options: {
-            A: { text: "alpha", needsFigure: true },
-            B: null,
-            C: null,
-            D: null,
-          },
-          answerKey: null,
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: {
+        passage: null,
+        question: null,
+        solution: null,
+        options: {
+          A: { text: "alpha", needsFigure: true },
+          B: null,
+          C: null,
+          D: null,
         },
+        answerKey: null,
       },
-      endState: {
-        refPath: ["30"],
-      },
+      endRef: ["30"],
       sections: null,
       entities: [
         {
@@ -1104,23 +1137,22 @@ describe("v3 two-stage OCR: page-boundary fragments", () => {
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
-      startState: {
-        refPath: null,
-        obj: {
-          passage: null,
-          question: {
-            text: "Fragment stem.",
-            needsFigure: true,
-            marks: null,
-            subject: null,
-            isStandalone: true,
-          },
-          solution: null,
-          options: null,
-          answerKey: null,
+      hasAnyFigure: true,
+      startRef: null,
+      continuationEntity: {
+        passage: null,
+        question: {
+          text: "Fragment stem.",
+          needsFigure: true,
+          marks: null,
+          subject: null,
+          isStandalone: true,
         },
+        solution: null,
+        options: null,
+        answerKey: null,
       },
-      endState: { refPath: null, obj: null },
+      endRef: null,
       sections: null,
       entities: [],
     });
@@ -1145,8 +1177,9 @@ describe("v3 two-stage OCR: prompt contracts", () => {
     // Stage 1 is figure-blind: no flags, no descriptions, no coordinates.
     expect(structuredTextExtractionPromptV3).not.toContain("needsFigure");
     expect(structuredTextExtractionPromptV3).not.toContain("figureDescription");
+    expect(structuredTextExtractionPromptV3).toContain("hasAnyFigure");
     expect(structuredTextExtractionPromptV3).toContain(
-      "## NEEDSFIGURE \u2014 NOT your job",
+      "## NEEDSFIGURE \u2014 only page-level `hasAnyFigure` here",
     );
   });
 
@@ -1173,5 +1206,48 @@ describe("v3 two-stage OCR: prompt contracts", () => {
     expect(prompt).toContain("Emit ONE item for EVERY entity");
     // Path echo binds boxes to the owning entity, not the printed neighbour.
     expect(prompt).toContain("ECHO the path of the entity THE FIGURE BELONGS TO");
+  });
+
+  it("deduplicates identical or overlapping stage-2 bounding boxes during merge", () => {
+    const s1 = stage1({
+      pageNo: 1,
+      isRelevant: true,
+      hasAnyFigure: true,
+      startRef: ["1"],
+      continuationEntity: null,
+      endRef: ["1"],
+      sections: null,
+      entities: [
+        {
+          path: ["1"],
+          passage: null,
+          question: {
+            text: "See the diagram:",
+            marks: 1,
+            subject: "physics",
+            isStandalone: true,
+          },
+          solution: null,
+          options: null,
+          answerKey: null,
+        },
+      ],
+    });
+
+    const s2 = stage2([
+      {
+        path: ["1"],
+        questionFigures: [
+          { xMin: 100, yMin: 200, xMax: 400, yMax: 500 },
+          { xMin: 102, yMin: 201, xMax: 399, yMax: 498 },
+        ],
+        solutionFigures: [],
+        optionFigures: null,
+        needsFigure: true,
+      },
+    ]);
+
+    const merged = mergeStage1AndStage2(s1, s2);
+    expect(merged.entities[0].question?.figures).toHaveLength(1);
   });
 });

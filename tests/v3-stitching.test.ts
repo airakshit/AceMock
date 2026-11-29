@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { mergeOcrResults } from "../src/inngest/functions/v3/extract-questions/merge-ocr-results";
+import { mapExtractedFiguresToQuestions } from "../src/inngest/functions/v3/extract-questions/figures";
 import type { OcrPageResult } from "../src/inngest/functions/v3/ocr-page/types";
 import type { ExtractedFigure } from "../src/inngest/functions/v3/ocr-page/extract-figures";
 import type {
@@ -464,13 +465,13 @@ describe("v3 stitching: sections & marks priority", () => {
           entity({
             path: ["3"],
             question: { text: "Both printed.", figures: [], marks: 2 },
-            solution: { text: "sol.", figures: [], marks: 5, isStandalone: false },
+            solution: { text: "sol.", figures: [], marks: 5 },
           }),
           // Solution without marks -> question marks still stand.
           entity({
             path: ["4"],
             question: { text: "Q with plain solution.", figures: [], marks: 2 },
-            solution: { text: "sol.", figures: [], isStandalone: false },
+            solution: { text: "sol.", figures: [] },
           }),
         ],
       }),
@@ -975,95 +976,160 @@ describe("v3 stitching: readiness (is_ready / not_ready_reason reasons)", () => 
   });
 });
 
-describe("v3 stitching: standalone rewrite jobs", () => {
-  it("queues non-standalone subquestions with parent stem + fallback text", () => {
-    const result = mergeOcrResults([
-      makePage({
-        pageNo: 1,
-        entities: [
-          questionEntity(["4"], "4. Answer the following in one word:"),
-          questionEntity(["4", "i"], "(i) The plural of child is ____."),
-        ],
-      }),
-    ]);
+describe("v3 stitching: figure crop matching across domain segments", () => {
+  it("stamps domainId on figures and isolates figure matching across content rifts", () => {
+    const page1 = makePage({
+      pageNo: 1,
+      entities: [
+        questionEntity(["1"], "1. First question in domain 0", [box]),
+        questionEntity(["2"], "2. Second question in domain 0"),
+      ],
+    });
 
-    expect(result.standaloneRewrites).toHaveLength(1);
-    const job = result.standaloneRewrites[0];
-    expect(job.pathKey).toBe(result.questions[0].pathKey);
-    expect(job.parentStem).toBe("4. Answer the following in one word:");
-    expect(job.ownQuestionText).toBe("(i) The plural of child is ____.");
-    expect(job.fallbackQuestion).toBe(
-      "4. Answer the following in one word: (i) The plural of child is ____.",
+    const page2 = makePage({
+      pageNo: 2,
+      entities: [
+        // Number regression to 1 triggers content rift (starts domain 1)
+        questionEntity(["1"], "1. First question in domain 1 after rift", [box]),
+      ],
+    });
+
+    const figures: ExtractedFigure[] = [
+      {
+        path: ["1"],
+        pathKey: JSON.stringify(["1"]),
+        fileId: "file-1",
+        pageNo: 1,
+        storagePath: "storage/fig-d0.webp",
+        figureType: "question",
+        bbox: box,
+      },
+      {
+        path: ["1"],
+        pathKey: JSON.stringify(["1"]),
+        fileId: "file-1",
+        pageNo: 2,
+        storagePath: "storage/fig-d1.webp",
+        figureType: "question",
+        bbox: box,
+      },
+    ];
+
+    const result = mergeOcrResults([page1, page2], figures);
+
+    // Two distinct questions should be produced despite having the identical pathKey
+    expect(result.questions).toHaveLength(3);
+    const q1_d0 = result.questions.find(
+      (q) => q.pathKey === JSON.stringify(["1"]) && q.domainId === 0,
     );
-    expect(job.figureAnnotations).toEqual([]);
+    const q1_d1 = result.questions.find(
+      (q) => q.pathKey === JSON.stringify(["1"]) && q.domainId === 1,
+    );
+
+    expect(q1_d0).toBeDefined();
+    expect(q1_d1).toBeDefined();
+    expect(q1_d0?.question).toContain("First question in domain 0");
+    expect(q1_d1?.question).toContain("First question in domain 1 after rift");
+
+    // Figures must have been stamped with their respective domain IDs
+    expect(figures[0].domainId).toBe(0);
+    expect(figures[1].domainId).toBe(1);
+
+    // Map figures to questions
+    const figureMap = mapExtractedFiguresToQuestions(result.questions, figures);
+
+    // Each question must match strictly its own domain's diagram
+    const d0Paths = figureMap.get(q1_d0!.recordKey ?? q1_d0!.pathKey);
+    const d1Paths = figureMap.get(q1_d1!.recordKey ?? q1_d1!.pathKey);
+
+    expect(d0Paths?.questionDiagram).toBe("storage/fig-d0.webp");
+    expect(d1Paths?.questionDiagram).toBe("storage/fig-d1.webp");
   });
 
-  it("keeps standalone questions out of the rewrite queue but joins no stem", () => {
-    const result = mergeOcrResults([
-      makePage({
-        pageNo: 1,
-        entities: [
-          questionEntity(["4"], "4. Answer the following in one word:"),
-          entity({
-            path: ["4", "i"],
-            question: {
-              text: "(i) Standalone sub question.",
-              figures: [],
-              isStandalone: true,
-            },
-          }),
-        ],
-      }),
-    ]);
+  it("rebinds synthetic @start boundary figures with the correct domainId", () => {
+    const page1 = makePage({
+      pageNo: 1,
+      entities: [
+        questionEntity(["1"], "1. Stem on page 1"),
+      ],
+      endState: openEnd(["1"]),
+    });
 
-    expect(result.standaloneRewrites).toHaveLength(0);
-    // isStandalone=true -> stem NOT joined into the question text.
-    expect(result.questions[0].question).toBe("(i) Standalone sub question.");
+    const page2 = makePage({
+      pageNo: 2,
+      startState: {
+        refPath: null,
+        obj: entity({
+          question: { text: "continuation on page 2", figures: [box] },
+        }),
+      },
+      entities: [
+        questionEntity(["2"], "2. Question two"),
+      ],
+    });
+
+    const figures: ExtractedFigure[] = [
+      {
+        path: ["@start"],
+        pathKey: JSON.stringify(["@start"]),
+        fileId: "file-1",
+        pageNo: 2,
+        storagePath: "storage/fig-start-rebound.webp",
+        figureType: "question",
+        bbox: box,
+      },
+    ];
+
+    const result = mergeOcrResults([page1, page2], figures);
+
+    expect(result.questions).toHaveLength(2);
+    const q1 = result.questions.find((q) => q.pathKey === JSON.stringify(["1"]));
+    expect(q1).toBeDefined();
+
+    // The @start figure must be rebound to pathKey ["1"] and stamped with domainId 0
+    expect(figures[0].pathKey).toBe(JSON.stringify(["1"]));
+    expect(figures[0].domainId).toBe(0);
+
+    const figureMap = mapExtractedFiguresToQuestions(result.questions, figures);
+    const paths = figureMap.get(q1!.recordKey ?? q1!.pathKey);
+    expect(paths?.questionDiagram).toBe("storage/fig-start-rebound.webp");
   });
 
-  it("annotates figures as [[FIG:<path>]] tokens in the rewrite job", () => {
-    const result = mergeOcrResults([
-      makePage({
+  it("deduplicates overlapping figure crops so the same figure is never saved twice with two URLs", () => {
+    const figures: ExtractedFigure[] = [
+      {
+        path: ["1"],
+        pathKey: JSON.stringify(["1"]),
+        fileId: "file-1",
         pageNo: 1,
-        entities: [
-          entity({
-            path: ["4"],
-            question: { text: "4. See the circuit below:", figures: [box] },
-          }),
-          questionEntity(["4", "i"], "(i) What flows in the wire?"),
-        ],
-      }),
-    ]);
-
-    expect(result.standaloneRewrites).toHaveLength(1);
-    const job = result.standaloneRewrites[0];
-    // One token for the parent's figure — the image data itself is never sent.
-    expect(job.figureAnnotations).toEqual(["[[FIG:4]]"]);
-    expect(job.parentStem).toBe("4. See the circuit below:");
-  });
-
-  it("carries stage-2 figure descriptions into the rewrite job (no images)", () => {
-    const result = mergeOcrResults([
-      makePage({
+        storagePath: "storage/fig-1-a.png",
+        figureType: "question",
+        bbox: { xMin: 0.1, yMin: 0.2, xMax: 0.4, yMax: 0.5 },
+      },
+      {
+        path: ["1"],
+        pathKey: JSON.stringify(["1"]),
+        fileId: "file-1",
         pageNo: 1,
-        entities: [
-          entity({
-            path: ["4"],
-            question: { text: "4. See the circuit below:", figures: [box] },
-            figureDescription:
-              "A battery-driven series-parallel resistor network; R1 and R2 labeled inside.",
-          }),
-          questionEntity(["4", "i"], "(i) What flows in the wire?"),
-        ],
-      }),
-    ]);
+        storagePath: "storage/fig-1-b.png",
+        figureType: "question",
+        bbox: { xMin: 0.102, yMin: 0.201, xMax: 0.399, yMax: 0.498 },
+      },
+    ];
 
-    expect(result.standaloneRewrites).toHaveLength(1);
-    const job = result.standaloneRewrites[0];
-    // The parent's figure travels as its stage-2 description — never as image data.
-    expect(job.figureDescriptions).toEqual([
-      "A battery-driven series-parallel resistor network; R1 and R2 labeled inside.",
-    ]);
-    expect(job.figureAnnotations).toEqual(["[[FIG:4]]"]);
+    const result = mergeOcrResults(
+      [
+        makePage({
+          pageNo: 1,
+          entities: [questionEntity(["1"], "1. See diagram:", [box])],
+        }),
+      ],
+      figures,
+    );
+
+    const figureMap = mapExtractedFiguresToQuestions(result.questions, figures);
+    const q1 = result.questions[0];
+    const diagrams = figureMap.get(q1.recordKey ?? q1.pathKey);
+    expect(diagrams?.questionDiagram).toBe("storage/fig-1-a.png");
   });
 });

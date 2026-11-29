@@ -1,390 +1,1167 @@
-# Document Extraction Architecture
+# Extraction Pipeline (v3)
+
+> Source of truth: `src/inngest/functions/v3/**`.
+> This document describes the pipeline as implemented today, including the
+> `process-document` stage, the two-stage page OCR, the `extraction_steps`
+> cache, the pure stitcher, the LLM resolver, figure cropping/mapping, and
+> persistence.
+>
+> v3 is **path-based**: entity identity is the chain of printed labels
+> (`["4", "ii"]`), not a serial number. There is no `isStandalone` flag;
+> a fragment's type is declared by which content fields it populates.
 
 ---
 
-## Schema Description
+## 1. At a glance
 
-### Stage 1 — OCR page extraction (LLM output contract)
-The JSON output by the model in first OCR stage.
+Three Inngest functions form the chain:
 
-#### Page root
+| Function | Inngest id | Trigger | Purpose |
+|---|---|---|---|
+| `processDocument` | `process-document-v3` | event `v3/document/process` | Download originals, render/normalize pages to WEBP, upload pages, create `file_pages`, hand off to extraction. |
+| `ocrPage` | `ocr-page-v3` | event `v3/page/ocr`, or direct `step.invoke` | Two-stage OCR for one page: text (stage 1) + figures/boxes (stage 2), merge, persist page, crop figures. |
+| `extractQuestions` | `extract-questions-from-document-v3` | event `v3/documents/extract` | Fan out page OCR, rebuild results from cache, stitch entities into questions, resolve leftovers, map figures, persist. |
 
-- `pageNo`
-  - type: `integer | null`
-  - description: Page number printed on the page, or null when not present.
+```
+v3/document/process
+  └─ process-document-v3
+       download original
+       → processFileBlob (PDFium / sharp)
+       → upload WEBP pages
+       → insert file_pages
+       → send v3/documents/extract
+            └─ extract-questions-from-document-v3
+                 fetch document + pages
+                 for each page that needs OCR:
+                   step.invoke(ocr-page-v3)
+                     ├─ stage 1  text/LaTeX, hasAnyFigure       (LLM)
+                     ├─ gate     hasAnyFigure && entities > 0?
+                     ├─ stage 2  figure analysis + boxes         (LLM)
+                     ├─ merge    stage 1 + stage 2 → super-schema
+                     ├─ persist  file_pages + extraction_steps
+                     └─ crop     figures → storage + extraction_steps
+                 rebuild ALL page results from extraction_steps
+                 completeness gate (all pages completed + text)
+                 mergeOcrResults → resolveEntities (pure stitcher)
+                 resolver pass (LLM) for unresolved leftovers
+                 map cropped figures onto questions
+                 create passages + insert questions
+                 document → completed
+```
+
+Core principles:
+
+1. **Path identity** — every question/solution/option entity carries the
+   verbatim printed label chain. Matching across stages/pages uses a lightly
+   canonicalized key (`pathKey`), never rewritten numbers.
+2. **Two-stage OCR** — stage 1 is figure-blind and only transcribes text plus
+   a page-level `hasAnyFigure`; stage 2 owns every figure decision and emits
+   bounding boxes.
+3. **Never invent data** — missing text stays `null`, missing answers stay
+   `null`, no default option/marks/subject is fabricated. Readiness records
+   the gaps instead.
+4. **Two cache layers** — Inngest step memoization within a run, plus the
+   `extraction_steps` table so a fresh run can skip LLM calls.
+5. **Pure stitching** — `resolveEntities` does no DB/LLM/network work; all
+   ambiguity becomes `unresolved` entries + warnings for the resolver.
+
+---
+
+## 2. Entry stage — `process-document-v3`
+
+File: `src/inngest/functions/v3/process-document/func.ts`
+
+- Event: `v3/document/process`
+- Data: `{ userId, documentId }`
+- Concurrency: limit `3`, keyed by `event.data.documentId`
+- Steps:
+  1. `mark-document-as-processing-files` → document status `processing_files`
+  2. `mark-files-as-running` → `updateFileProcessingStatus` flips **all**
+     files of the document to `running` and returns them
+  3. If no files: `mark-document-as-failed-no-files` → `failed`, return
+     `{ success: true, ... }` (note the status is failed but the function
+     itself returns success)
+  4. Per file, `step.run("preprocess-file-<fileId>")`:
+     - `supabaseStorageClient.downloadSingle(file.storagePath)`
+     - throw if the download is empty
+     - `processFileBlob(blob, file.mimeType)` → normalized page(s)
+     - upload every page to
+       `PDFStoragePathsRetriever.getDocumentFilePageSourceUrl(userId,
+       documentId, fileId, "webp", pageNo)` with `upsert: true`
+     - return `{ id, filename, totalPages, pages[] }`
+  5. `mark-files-as-completed` → all files `completed`
+  6. `create-ready-pages` → insert one `file_pages` row per page
+     (`generateUUIDv7()`, `fileId`, `pageNo`)
+  7. If zero pages: `mark-document-as-failed-no-pages` → `failed`
+  8. `step.sendEvent("trigger-extract-questions", { name:
+     "v3/documents/extract", data: { userId, documentId } })`
+
+### 2.1 Preprocessing
+
+File: `src/inngest/functions/v3/process-document/preprocessing.ts`
+
+`processFileBlob(blob, mimeType)`:
+
+- `application/pdf` → `renderPdfToImages(buffer, scale = 2.5)`.
+  - PDFium runs in WASM; the library promise is reused while the process is
+    warm.
+  - Each page is rendered to raw RGBA, converted to WEBP, then passed through
+    `_normalizeImageBuffer` in the same pass.
+- `image/*` → `normalizeStandaloneImage(buffer)` → one page, `pageNumber: 1`.
+- Anything else throws `Unsupported file type for processing: <mime>`.
+
+`_normalizeImageBuffer`:
+
+- `sharp(buffer).rotate()` (honors EXIF orientation)
+- `limitInputPixels = 100_000_000`; dimensions are required, never silently 0
+- `trim({ threshold: 10 })` first
+- if trimmed pixels > `10_000_000`, downscale by
+  `sqrt(MAX_OCR_PIXELS / trimmedPixels)` with Lanczos3, no enlargement
+- `sharpen()` then `webp({ quality: 85, lossless: true })`
+
+> The coordinates stage 2 emits refer to the **uploaded, trimmed, normalized**
+> page image, which is exactly the image both OCR stages see and the image
+> figure crops are cut from. This is why trim is safe.
+
+### 2.2 Page upload layout
+
+- Original file: `user/{userId}/documents/{documentId}/files/{fileId}/{filename}`
+- Page source: `user/{userId}/documents/{documentId}/files/{fileId}/pages/page-{n}.webp`
+
+`process-document` always uses `PDFStoragePathsRetriever` for page uploads,
+even for image files. `extract-questions` also always rebuilds page paths with
+`PDFStoragePathsRetriever`, so the two agree.
+
+### 2.3 Wiring note
+
+The v3 functions are registered in `src/app/api/inngest/route.ts`. The current
+`documentsService.processDocument` still sends `v2/document/process`; the v3
+chain starts when a `v3/document/process` event is emitted. `PAGE_OCR_EVENT`
+(`v3/page/ocr`) exists as the function trigger but the document function
+invokes page OCR directly with `step.invoke`, not by sending that event.
+
+---
+
+## 3. Page OCR — `ocr-page-v3`
+
+File: `src/inngest/functions/v3/ocr-page/func.ts`
+
+- Event: `v3/page/ocr`
+- Data: `{ userId, documentId, fileId, fileName, pageId, pageNo, storagePath }`
+- Retries: `TOTAL_RETRIES = 2` → up to 3 attempts
+- Concurrency: limit `3` **globally** (not keyed), so all documents share
+  three page slots
+- Model: Gemini `GEMINI_3_5_FLASH_LITE`
+- Step ids:
+  - `update-file-ocr-status`
+  - `check-page-extraction-steps`
+  - `get-page-access-url`
+  - `llm-ocr-stage-1-text`
+  - `llm-ocr-stage-2-bbox`
+  - `update-page-ocr-result`
+  - `extract-figures-from-page`
+  - `cache-extracted-figures`
+
+### 3.1 Page cache
+
+`check-page-extraction-steps` calls `getPageExtractionSteps(pageId)` and keeps
+only rows with `fnVersion === 3`, keyed by `stepName`:
+
+| Step name | Cached output | Reused for |
+|---|---|---|
+| `ocr-stage-1` | `{ rawText, parsed }` | Skip stage-1 LLM |
+| `ocr-stage-2` | `{ rawText, parsed }` | Skip stage-2 LLM |
+| `ocr-merge` | `{ mergedData }` | Skip re-merge |
+| `extract-figures` | `{ extractedFigures }` | Skip re-crop |
+
+Stage 1 runs first and updates page status to `running`.
+
+### 3.2 Stage 1 — text / LaTeX (figure-blind)
+
+Prompt: `structuredTextExtractionPromptV3`
+Schema: `pageSchema` / `partialOCRJsonSchema`
+
+Stage 1 extracts:
+
+- `pageNo`, `isRelevant`
+- `hasAnyFigure` — always a real boolean, the only figure judgement here
+- `startRef` / `continuationEntity` / `endRef` — page-boundary contract
+- `sections[]` — label, startPath, endPath, continuesPathFromPrevious,
+  eachMarks
+- `entities[]` — path + passage/question/solution/options/answerKey
+
+Entity kinds are inferred from populated fields:
+
+- **passage** entity: `passage` set, `path: null`
+- **question** entity: `question` and/or `solution` / `options`
+- **answer row**: `path` + `answerKey` and/or `solution.answerValue`, with no
+  question/options/solution text/figures
+
+Cache hit (`cachedStage1.rawText && cachedStage1.parsed`):
+
+- `survivedValidation: true`
+- `isRelevant: parsed.isRelevant ?? true`
+- `startState: { refPath: parsed.startRef ?? null, obj:
+  parsed.continuationEntity ?? null }`
+- `endState: { refPath: parsed.endRef ?? null }`
+- returns `data: parsed`
+
+Cache miss:
+
+1. `llmService.call(prompt, undefined, [signedUrl], partialOCRJsonSchema)`
+2. `RateLimitError` → `RetryAfterError(error.retryAfterMs)`
+3. Empty raw text and `attempt < TOTAL_RETRIES` → `OcrEmptyResponseError`
+4. `parsePartialStructuredOCR(rawText)`:
+   - try `JSON.parse`; on failure strip `<think>…</think>`, extract fenced or
+     outermost `{…}`, retry; trailing commas are stripped on the retry
+   - recursively convert `null` → `undefined`
+   - `normalizePartialPage`:
+     - section labels coerced to strings
+     - missing `startRef`/`endRef` default to `null`
+     - `continuationEntity` is kept only when it has usable content; when
+       kept, `startRef` is forced to `null`
+     - entities with no usable content (passage/question/solution/options/
+       answerKey all null/absent) are dropped and logged, not treated as a
+       page failure
+     - LaTeX repair (`sanitizeLatexString`) on question/solution/passage/
+       option text
+   - `pageSchema.safeParse` (strict root; tolerant preprocess/drop for
+     entities and boundary fields)
+   - `entities: null` collapses to `[]`
+5. If no cleaned text and `attempt < TOTAL_RETRIES` → `OcrEmptyResponseError`
+6. Validation failure:
+   - log full context (`validationErrors`, `entityIndex`, raw output,
+     attempt) as `OcrValidationError`
+   - `attempt < TOTAL_RETRIES` → throw `OcrValidationError`
+   - final attempt → warn and continue **best-effort**: `parsedStructuredData`
+     is undefined, so there will be no stage 2 and no figures
+7. On `survivedValidation && parsedStructuredData`, persist `ocr-stage-1`:
+   - `stepInput: { model, pageNo }`
+   - `stepOutput: { rawText: cleanedText ?? "", parsed }`
+   - a cache write failure only logs a warning
+8. Return `rawText`, `survivedValidation`, `isRelevant`, reconstructed
+   `startState`/`endState`, `data`
+
+> Because stage 1 is cached before stage 2 runs, a retry after a stage-2
+> failure reuses the stage-1 result and only retries the figure stage.
+
+### 3.3 Stage-2 gate
+
+Stage 2 is considered only when `stage1.survivedValidation && stage1.data`.
+
+`collectStage2Entities(stage1Data)` builds the inventory stage 2 must analyse:
+
+- The page-top continuation fragment first, keyed by `startRef` when printed,
+  otherwise the synthetic `["@start"]` slot.
+- Then every stage-1 entity in printed order, with its path or `null` for an
+  unlabeled entity.
+- A present question/options block is always included even with empty text —
+  a figure-only block must still be analysed.
+- A solution block is included only when it prints text; a bare answer row
+  (`answerValue` only) never needs a figure.
+- Entries sharing a path are merged (question/solution text concatenated,
+  option texts merged).
+- At most one unlabeled entity can be addressed; extras are dropped with a
+  warning.
+
+Skip stage 2 when:
+
+```ts
+!stage1Data.hasAnyFigure || stage2Entities.length === 0
+```
+
+In that case:
+
+- `mergedData = mergeStage1AndStage2(stage1Data, { items: [] })`
+- `ocr-merge` is cached if not already present
+- no stage-2 cache row is written
+
+This covers both “page has no figures” and “page has figures but no entity
+worth analysing”.
+
+### 3.4 Stage 2 — figure analysis + bounding boxes
+
+Prompt: `buildStage2BoundingBoxPrompt(pageNo, stage2Entities)`
+Schema: `stage2RootSchema` / `stage2BoundingBoxRootJsonSchema`
+
+The prompt receives the page image plus the complete inventory, including
+truncated question/solution/option text. The model must:
+
+- emit one item per inventory entity, including `needsFigure: false` items
+- echo each entity's path character-for-character (or `null` / `["@start"]`)
+- judge figure requirement from the entity's own text, not from adjacency
+- assign each diagram to exactly one owner by content match
+- box every scattered piece of a figure
+- report `noMatchingFigure` when a required figure is not on this page
+- describe a figure only after at least one box is found
+- emit integer coordinates on a 0–1000 grid scaled to the full page
+
+Call options: `{ reasoningEffort: "medium" }`.
+
+Cached stage 2 (`cachedStage2.rawText && cachedStage2.parsed`):
+
+- use `cachedMerge.mergedData` when present
+- otherwise re-run `mergeStage1AndStage2(stage1Data, cachedStage2.parsed)`
+
+Fresh stage 2:
+
+1. `step.run("llm-ocr-stage-2-bbox", …)`
+2. `parseStage2BoundingBoxes(rawText)`:
+   - same JSON recovery as stage 1
+   - `stage2RootSchema` parse; box coordinates are coerced to numbers and
+     min/max are normalized (swapped coordinates are fixed)
+   - **page-wide native rescale**: if every box coordinate is an integer in
+     `[0, 1000]` and at least one value is `> 1`, divide every coordinate by
+     `1000`
+   - otherwise, if the response is not already unit-scale, repair per item:
+     max coordinate `> 100` → divide by `1000`; max `> 1.5` → divide by `100`
+   - after parsing, every box is a 0–1 fraction
+3. Validation failure:
+   - `attempt < TOTAL_RETRIES` → throw `OcrValidationError`
+   - final attempt → `NonRetriableError`
+4. Merge; `OcrMergeError` → `NonRetriableError`
+5. Cache `ocr-stage-2` (`rawText`, `parsed`) and `ocr-merge`
+   (`mergedData`) in one `try`; a cache failure only warns
+
+> The stage-2 cache write is **after** a successful merge. A stage-2 response
+> that parses but fails the merge is not cached, so the merge is not
+> retried against a known-bad stage-2 result.
+
+### 3.5 Merge rules (`mergeStage1AndStage2`)
+
+File: `src/inngest/functions/v3/ocr-page/utils.ts`
+
+The merge produces the super-schema shape (`super-schema.ts`):
+
+- question/solution: `{ text?, figures: BoundingBox[], marks?, subject?,
+  answerValue? }`
+- options: `{ text?, figure?: BoundingBox }` per key
+- entity-level `figureDescription?`, `figureNotFound?`
+
+Rules:
+
+1. Every path stage 2 was asked about is in `analyzedKeys`.
+2. Duplicate stage-2 path → `OcrMergeError` (one item per entity is the
+   binding contract).
+3. Stage-2 item for a path not in the inventory → warn and ignore the whole
+   item; its boxes are hallucinations.
+4. `needsFigure === false` → clear all boxes and description;
+   `figureNotFound = false`.
+5. `noMatchingFigure === true` → clear all boxes and description;
+   `figureNotFound = true`.
+6. `needsFigure === true` with no boxes → `figureNotFound = true`.
+7. `needsFigure` absent with no boxes → leave figure state unknown (no
+   invented failure).
+8. Any accepted boxes → `figureNotFound = false`; keep
+   `figureDescription` only when a figure was actually found and kept.
+9. Boxes are deduplicated by IoU ≥ `0.85` (`boxesOverlap`).
+10. Stage-2 boxes for a question/solution block that stage 1 does not have
+    are ignored with a warning; same for option figures for missing options.
+11. Only the first pathless stage-1 entity may consume the single null
+    stage-2 item.
+12. The page-top continuation fragment is merged exactly like an entity,
+    keyed by `refPath` or `["@start"]`.
+
+`figureDescription` is stage 2's durable description of the diagram it saw.
+It is carried into the super-schema, but currently the stitcher only collects
+it into `Item.figureDescriptions` and does not persist or otherwise consume
+it (the former standalone rewrite pass is gone).
+
+### 3.6 Page persistence
+
+The function assembles:
+
+```ts
+{
+  rawText,
+  ocrStatus: rawText ? "completed" : "failed",
+  survivedValidation: stage1.survivedValidation && !!mergedData,
+  isRelevant,
+  startState: mergedData?.startState ?? stage1.startState,
+  endState: mergedData?.endState ?? stage1.endState,
+  parsedData: mergedData,
+}
+```
+
+`update-page-ocr-result` writes to `file_pages`:
+
+- `ocrText`, `ocrStatus`
+- `ocrModel`
+- `survivedValidation`
 - `isRelevant`
-  - type: `boolean`
-  - description: False ONLY for blank / instruction-only / header-only pages (then `entities` null). Every content page is true.
-- `startState`
-  - type: `object` (ALWAYS emitted — never null, never omitted)
-  - description: The page TOP state. Exactly one of `refPath` / `obj` is populated. See START STATE below.
-- `endState`
-  - type: `object` (ALWAYS emitted — never null, never omitted)
-  - description: The page BOTTOM state — a pure REFERENCE, never content. See END STATE below.
-- `sections`
-  - type: `array<section> | null`
-  - description: One object per section header / range annotation printed on THIS page, in printed order; null when the page declares none. See SECTIONS below.
-- `entities`
-  - type: `array<entity> | null`
-  - description: Every question, solution, passage, and answer-row extracted from THIS page. Content-less entities (all fields null) must not be emitted at all. Content cut at the page BOTTOM is an entity here; content cut at the page TOP with no printed label is NOT — it lives in `startState.obj`. At most ONE entity is cut per boundary.
+- `fnVersion: 3`
 
-#### START STATE (`startState`)
+A page can therefore be `ocrStatus = "completed"` while
+`survivedValidation = false` (best-effort text on the final stage-1 attempt).
 
-- `refPath`
-  - type: `array<string> | null`
-  - description: The printed label chain of the page's FIRST entity, VERBATIM — echoed when the top entity's label is printed (even a lone suffix like "(v)"); that same entity also appears in `entities`. Null ONLY when the page opens with unlabelled continuation text.
-  - constraint: Mutually exclusive with `obj` — NEVER populate both.
-- `obj`
-  - type: `fragment | null`
-  - description: The page-top continuation fragment — content cut off mid-entity at the previous page's bottom, printed here with NO label of its own. Entity shape minus `path`. Must NOT also appear in `entities`.
-  - constraint: Populated only when `refPath` is null. Degenerate page: `{ refPath: null, obj: null }`.
+### 3.7 Figure extraction
 
-#### END STATE (`endState`)
+Gated on:
 
-- `refPath`
-  - type: `array<string> | null`
-  - description: The printed label chain of the page's LAST entity, VERBATIM — whether that entity is complete or cut mid-way. Null ONLY when the page's last entity has no printed path of its own (a passage) or the page prints no entities at all.
-  - constraint: There is NO `obj` here — the bottom entity's content lives in `entities` under its printed path; this is a pointer the next page's `startState` may continue.
+```ts
+extraction.survivedValidation && extraction.parsedData && hasAnyFigure
+```
 
-#### Entity
+where `hasAnyFigure` comes from the **stage-1** partial data, not from the
+merged data.
 
-- `path`
-  - type: `array<string> | null`
-  - description: The verbatim printed label chain of the entity, top-down (["4","ii"] for sub-question (ii) of question 4). Copy labels EXACTLY as printed, including case ("(ii)" → "ii", "Q.7." → "7"). Partially visible chains emit only the visible suffix — never invent invisible ancestors. Null ONLY for passage entities (passages carry no printed label).
-- `passage`
-  - type: `passage | null`
-  - description: Reading-passage content. Never duplicated inside a question entity; a passage covering several questions is emitted ONCE. See PASSAGE below.
-- `question`
-  - type: `question block | null`
-  - description: The question/stem block. See QUESTION / SOLUTION BLOCK below.
-- `solution`
-  - type: `solution block | null`
-  - description: The worked solution / hint block (same shape as question plus `answerValue`). Its `path` MUST be the QUESTION's own printed chain — never a decorated variant ("Sol.12" is not a path). See QUESTION / SOLUTION BLOCK below.
-- `options`
-  - type: `object | null`
-  - description: The MCQ options exactly as printed. See OPTION below.
-- `answerKey`
-  - type: `"A" | "B" | "C" | "D" | null`
-  - description: Printed MCQ answer key. Answer-ROW entities (key tables / standalone printed answers) carry only `path` + `answerKey` and/or `solution.answerValue` — never question/options content. Never set for a question entity unless the key is printed on it.
+Cached `extract-figures` output is reused when it is an array. Otherwise:
 
-#### QUESTION / SOLUTION block
+1. `step.run("extract-figures-from-page")` →
+   `extractFiguresFromPage(parsedData, signedUrl, pageNo, fileId, userId,
+   documentId, fileName)`
+2. `step.run("cache-extracted-figures")` persists `{ extractedFigures }`
 
-- `text`
-  - type: `string`
-  - description: Verbatim content including math/LaTeX, but WITHOUT the entity's own printed label — the label chain lives in `path` and is never repeated inside the text (strip "4.", "Q.7", "(ii)", "Sol. 12:", "H&W 4.b" decorations). Empty string "" ONLY when the block is purely a figure. No placeholder text — never write "[see figure]" unless those words are literally printed.
-- `needsFigure`
-  - type: `boolean`
-  - description: REASONED judgment — does the content REQUIRE a figure to be understood/answered, or assume one exists? Never based on a diagram's position on the page. Evidence REQUIRING true: explicit figure references ("from the figure", "as shown"); named drawn objects ("triangle ABC", "the shaded region"); missing data only a drawing supplies (option-derivability test: the correct option cannot be determined from the printed text alone). Evidence REQUIRING false: fully self-contained text; options derivable by algebra over printed data; a nearby diagram whose labels do not appear in this text (adjacency is ZERO evidence — that figure belongs to a neighboring question). Judged per block: a question may be true while its algebraic solution is false.
-- `marks`
-  - type: `integer | null`
-  - description: Marks printed on this individual question; null when not printed (section-level marks are assigned downstream).
-- `subject`
-  - type: `"maths" | "physics" | "chemistry" | "grammar" | "comprehension" | null`
-  - description: Subject classification when determinable; null when not inferable. No difficulty is extracted anywhere.
-- `isStandalone`
-  - type: `boolean` (ALWAYS a real boolean — never null)
-  - description: True when this question/subquestion can be represented standalone WITHOUT the parent directive/stem or content from other pages. False when the parent stem must be joined (typical subquestions) or for answer rows. Continuation/cut-off handling is NOT this flag's job — startState/endState report that.
-- `answerValue`
-  - type: `string | number | null` (solution block only)
-  - description: The FINAL VALUE of the worked solution (subjective / numeric). Only when 100% confirmed correct from the printed derivation; never guessed; not for explanation-type answers. Used downstream to cross-check which option is correct.
+Cropping details (`extract-figures.ts`):
 
-#### OPTION (`options.A` … `options.D`)
+- Retriever chosen by file extension: `.pdf` → `PDFStoragePathsRetriever`,
+  otherwise `ImageStoragePathsRetriever`.
+- Figure storage paths:
+  - PDF: `…/files/{fileId}/figures/p{pageNo}/{name}.png`
+  - image: `…/files/{fileId}/figures/{name}.png`
+- Figure name:
+  `path-{segmentsForFilename(path)}-{q|s|opt-x}-{index}-{xMin-yMin-xMax-yMax}`
+  with bbox coordinates rounded to thousandths. There is no random suffix
+  when a bbox is available.
+- For every box:
+  - `cropAndUploadFigure` fetches the signed page URL again, reads dimensions
+    with sharp, computes `computeCropRegion`, extracts, encodes PNG, uploads
+    with `upsert: true`
+  - `computeCropRegion` clamps box coordinates to `[0, 1]`, pads each edge by
+    `1%` of the page dimension (`FIGURE_CROP_PADDING_FRACTION = 0.01`), rounds
+    and clamps to image bounds
+- Duplicate crops on the same page are skipped when the figure type, option
+  key, and IoU ≥ `0.85` match.
+- Entities are processed first, then `startState.obj` (page-top fragment).
+  `endState` is a pure pointer and carries no figures.
+- A pathless page-top fragment's crops are keyed under `["@start"]`; the
+  stitcher later re-binds them to the paired item's real path.
 
-- `text`
-  - type: `string | null`
-  - description: Printed option text including math/LaTeX, without the option label. Null when the option is purely a diagram.
-- `needsFigure`
-  - type: `boolean`
-  - description: Same reasoned semantics as the block-level flag. A diagram-only option is `{ text: null, needsFigure: true }` — NEVER `{ text: null, needsFigure: false }`.
+> Each figure re-downloads the page image. This is simple and correct, but it
+> is N fetches for N figures on a page.
 
-#### PASSAGE block
+### 3.8 Return shape
 
-- `text`
-  - type: `string`
-  - description: The reading-passage content.
-- `startQuestionPath`
-  - type: `array<string> | null`
-  - description: Printed label chain of the FIRST question the passage covers (["15"]); null when not determinable.
-- `endQuestionPath`
-  - type: `array<string> | null`
-  - description: Printed label chain of the LAST question the passage covers (["16"]); null when not determinable.
-
-#### SECTION object
-
-- `label`
-  - type: `string` (ALWAYS filled)
-  - description: The section's printed heading text, VERBATIM ("Section B"). Should always be something like 'Group A', "Section C', 'A1' or whatever printed on the page that can identify section.
-- `startPath`
-  - type: `array<string> | null`
-  - description: Printed label chain of the FIRST question the section covers — filled when the section states where it begins ("Q.4 to Q.20"), a numeric pattern fixes it ("1x60=60" → ["1"]), or the header is immediately followed by this page's first visible question. Same PATH rules as entities. Null otherwise.
-- `endPath`
-  - type: `array<string> | null`
-  - description: Printed label chain of the LAST question the section covers. STRICT: only when the end is EXPLICITLY stated ("Q.4 to Q.20") or EXACTLY derivable from a printed numeric pattern ("5x8=40" → ["8"]). NEVER guessed from where this page's content stops, never extended across pages — a WRONG endPath corrupts per-question marks more than a missing one. Null means "until the next section or the end of the paper".
-- `continuesPathFromPrevious`
-  - type: `boolean`
-  - description: True ONLY when this declaration continues a section from an earlier page (header repeats here, or prints "(contd.)"); then ONE object covers the whole continued range with the same label. false when the section starts fresh on this page.
-- `eachMarks`
-  - type: `integer | null`
-  - description: Marks per question stated by the section ("2 marks each" → 2, "1x60=60" → 1). Null when not stated. Marks printed on an individual question always override the section value downstream.
+```ts
+{
+  pageNo, pageId, fileId,
+  rawText,
+  survivedValidation,
+  status: "completed" | "failed",
+  isRelevant,
+  startState,
+  endState,
+  parsedData,
+  extractedFigures,
+}
+```
 
 ---
 
-### Stage 2 — figure localization (LLM output contract)
+## 4. Document extraction — `extract-questions-from-document-v3`
 
-Source of truth: `partial-schemas.ts` (`stage2RootSchema`) + `prompts.ts` (`buildStage2BoundingBoxPrompt`). Receives ONLY the parts stage 1 flagged `needsFigure: true` (keyed by their paths, with the transcribed question/solution/option texts as matching context). Searches the ENTIRE page — the correct figure may be printed under another question's path, in the other column, or scattered as several pieces.
+File: `src/inngest/functions/v3/extract-questions/func.ts`
 
-- `items`
-  - type: `array<stage-2 item>`
-  - description: Exactly one item per requested target. Items for paths that were NOT requested are hallucinations and are discarded by the merge.
+- Event: `v3/documents/extract`
+- Data: `{ userId, documentId }`
+- `onFailure`: reads the original event from
+  `event.data.event.data` and marks the document `failed` when both
+  `documentId` and `userId` are present.
+- No function-level concurrency key; page OCR itself is globally limited to 3.
 
-#### Stage-2 item
+### 4.1 Resume and fan-out
 
-- `path`
-  - type: `array<string> | null`
-  - description: The target's printed label chain echoed EXACTLY, character-for-character (same labels, form, order) — a mismatched echo loses the figure entirely. Null echoes the unlabeled continuation entity; ["@start"] echoes the page-top fragment slot.
-- `questionFigures`
-  - type: `array<bounding box>`
-  - description: ONE box per separate diagram belonging to the target's question stem. Empty array when no matching diagram is on THIS page (e.g. the diagram sits on the other page of a split entity). Boxes every scattered piece that belongs to the target.
-- `solutionFigures`
-  - type: `array<bounding box>`
-  - description: Same as `questionFigures` for the solution block.
-- `optionFigures`
-  - type: `object` — keys `"A" | "B" | "C" | "D"`, each `bounding box | null`
-  - description: ONE box per requested option diagram; null for every option not requested.
-- `needsFigure`
-  - type: `boolean`
-  - description: Stage 2's OWN verdict on whether the entity's content actually requires a figure — the correction path for stage-1 false positives. Re-judged from the supplied texts (explicit figure references, named drawn objects, option-derivability test). FALSE confirms the entity needs no figure: the merge then clears ALL figure issues for it (no failure reasons, any reported boxes ignored). When false, all figure arrays are empty/null and `noMatchingFigure`/`figureMismatch` are false.
-- `noMatchingFigure`
-  - type: `boolean`
-  - description: When `needsFigure` is true — set true after reading the supplied texts and examining the whole page and finding NO diagram that genuinely corresponds. Never guess boxes. False whenever a genuine match exists (and when `needsFigure` is false).
+1. `fetch-document-pages` → `getDocumentWithPages(userId, documentId)`.
+   - No files → mark `failed`, return.
+   - Files come back **newest-created first** (`ORDER BY
+     document_files.createdAt DESC`); pages are ordered by `pageNo ASC`
+     within each file.
+2. Build `allDocPages`:
+   - `storagePath` is always
+     `PDFStoragePathsRetriever.getDocumentFilePageSourceUrl(..., "webp",
+     pageNo)`
+   - carries `ocrStatus`, `ocrText`, `survivedValidation`, `isRelevant`
+3. A page is already complete when:
+   ```ts
+   ocrStatus === "completed" &&
+   ocrText !== null &&
+   ocrText.trim().length > 0 &&
+   survivedValidation !== false
+   ```
+   `pagesToProcess` is everything else.
+4. `isAlreadyInMerging = processingStatus === "merging_questions"`.
+5. If `isAlreadyInMerging && pagesToProcess.length === 0` → skip OCR and go
+   straight to merging.
+6. Else if `pagesToProcess.length > 0`:
+   - mark document `extracting_questions`
+   - `Promise.all(pagesToProcess.map(step.invoke("ocr-page-<pageId>", {
+     function: ocrPage, data: … })))`
+   - collect results in `newResultsMap` by `pageId`
+7. Else (all pages already complete, document not yet `merging_questions`) →
+   log and continue; no status change here.
 
+### 4.2 Rebuilding page results from `extraction_steps`
 
-#### Bounding box
+`fetch-document-extraction-steps` loads every `extraction_steps` row for the
+document. Rows are split:
 
-- `xMin` / `yMin` / `xMax` / `yMax`
-  - type: `integer` (each in [0, 1000], xMax > xMin, yMax > yMin)
-  - description: Native Gemini grounding grid scaled to the FULL page (origin top-left). Two-column pages measure x across the whole width (left column ≈ 0..500). Tight boxes include captions/labels belonging to the figure, exclude neighboring text, option letters, serial numbers. Swapped min/max are auto-repaired by the parser.
+- `pageId != null` → `pageStepsByPageId[pageId][stepName]`
+- `pageId == null` → `docStepsByName[stepName]`
+
+Only `fnVersion === 3` rows are considered.
+
+For every page in `allDocPages`, the result is:
+
+- the fresh `step.invoke` result when present, otherwise
+- reconstructed from cached page rows:
+  - `rawText = page.ocrText ?? stage1Out.rawText ?? null`
+  - `status = page.ocrStatus === "completed" ? "completed" : "failed"`
+  - `survivedValidation = page.survivedValidation ?? (cachedMerged != null)`
+    (an explicit `false` is preserved)
+  - `startState` / `endState` from `cachedMerged`, else `EMPTY_PAGE_STATE`
+  - `parsedData = cachedMerged`
+  - `extractedFigures = cachedFigures`
+
+Pages that are `completed && isRelevant && !parsedData` are re-invoked once
+(“completed pages lack v3 structured parse data”). This recovers documents
+processed by an older function version.
+
+> The recovery invocation reuses the same step id
+> `ocr-page-<pageId>`. Within one run, Inngest resolves that id to the earlier
+> memoized invocation, so recovery genuinely re-runs only for pages that were
+> not invoked earlier in this run (the cache-only case).
+
+### 4.3 Completeness gate
+
+A page is failed when:
+
+```ts
+status !== "completed" || !rawText || rawText.trim().length === 0
+```
+
+If any page fails:
+
+1. mark the document `failed`
+2. throw `OcrPageFailedError`
+
+The gate does **not** check `survivedValidation` or `isRelevant`. A page with
+best-effort text (`completed`, non-empty `ocrText`,
+`survivedValidation = false`) passes the gate; the stitcher later skips it if
+`parsedData` is absent. A completed but irrelevant page with empty text fails
+the whole document.
+
+If all pages pass:
+
+1. mark `merging_questions`
+2. collect all `extractedFigures` across page results
+3. `step.run("merge-ocr-questions")` → `mergeOcrResults(allOcrResults,
+   allExtractedFigures)`
+4. cache document-level `merge-questions`:
+   `stepInput: { pageCount }`,
+   `stepOutput: { questionsCount, unresolvedCount, warnings }`
+   (informational only; the stitcher is re-run, not restored from this row)
+
+### 4.4 Resolver pass
+
+Runs only when `stitchResult.unresolved.length > 0`.
+
+Context built:
+
+- `pageRawTexts: Map<pageNo, rawText>` for every page result
+- `neighbors` per unresolved id: previous/next resolved question in the same
+  file by first page number (`<=` / `>=` includes the same page), with label
+  and question text
+
+Caching:
+
+- `docStepsByName["resolver-pass"]` is reused when
+  `Array.isArray(cached.resolved)`
+- otherwise `step.run("resolve-unresolved-entities")` calls
+  `resolveUnresolvedEntities(...)` and persists the full outcome
+  (`resolved`, `discarded`, `failed`) as the document-level step
+
+If the resolver throws, the error is logged and extraction continues with the
+stitched questions only.
+
+`resolveUnresolvedEntities` (`resolver.ts`):
+
+- one Gemini call for all leftovers, `resolverJsonSchema` (all fields
+  required + nullable)
+- prompt includes each entity's problem, raw entity, neighboring questions
+  (300 chars), and the page's raw OCR text (1200 chars)
+- model chooses `action: "resolve" | "discard"` per entity
+- parse: JSON, strip think tags, extract payload, `nullsToUndefined`,
+  `safeParse`
+- a parsed response with no results marks every unresolved id as failed
+- `resolve` with no question text and no options → discarded
+- cross-check: if `answerValue` exactly matches an option's text, that option
+  becomes `correctOption`
+- resolver questions get:
+  - `pathKey: "resolved:<id>"`
+  - `needsReview: true`
+  - `reviewReasons` from the unresolved reasons + resolver notes
+  - `marks: result.marks ?? 1`
+  - readiness and figure failure reasons computed normally
+  - `figureNotFound` inherited from the unresolved entity
+- unseen ids → `failed`
+
+Resolver-recovered questions receive no cropped figures in practice: the
+strict figure-mapping pass skips `resolved:` keys, and no page crop is ever
+keyed to a resolver id.
+
+### 4.5 Figure mapping
+
+`mapExtractedFiguresToQuestions(resolvedQuestions, allExtractedFigures)` is
+pure and always runs after the resolver.
+
+Figures are grouped by their page-level `pathKey` first. Each resolved question
+also carries a `recordKey` — the stitcher's cluster key
+`<fileId>#d<domain>::<sectionLabel>::<pathKey>` — so mapping is scoped to a
+single file/domain/section stream and the same printed path in two streams
+cannot share crops.
+
+Pass 1 — strict:
+
+- same `pathKey`
+- same `fileId`
+- question spans the figure's `pageNo`
+- domain compatible (`figure.domainId` or `question.domainId` undefined acts
+  as a wildcard)
+- skips `pathKey.startsWith("resolved:")`
+
+Pass 2 — relaxed (adjacent pages / split entities):
+
+- same `pathKey`
+- domain compatible
+- prefer figures from the question's own file; fall back to another file only
+  when no same-file candidate remains
+- no page-overlap requirement
+
+`takeFigures`:
+
+- consumes every candidate
+- dedupes by identical `storagePath`, or same file+page with IoU ≥ `0.85`
+- question diagrams: all kept paths joined with `,` into a TEXT value
+- solution diagrams: same
+- option diagrams: first figure per option key wins
+- result map is keyed by `recordKey ?? pathKey`; the same entry is also stored
+  under the bare `pathKey` when that key is free
+
+Pass 2 skips a question that pass 1 already mapped (it checks
+`result.has(recordKey ?? pathKey)`).
+
+`save-questions` looks up `figurePaths.get(q.recordKey ?? q.pathKey) ??
+figurePaths.get(q.pathKey)`.
+
+`record-map-figures-step` caches only a summary
+(`totalFigures`, `totalQuestions` → `questionsWithFigures`).
+
+### 4.6 Passages and persistence
+
+If `resolvedQuestions.length === 0`:
+
+- mark document `completed`
+- return `{ success: true, totalQuestionsSaved: 0, message: "No questions
+  found in document." }`
+
+Otherwise:
+
+1. Collect distinct trimmed `passageContent` values.
+2. `step.run("create-passages")` → `createManyPassages`; build a
+   `content → id` map.
+3. `step.run("save-questions")`:
+   - `questionId = generateUUIDv7()`
+   - `passageId` from the passage map
+   - diagrams only for non-`resolved:` questions
+   - `questionText = q.question.trim()`; empty → `null`
+   - options: `{ key, text: opt.text ?? null, diagram:
+     diagrams?.optionDiagrams[key] ?? null }`
+   - payload:
+     `{ id, chapterId: null, passageId, fileId, question, options,
+     correctOption, marks, questionDiagram, hint, solution, solutionDiagram,
+     failureReasons, isReady }`
+   - `questionsRepository.createMany`
+   - any DB error → `QuestionPersistError`
+4. `mark-document-completed`.
+
+Not persisted by this stage:
+
+- `subject` — used for passage heuristics and returned in the step summary,
+  but the questions table has no subject column
+- `answerValue` — used for readiness and option cross-checking only
+- `needsReview` / `reviewReasons` — logged, not persisted
+- `figureDescription` — see §3.5
+- difficulty — never extracted; DB default `medium` applies
+
+`chapterId` is always `null`; chapter assignment is a later concern.
 
 ---
 
-### Merged ocr-page output (super-schema — after the stage-1/stage-2 merge)
+## 5. Stitcher — `resolveEntities`
 
-Source of truth: `src/inngest/functions/v3/ocr-page/super-schema.ts` (`superPageSchema`). Same shape as stage 1, but every `needsFigure` boolean is replaced by ACTUAL figure data merged in from stage 2. Bounding boxes are NORMALIZED 0–1 fractions; the /1000 rescale happens exactly once, in this merge.
+File: `src/inngest/functions/v3/extract-questions/resolve-entities.ts`
 
-#### Page (`StructuredPageParseResult`)
+Pure: no DB, no LLM, no network. Pipeline:
+**COLLECT → CLUSTER → RECONCILE → EMIT**.
 
-- `pageNo`
-  - type: `integer`
-- `isRelevant`
-  - type: `boolean`
-- `startState`
-  - type: `object` — `{ refPath: array<string> | null, obj: fragment | null }`
-  - description: Same contract as stage 1, with the fragment's figure boxes merged in. A pathless fragment's crops are keyed under a synthetic slot ("@start") and re-bound to the paired item's path during stitching.
-- `endState`
-  - type: `object` — `{ refPath: array<string> | null }`
-  - description: Pure reference to the page's last entity — never fragment content.
-- `sections`
-  - type: `array<section> | undefined`
-  - description: Same fields as stage 1.
-- `entities`
-  - type: `array<SuperEntity>`
-  - description: The page's entities with stage-2 boxes merged. See ENTITY (MERGED) below.
+### 5.1 Page order and file boundaries
 
-#### ENTITY (merged)
+- Pages are grouped by `fileId` in first-appearance order, then sorted by
+  `pageNo` within each file.
+- File order is the order `func.ts` passes, which is the query order:
+  **newest-created file first** (`createdAt DESC`). The code comment calls it
+  “insertion order”; the actual order is the DTO order.
+- Files are processed one whole file at a time because `pageNo` restarts per
+  file; a global page sort would interleave a question paper with its
+  solutions paper.
+- A file boundary resets **all** walk state: active section, pending section,
+  numbering context, open item, domain segment.
 
-- `path`
-  - type: `array<string> | undefined`
-  - description: Printed label chain (may be a SUFFIX of the full chain — the stitcher reconstructs ancestors structurally; there is no explicit flag for this).
-- `passage`
-  - type: `passage | undefined`
-  - description: Same fields as stage 1 (`text`, `startQuestionPath`, `endQuestionPath`).
-- `question`
-  - type: `rich content | undefined`
-  - description: The question block with figures merged in. See RICH CONTENT below.
-- `solution`
-  - type: `rich content | undefined`
-  - description: Same shape (plus `answerValue`). Validated by stage 2 against question + solution texts together.
-- `options`
-  - type: `object | undefined` — keys `"A"…"D"`, each `{ text, figure } | undefined`
-  - description: Merged options; `figure` is the option's cropped bounding box (0–1) or absent.
-- `answerKey`
-  - type: `"A" | "B" | "C" | "D" | undefined`
-  - description: Printed key for answer-row entities.
+Pages are skipped when `status !== "completed"`, `isRelevant === false`, or
+`parsedData` is absent. A completed page without parsed data produces a
+warning.
 
-- `figureNotFound`
-  - type: `boolean | undefined`
-  - description: When no figure is found from the page. Just corresponds to figure_unresolved reason on the database. If needsFigure is false is is also false. Make sure it 
-  
-- I have removed the figureMismatch and figureResolved boolean values. So adjust the pipeline accordingly. I am also planning to remove the figureResolved boolean column from the db questions table. 
+### 5.2 Phase A — COLLECT
 
+Walk state:
 
-#### RICH CONTENT (merged question / solution block)
+- `activeSection`
+- `pendingSection` (a section that names its `startPath` but has not been
+  reached yet)
+- `numberingContext` (last resolved path)
+- `openItem` (the item the previous page left open)
+- `domain` (`{ seq, maxTopValue }`)
+- `lastBlockClusterId` / `lastBlockPath` (per-page scratch)
+- `freshSectionThisPage`
 
-- `text`
-  - type: `string`
-  - description: Transcribed text (empty when the block is purely a figure).
-- `figures`
-  - type: `array<bounding box>`
-  - description: The stage-2 localized boxes for this block, normalized to 0–1 fractions. Empty when none resolved / none needed.
-- `marks`
-  - type: `integer | undefined`
-- `subject`
-  - type: `"maths" | "physics" | "chemistry" | "grammar" | "comprehension" | undefined`
-- `isStandalone`
-  - type: `boolean | undefined`
-  - description: Can this block stand alone without the parent stem or content from other pages — used by the stitcher to decide whether to join the parent stem into a subquestion's text.
-- `answerValue`
-  - type: `string | number | undefined`
-  - description: Standalone printed answer value; lives on the solution block.
+Section handling per page:
 
-#### Bounding box (merged)
+- `continuesPathFromPrevious: true` → keep the active section, update
+  `eachMarks` / `endPath` when present. If no section is active, warn and
+  treat it as new.
+- A section with `startPath` → stored as `pendingSection`; it does not govern
+  earlier questions on the page. `promoteSectionForPath` activates it when
+  the walk reaches `startPath` (same label kind, `value >= start`), and marks
+  the page as a fresh section so the restart is not read as a content rift.
+- Any other section → becomes active immediately; if the page did not open
+  mid-item (`startsOpen` false), `numberingContext` is cleared. A fresh
+  section also legitimizes a numbering restart.
+- `expireSectionForPath` clears the active section once a path advances past
+  `endPath` (same label kind, greater value).
 
-- `xMin` / `yMin` / `xMax` / `yMax`
-  - type: `number` (0–1 fractions, origin top-left)
-  - description: The stage-2 grid integers divided by 1000.
+Page-top `startState.obj`:
+
+- **passage fragment** → append to the most recent passage chain, or start
+  one if none.
+- **answer row** → `collectAnswerRow(fragment, startState.refPath)`.
+- **question/solution/options fragment**:
+  - no `openItem` → unresolved `["unlabeled-fragment"]`
+  - otherwise attach to `openItem`'s cluster/path as a continuation and
+    record a `@start` → real-path figure rebind
+
+`startState.refPath` without `obj` is only a reference to the first labelled
+entity, which is already in `entities`; nothing else is collected.
+
+Each visible entity:
+
+- **passage** → push a fresh passage chain and return. Passage continuation
+  travels only through `startState.obj`.
+- **answer row** (`isAnswerRowEntity`) → `collectAnswerRow`; an entity that
+  also has solution text/figures is not an answer row, so its solution is
+  not dropped.
+- **no question/solution/options** → ignored.
+- **pathless entity**:
+  - attach to `openItem` if one exists (sanctioned degraded continuation)
+  - otherwise unresolved `["unlabeled-fragment"]`
+- **path inheritance**:
+  - `resolveIncompletePath` tries `numberingContext`, then `openItem.path`,
+    using `inheritPath`
+  - only an extension that adds ancestor levels counts as `derived`
+  - a re-printed continuation whose path equals `openItem.path` is collected
+    as a continuation of that item
+- `collectContent` then:
+  - expires/promotes sections
+  - runs ordering-based domain-rift detection (skipped for fragments merged
+    into an open item)
+  - builds `clusterId = "<fileId>#d<domain.seq>::<sectionLabel>::<pathKey>"`
+  - stores `scopedKey = "d<domain.seq>|<sectionLabel>|<pathKey>"`
+  - updates `numberingContext`, `lastBlockClusterId`, `lastBlockPath`
+
+Page-bottom bookkeeping:
+
+- If the page collected at least one content block, `openItem` = last block's
+  cluster/path.
+- Else if `endState.refPath` exists, `openItem` gets a synthetic cluster id
+  derived from the file/domain/section/path.
+- Else `openItem = null`.
+
+`endState` never carries content; the bottom entity's content is already in
+`entities` under its printed path.
+
+### 5.3 Phase B — CLUSTER
+
+Blocks group by `clusterId`. The first block creates an `Item`; later blocks
+append in arrival order:
+
+- question text appended
+- question/solution figures appended with exact-box dedupe
+- options text concatenated with a space; first figure per option wins
+- first answer key / answer value / marks / subject wins
+- `figureNotFound` is OR-ed (strongest true evidence wins)
+- figure descriptions deduped
+- `pageNos` unioned
+
+If a block contributes genuinely new question text outside a continuation and
+the item already has question text, the item gets a
+`duplicate-path:<path> merged on page <n>` ambiguity flag. It is never
+fabricated away.
+
+### 5.4 RECONCILE
+
+Decidable only after every page has been seen.
+
+1. **Content-less items** (no question text/figures/options) fold into the
+   question item with the same `pathKey`:
+   - preference: same file + same domain segment → same file → cross-file
+   - exactly one candidate → fold
+   - multiple candidates → warn + unresolved
+     `ambiguous-attachment:<path> matches <n> question records`; the item is
+     removed so its content is not silently dropped
+   - zero candidates → item survives and reaches the resolver via the
+     “usable” check
+2. **Lone-child items** fold into a unique parent item when they look like a
+   mangled re-print:
+   - path length ≥ 2
+   - no siblings at its own level
+   - exactly one parent item with question content (same file+domain
+     preferred, then same file, then cross-file)
+   - fold only when it is a cross-file solution or its text re-prints the
+     parent (`isReprintOf`, ≥ 70% shared words)
+   - real sub-questions have siblings and survive
+3. **Question items with the same `pathKey`** merge only when their stems
+   re-print each other:
+   - same file + same domain first, then cross-file
+   - never cross-domain within the same file (the rift separates them)
+   - the item with printed options wins as the merge target
+
+`foldItem` transfers everything: question/solution text and figures, options,
+answer key/value, marks, subject, `figureNotFound`, descriptions, pages; the
+target's identity (path, file, section, stem) wins.
+
+### 5.5 Phase C — EMIT
+
+1. **Path tree** per `domainId + sectionLabel`:
+   - every surviving item is attached under its canonical path chain
+   - ancestors never printed as items become phantom nodes (`item: null`)
+   - parent/child/sibling relations come from this tree
+2. **Ancestor stems**:
+   - `stemFor` walks ancestors top-down, joining their question text and
+     taking the first defined subject/marks
+3. **Stem-only items**:
+   - `!hasOptions && answerKey === undefined && solutionAnswerValue ===
+     undefined && children.size > 0`
+   - not emitted as their own row; their text/subject/marks flow into the
+     children
+4. **Emission per item**:
+   - `questionText = ancestor stems + own text`, joined/normalized
+   - options in A/B/C/D order; text `null` when the option key exists but
+     prints no text
+   - `crossCheckOption`: if `solutionAnswerValue` exactly equals an option's
+     trimmed text, that option is the correct one
+   - `usable = questionText || questionFigures || options`; otherwise
+     unresolved `no-usable-content:<ambiguity or "empty text">`
+   - `correctOption = answerKey ?? crossCheckOption ?? null` (never
+     defaulted to A)
+   - marks priority:
+     `solutionMarks ?? question marks ?? ancestor marks ?? sectionEachMarks
+     ?? 1`
+   - subject: item subject, else ancestor subject
+   - `figureNotFound` maps to `figure_unresolved`
+   - `needsReview = ambiguous.length > 0`; reasons become
+     `reviewReasons`
+   - readiness is computed now and stored for later answer-row amendment
+5. **Answer-key rows**:
+   - match by `pathKey` in the same file; exactly one → match
+   - multiple same-file candidates: narrow by domain, then by page; still
+     ambiguous → warn and leave unresolved
+   - no same-file candidate: match only when exactly one cross-file question
+     has that `pathKey`
+   - unlabeled row: bind only when exactly one question on the same file+page
+     still has `answerValue == null`
+   - a matched row sets `correctOption` and/or `answerValue`, then removes
+     `missing answer key` from readiness; if neither a key nor a value
+     remains, the reason is re-added
+   - unmatched → unresolved `["unmatched-answer-row"]`
+6. **Passages**:
+   - each passage entity starts a fresh chain (`startPageNo`, `fileId`)
+   - a passage continuation fragment appends to the most recent chain
+   - binding uses page ranges: candidates are questions in the same file whose
+     first page is `>= chain.startPageNo` and `<` the next chain's start page
+   - a candidate receives `passageContent` when it is likely comprehension:
+     subject `comprehension`, or (not maths/physics/chemistry AND no STEM
+     indicators AND has passage-question keywords)
+   - `startQuestionPath` / `endQuestionPath` parsed by OCR are **not** used
+     by the binder; `isOpen` is unused
+7. **Figure rebinding** (after questions are emitted):
+   - pathless page-top fragment crops (`@start`) are rewritten to the paired
+     item's real path (`fileId`, `pageNo` must match)
+   - every figure whose `fileId` + `pageNo` + `pathKey` matches a content
+     block gets that block's `domainId`
+   - figures whose key does not match a resolved block keep
+     `domainId: undefined`, which figure mapping treats as a wildcard
+
+### 5.6 Content-rift / domain segmentation
+
+A single file can contain multiple self-contained numbering streams (even
+different subjects), each printing from 1. Identical printed paths would
+otherwise cross-attach.
+
+Detection is ordering-based in `maybeAdvanceDomain`:
+
+- only a verbatim, non-continuation, non-derived path with an **arabic**
+  top-level label is considered
+- skipped entirely on a page where a fresh section just activated
+- if the top-level value is **smaller** than the highest top-level value seen
+  in the current segment → advance `domain.seq`, reset `maxTopValue`, warn
+- otherwise raise `maxTopValue`
+
+`domain.seq` is part of every cluster key and path-tree root, so each stream
+stitches strictly within itself. A section restart legitimizes the reset and
+is not treated as a rift.
 
 ---
 
-### Cropped figure record (`ExtractedFigure`)
+## 6. Readiness and failure reasons
 
-Source of truth: `src/inngest/functions/v3/ocr-page/extract-figures.ts`. Produced by the ocr-page function after cropping + uploading each merged box.
+File: `src/inngest/functions/v3/extract-questions/readiness.ts`
 
-- `pathKey`
-  - type: `string`
-  - description: Canonical join key of the entity this figure belongs to ("" = unlabeled).
-- `path`
-  - type: `array<string> | undefined`
-  - description: The verbatim path, for debugging/visibility.
-- `figureType`
-  - type: `"question" | "solution" | "option"`
-  - description: Which part of the entity the figure belongs to.
-- `optionKey`
-  - type: `"A" | "B" | "C" | "D" | undefined`
-  - description: For option figures only.
-- `storagePath`
-  - type: `string`
-  - description: Storage path where the cropped figure was saved.
-- `bbox`
-  - type: `bounding box` (0–1)
-  - description: The original bounding box on the page.
-- `pageNo`
-  - type: `integer`
-  - description: Page the figure was extracted from (page numbers restart per file).
-- `fileId`
-  - type: `string` (uuid)
-  - description: Document file the figure was cropped from.
----
+A question is `is_ready` only when all four parts are present:
 
+| Reason | Condition |
+|---|---|
+| `missing question` | no question text **and** zero question figures |
+| `missing option` | `hasOptions` is true but zero option entries |
+| `missing solution` | no solution text |
+| `missing answer key` | no printed key **and** no answer value |
+| `figure_unresolved` | `figureNotFound === true` (separate axis) |
 
-### Persisted question row (questions table)
+`hasOptions` at emission is `item.hasOptions || answerKey !== undefined`, so
+an answer-key-only entity is treated as multiple-choice and gets
+`missing option`.
 
-Source of truth: `src/db/schemas/questions/questions.ts` + `src/features/questions/dto/commands.ts` (`CreateQuestionItemCommand`).
+`not_ready_reason` is the combined array:
+`[...readinessReasons, ...(figure_unresolved ? ["figure_unresolved"] : [])]`.
 
-- `id`
-  - type: `uuid` (v7)
-- `chapterId`
-  - type: `uuid | null`
-- `passageId`
-  - type: `uuid | null`
-- `fileId`
-  - type: `uuid | null`
-- `question`
-  - type: `text | null`
-  - description: Null when the page carries no question text for this row — NEVER a placeholder or invented text.
-- `options`
-  - type: `jsonb` — `array<{ key: string, text: string | null, diagram: string | null }>`
-  - description: `text` and `diagram` are null when absent — no invention. `diagram` holds the cropped option-figure storage path (or URL).
-- `correctOption`
-  - type: `char(1) | null`
-  - description: "A"–"D" from the printed key or cross-checked answer value; null when unknown. No default.
-- `marks`
-  - type: `integer`, default 1
-- `difficulty`
-  - type: `enum ("easy" | "medium" | "hard")`, default "medium"
-- `questionDiagrams`
-  - type: `text | null`
-  - description: COMMA-SEPARATED storage paths of the cropped question-stem diagrams (TEXT column — never an array). Null when none.
-- `solutionDiagram`
-  - type: `text | null`
-  - description: Comma-separated storage paths of the cropped solution diagrams. Null when none.
-- `isReady`
-  - type: `boolean`, default false
-  - description: True only when question text (or a question figure), options, solution, AND an answer are all present.
-- `notReadyReason`
-  - type: `text[]`
-  - description: Machine-readable failure codes (see FAILURE REASONS below).
-- `hint`
-  - type: `text | null`
-- `solution`
-  - type: `text | null`
+Answer-key rows can amend readiness later: a matched key/value removes
+`missing answer key`; if neither remains, it is re-added. The figure reason is
+never changed by an answer row.
+
+Canonical values live in `src/db/schemas/questions/questions.ts`
+(`FAILURE_REASONS`); tests assert the pipeline lists stay in sync.
 
 ---
 
-### FAILURE REASONS (canonical values for `not_ready_reason`)
+## 7. Identity: paths, keys, labels
 
-Single source of truth: `FAILURE_REASONS` in `src/db/schemas/questions/questions.ts`; derivation lives in `src/inngest/functions/v3/extract-questions/readiness.ts`.
+File: `src/inngest/functions/v3/ocr-page/path-utils.ts`
 
-- `missing question`
-  - type: `readiness gap`
-  - description: No question text AND no question figure.
-- `missing option`
-  - type: `readiness gap`
-  - description: Multiple-choice question with zero option entries.
-- `missing solution`
-  - type: `readiness gap`
-  - description: No printed/derived solution text.
-- `missing answer key`
-  - type: `readiness gap`
-  - description: Neither a printed key nor a cross-checked answer value.
-- `figure_unresolved`
-  - type: `figure resolution`
-  - description: Stage 2 read the question/solution/option texts and found no matching diagram on the page.
+- `canonicalizeSegment` strips surrounding parens/brackets, trailing
+  dots/colons/commas, common prefixes (`Q.7`, `Question 4`) and folds case.
+- `pathKey(path)` = `JSON.stringify(canonicalSegments)`; missing/empty path
+  is `"[]"` (the unlabeled continuation slot).
+- Roman and arabic labels remain distinct kinds (`ii` ≠ `2`).
+- `labelKind` / `labelValue` drive sequence sanity (`ii > i`), roman
+  conversion, and label-style suggestions.
+- `inheritPath` hypotheses:
+  1. sibling/continuation — advance the deepest visible level
+  2. complete re-print — the suffix is a full path starting a new top-level
+     item, accepted only when the top-level label advances
+  3. deeper suffix — trim the ancestor chain and append the visible suffix
+- `extendPath` is a simpler ancestor-extension helper used where a suffix
+  must not duplicate an existing segment.
+- `formatPathDisplay` renders `["4","ii"]` as `4(ii)`.
+- `segmentsForFilename` keeps only `[a-z0-9-]` for storage names.
+- `START_FRAGMENT_SLOT = "@start"` is the synthetic path for a pathless
+  page-top fragment.
 
+---
 
+## 8. Storage layout
 
-## Major Changes to Make
-You have to stay intact with the schema in the page. If new field is required you ask for permission.
-For schemas, that are not here, you are free to change or modify them anyhow to fulfill below requirements.
+```
+user/{userId}/documents/{documentId}/files/{fileId}/
+  {original filename}
+  pages/page-{n}.webp                    # normalized OCR page
+  figures/p{n}/{figure-name}.png         # PDF documents
+  figures/{figure-name}.png              # image documents
+```
 
-### Prompt and Schema Collective change.
-I want to remove the schema field description from the actual prompt and include it in the JSON schema's description field. In prompt, only keep the major business logic and critical rules so that LLM produces accurate output.
+Figure names include the path, part type, index, and quantized bbox, e.g.
+`path-4-ii-q-0-120-340-560-780.png`.
 
+---
 
-### Pipeline Changes
-1. In the second stage, of OCR function, I want to call the LLM with reasoning = "medium". Figure out how to set this while sending request to Gemini's model using OpenAI api and make sure it works. Also, make sure while the model emits the path in the second stage, it should emit the path of the figure's question. Suppose the question 24 figure is adjacent to question 25, but question 25 does not require any figure. For that, make sure that the model does not emit the path 25, but the figure actually belongs to question 24. 
+## 9. Step and cache matrix
 
-**2. Merging properly with questions and subquestions.**
+### Page-level (`extraction_steps` with `pageId`)
 
-#### Problems and Solutions
-1. We assume no content drift. What I mean by this is, suppose the user uploaded 10 to 12 images, and our platform is supposed to extract all the questions and stitch them with the right solutions if they are scattered across the pages.
+| Step name | Written by | Contents | Read to skip |
+|---|---|---|---|
+| `ocr-stage-1` | `ocr-page-v3` | `{ rawText, parsed }` | stage-1 LLM |
+| `ocr-stage-2` | `ocr-page-v3` | `{ rawText, parsed }` | stage-2 LLM |
+| `ocr-merge` | `ocr-page-v3` | `{ mergedData }` | re-merge |
+| `extract-figures` | `ocr-page-v3` | `{ extractedFigures }` | re-crop |
 
-Now the problem is that those 12 images might have a set of questions, solutions, and answer keys belonging to two different domains. That is, there is a content rift. What I mean is, suppose 7 pages have one group of entities. Only those 7 pages are responsible for merging the 50 questions' solutions and answer keys available to them. The other remaining pages are responsible for the other questions and solutions.
+### Document-level (`extraction_steps` with `pageId = null`)
 
-The thing is, both domains might have the same path, right? In that case, I think we have no solution for it, so I want you to find a solution for it. 
+| Step name | Written by | Contents | Read to skip |
+|---|---|---|---|
+| `merge-questions` | `extract-questions` | counts + warnings | not read |
+| `resolver-pass` | `extract-questions` | full resolver outcome | resolver LLM |
+| `map-figures` | `extract-questions` | figure-count summary | not read |
 
-2. The above problem(1) is somehow related to this one. Now, lets talk about subquestion merging. Suppose a page has [28, i] i.e one subquestion of question 28. Now, in another respective page, there is just [ii]. So we need to have a information that it belongs to 28. 
-   
-And, we have to make sure the merging happens in a way that correct page's (ii) is assigned.
+### Process-document
 
+`process-document` writes no `extraction_steps` rows. Its Inngest step ids are
+`mark-document-as-processing-files`, `mark-files-as-running`,
+`preprocess-file-<fileId>`, `mark-files-as-completed`,
+`create-ready-pages`, `trigger-extract-questions`, etc.
+`PROCESS_DOCUMENT_STEP_NAMES.PREPROCESS_FILE = "preprocess-file"` is metadata,
+not the actual step id used for caching.
 
-**My Take**:
-We will have the ocr text from different pages of the document. 
+### Uniqueness
 
-We can rely on ordering here. Because a document is mostly ordered. We can try things like:
-1. pageNo ordering if available
-2. Constructing a proper tree of question/subquestion and merging them.
+- Page rows: unique on
+  `(documentId, fileId, pageId, stepName)` where `pageId IS NOT NULL`.
+- Document rows: unique on `(documentId, stepName)` where `pageId IS NULL`.
+- `upsertExtractionStep` generates a UUIDv7 per call and upserts on the
+  appropriate conflict target.
+- Every read filters to `fnVersion === 3`.
 
-This problem occurs when things are scattered accross pages.
+---
 
+## 10. Nuances, invariants, and gotchas
 
-You can try to solve this problem on you own.
+1. **Two cache layers.** Inngest memoizes step results within a run;
+   `extraction_steps` lets a fresh run skip LLM work. Stage 1 is cached before
+   stage 2, so a stage-2 retry does not redo text extraction.
+2. **Empty stage-1 cache is not a hit.** The hit check requires
+   `cachedStage1.rawText` to be truthy, so a cached `rawText: ""` will not be
+   reused.
+3. **Stage-1 final validation is best-effort.** It logs and proceeds with no
+   parsed data. The page can be persisted `completed` with
+   `survivedValidation = false`; the stitcher skips it, and the document can
+   still complete if the text is non-empty.
+4. **The completeness gate ignores `survivedValidation` and `isRelevant`.** It
+   only checks status + non-empty text. An irrelevant page with empty text
+   fails the document.
+5. **Stage 2 is page-wide gated.** If `hasAnyFigure` is false or the
+   inventory is empty, no stage-2 call happens and no figures are produced,
+   even if the page actually contains a diagram.
+6. **Stage-2 path discipline.** Unknown paths are dropped with a warning;
+   duplicate paths are a non-retriable `OcrMergeError`. Path echo must be
+   exact after canonicalization.
+7. **Coordinates are normalized before the merge.** Stage 2 asks for 0–1000
+   integers; parsing converts to 0–1 fractions page-wide (or per item for
+   stray scales). The merge never rescales; crops assume 0–1.
+8. **Figure extraction needs stage-2 boxes.** No stage 2 → no crops. The gate
+   uses stage-1 `hasAnyFigure`, not the merged entity figure state.
+9. **Page image is fetched once per figure crop.** Correct but N fetches per
+   page.
+10. **`step.invoke` recovery reuses a step id.** The “missing parsed data”
+    recovery invokes `ocr-page-<pageId>` again; within the same run Inngest
+    returns the earlier memoized result, so it only truly re-runs for
+    cache-only pages.
+11. **`pageRawTexts` is keyed by `pageNo` only.** Page numbers restart per
+    file, so with multiple files a later file's page text overwrites an
+    earlier file's same-numbered page in the resolver context. The
+    neighboring-question context is file-scoped, but raw page text is not.
+12. **File order is newest-first.** `getDocumentWithPages` orders files by
+    `createdAt DESC`; the stitcher preserves that order. This matters for
+    cross-file merge target preference and passage binding.
+13. **`merge-questions` / `map-figures` caches are summaries only.** They are
+    written for observability and never read to skip work. A new run always
+    re-stitches (pure and cheap) and re-maps figures.
+14. **Resolver cache is document-level and not invalidated by content
+    changes.** It is reused whenever `resolved` is an array, so a changed
+    unresolved set can receive a stale outcome.
+15. **Resolver failures are non-fatal.** They are logged; stitched questions
+    are still persisted.
+16. **`subject` is not persisted.** It is used for passage binding and
+    returned in the save-step summary only.
+17. **`answerValue` is not persisted.** It satisfies `missing answer key` and
+    cross-checks options, but the questions table has no answer-value column.
+18. **`figureDescription` is currently dead after stitching.** Stage 2 stores
+    it and the stitcher collects it into `Item.figureDescriptions`, but no
+    `ResolvedQuestion` field or DB column consumes it.
+19. **Passage binding ignores OCR's `startQuestionPath` /
+    `endQuestionPath`.** It uses page ranges plus subject/STEM/keyword
+    heuristics. `isOpen` is unused.
+20. **Passage continuation has no file check.** A page-top passage fragment
+    appends to the most recent passage chain, which could belong to the
+    previous file.
+21. **Stem-only items are dropped as rows.** A parent with children is not
+    emitted itself; its text/subject/marks flow into children. The check does
+    not consider solution text, so a parent solution would not be emitted.
+22. **`correctOption` cross-check is exact.** It compares the trimmed solution
+    answer value to the trimmed option text, case-sensitive.
+23. **`hasOptions` includes a printed answer key.** An answer-key-only entity
+    therefore gets `missing option`.
+24. **No invented data.** Empty question text persists `null`; option text
+    persists `null`; `correctOption` stays `null` when nothing evidences it;
+    marks default to `1` only after all inheritance sources are exhausted.
+25. **Resolver questions receive no figures in practice.** Their `pathKey` is
+    `resolved:<id>`; the strict mapping pass skips that prefix, and no page
+    crop is ever keyed to a resolver id.
+26. **`create-ready-pages` is not idempotent against pre-existing rows.**
+    `file_pages` has no unique `(fileId, pageNo)` constraint, so re-running
+    process-document on the same document can duplicate page rows.
+27. **`process-document` marks all files, not only uploaded ones.**
+    `updateFileProcessingStatus` updates every file of the document.
+28. **No-files path returns success.** It marks the document `failed` but
+    returns `{ success: true, message: "No files found to process." }`.
+29. **Figure domain stamping is key-based.** Figures whose `pathKey` does not
+    match a resolved block keep `domainId: undefined`, which mapping treats
+    as a wildcard rather than a mismatch.
+30. **No difficulty extraction anywhere.** The prompt explicitly says so; the
+    DB default `medium` applies.
+31. **The unlabeled-answer-row filter checks only `answerValue`.** The code
+    comment says a candidate must lack both a key and a value, but the actual
+    filter is `q.answerValue == null`; a question that already has a printed
+    key can still be chosen and overwritten by a pathless answer row.
+32. **Answer rows amend readiness in place.** Matching runs before passage
+    binding and figure rebinding. A matched row mutates `correctOption` /
+    `answerValue`, re-derives readiness and `failureReasons`, but never touches
+    figure state or `figureNotFound`.
 
-#### Subquestion Standaloness
-For this stage, it is very necessary to nail the above merging. Because, we will be requiring the data upto the top-most parent. We will pass the isStandalone: false to the LLM and ask it to construct a proper question from the subquestion. We will not pass the parent images. We simply pass a figure description we got from the stage 2 during figure extraction.
-(So, we will have to change the schema above to have a new figureDescription field in case of question and solution only. Not for options.)
+---
 
-After individual questions has been extracted they will be saved to the db as well.
+## 11. File map
 
-
-
-Make sure you make a separate readme file and document all the changes you made and your approach.
+| Path | Responsibility |
+|---|---|
+| `v3/index.ts` | Aggregates step names/meta for all three functions. |
+| `v3/process-document/func.ts` | Entry function: status, download, upload, `file_pages`, hand-off. |
+| `v3/process-document/preprocessing.ts` | PDFium render + sharp normalize/trim/resize to WEBP. |
+| `v3/process-document/steps.ts` | Process-document step metadata. |
+| `v3/ocr-page/func.ts` | Two-stage OCR orchestration, cache reads/writes, page persistence, figure extraction. |
+| `v3/ocr-page/partial-schemas.ts` | Stage-1 `pageSchema` + stage-2 schemas + JSON schemas. |
+| `v3/ocr-page/prompts.ts` | Figure-blind stage-1 prompt + stage-2 figure-analysis prompt. |
+| `v3/ocr-page/utils.ts` | Parsers, normalization, `collectStage2Entities`, `mergeStage1AndStage2`, scale repair. |
+| `v3/ocr-page/super-schema.ts` | Merged page shape (0–1 boxes, fragments, states). |
+| `v3/ocr-page/path-utils.ts` | Path canonicalization, keys, label kinds/values, inheritance. |
+| `v3/ocr-page/extract-figures.ts` | Crop/upload figures, names, storage paths. |
+| `v3/ocr-page/crop-region.ts` | Pure bbox → pixel geometry + IoU overlap. |
+| `v3/ocr-page/errors.ts` | OCR error classes. |
+| `v3/ocr-page/types.ts` | `OcrPageResult`, loose boundary state. |
+| `v3/extract-questions/func.ts` | Document orchestration, fan-out, cache reconstruction, resolver, figure mapping, persistence. |
+| `v3/extract-questions/merge-ocr-results.ts` | Defensive page normalization + `resolveEntities` entry point. |
+| `v3/extract-questions/resolve-entities.ts` | Pure COLLECT → CLUSTER → RECONCILE → EMIT stitcher. |
+| `v3/extract-questions/resolver.ts` | LLM resolver for unresolved leftovers. |
+| `v3/extract-questions/readiness.ts` | `is_ready` / `not_ready_reason` derivation. |
+| `v3/extract-questions/figures.ts` | Path-key figure mapping onto resolved questions. |
+| `v3/extract-questions/types.ts` | `ResolvedQuestion`, `UnresolvedEntity`, `StitchResult`. |
+| `v3/extract-questions/steps.ts` | Document-level step names/meta. |
+| `db/schemas/documents/extraction-steps.ts` | `extraction_steps` table + unique indexes. |
+| `db/schemas/questions/questions.ts` | Canonical `FAILURE_REASONS`, questions table. |
+| `lib/supabase/storage-paths.ts` | Page/figure storage path conventions. |

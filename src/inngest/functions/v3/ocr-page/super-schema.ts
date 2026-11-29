@@ -32,12 +32,6 @@ const richContentSchema = contentWithFiguresSchema.extend({
     .enum(["maths", "physics", "chemistry", "grammar", "comprehension"])
     .optional(),
   /**
-   * True when this block can stand alone without parent stem or content
-   * from other pages. Used by the stitcher to decide whether to join the
-   * parent stem into a subquestion's text.
-   */
-  isStandalone: z.boolean().optional(),
-  /**
    * Standalone printed answer value (subjective / numeric). Lives on the
    * solution block: a solution entity carries its answer here.
    */

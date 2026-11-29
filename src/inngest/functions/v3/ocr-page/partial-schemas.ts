@@ -147,13 +147,11 @@ const textBlockSchema = z.object({
 const questionSchema = textBlockSchema.extend({
   marks: numberSchema,
   subject: subjectSchema,
-  isStandalone: booleanSchema,
 });
 
 const solutionSchema = textBlockSchema.extend({
   marks: numberSchema,
   subject: subjectSchema,
-  isStandalone: booleanSchema,
   // Final solution value if possible.
   answerValue: answerValueSchema.optional(),
 });
@@ -253,51 +251,19 @@ const fragmentOrNull = fragmentSchema
       : null,
   );
 
-/**
- * Page-TOP state. Exactly ONE of the two fields is set:
- *  - continuation text printed at the top (no printed label of its own):
- *    { refPath: null, obj: <fragment> } — refPath is NEVER set alongside obj;
- *  - fresh page start: { refPath: <the page's first entity's printed path>,
- *    obj: null }.
- * The transform enforces that exclusivity (obj present ⇒ refPath null).
- * A null state object (model noise) becomes a clean fresh start.
- */
-export const startStateSchema = z.preprocess(
-  (value) => (value == null ? { refPath: null, obj: null } : value),
-  z
-    .object({
-      refPath: refPathSchema,
-      obj: fragmentOrNull,
-    })
-    .strict()
-    .transform((state) => (state.obj ? { refPath: null, obj: state.obj } : state)),
-);
-
-/**
- * Page-BOTTOM state — a pure REFERENCE: the printed path of the page's last
- * entity, never null in the contract. It has NO `obj`: the last entity's
- * content — complete or cut mid-way — lives in `entities` under its printed
- * path. This pointer tells the stitcher which item the next page may
- * continue; the next page's startState decides whether it actually does.
- */
-export const endStateSchema = z.preprocess(
-  (value) => (value == null ? { refPath: null } : value),
-  z
-    .object({
-      refPath: refPathSchema,
-    })
-    .strict(),
-);
-
 export const pageSchema = z
   .object({
     // page no printed on the page.
     pageNo: numberSchema,
     isRelevant: booleanSchema,
-    /** Page TOP: continuation fragment OR the first entity's path reference. */
-    startState: startStateSchema,
-    /** Page BOTTOM: reference to the page's last entity (never a fragment). */
-    endState: endStateSchema,
+    /** True if any diagram, figure, graph, or visual illustration is present on the page (never null). */
+    hasAnyFigure: booleanSchema,
+    /** Printed path of the page's FIRST entity (null when continuationEntity is set or none). */
+    startRef: refPathSchema,
+    /** Page-TOP continuation entity without path (null when none). */
+    continuationEntity: fragmentOrNull,
+    /** Printed path of the page's LAST entity (null when none). */
+    endRef: refPathSchema,
     sections: z
       .array(pageSectionsSchema)
       .nullish()
@@ -325,7 +291,10 @@ export const pageSchema = z
         ),
       ),
   })
-  .strict();
+  .strict()
+  .transform((page) =>
+    page.continuationEntity ? { ...page, startRef: null } : page,
+  );
 
 // ---------------------------------------------------------------------------
 // STAGE 2 — bounding boxes keyed by path
@@ -430,8 +399,6 @@ export type PartialQuestion = z.infer<typeof questionSchema>;
 export type PartialSolution = z.infer<typeof solutionSchema>;
 export type PartialPassage = z.infer<typeof passageSchema>;
 export type PartialOptions = z.infer<typeof optionsSchema>;
-export type PartialStartState = z.infer<typeof startStateSchema>;
-export type PartialEndState = z.infer<typeof endStateSchema>;
 export type PartialFragment = z.infer<typeof fragmentSchema>;
 export type PartialEntity = z.infer<typeof entitySchema>;
 export type PartialPageSection = z.infer<typeof pageSectionsSchema>;
@@ -488,18 +455,13 @@ const questionAndSolutionJsonSchema = {
       description:
         "Subject classification when determinable; null when not inferable. No difficulty is extracted anywhere.",
     },
-    isStandalone: {
-      type: "boolean",
-      description:
-        "ALWAYS a real boolean (never null). True when this question/subquestion can be represented standalone WITHOUT the parent directive/stem or content from other pages. False when the parent stem must be joined (typical subquestions) or for answer rows. Continuation/cut-off handling is NOT this flag's job — startState/endState report that.",
-    },
     answerValue: {
       type: ["string", "number", "null"],
       description:
         "SOLUTION block only. The FINAL VALUE of the worked solution (subjective / numeric). Only when 100% confirmed correct from the printed derivation; never guessed; not for explanation-type answers. Used downstream to cross-check which option is correct.",
     },
   },
-  required: ["text", "marks", "subject", "isStandalone"],
+  required: ["text", "marks", "subject"],
   additionalProperties: false,
 } as const;
 
@@ -572,37 +534,6 @@ const entityJsonSchema = {
   additionalProperties: false,
 } as const;
 
-const startStateJsonSchema = {
-  type: "object",
-  properties: {
-    refPath: {
-      type: ["array", "null"],
-      items: { type: "string" },
-      description:
-        "Printed path of the page's FIRST entity, VERBATIM — printed only when the page starts fresh with a labelled entity. Null when the page top holds continuation text instead (a fragment whose label is not re-printed here).",
-    },
-    obj: fragmentJsonSchema,
-  },
-  required: ["refPath", "obj"],
-  additionalProperties: false,
-  // CONTRACT: exactly one of refPath/obj is populated: refPath+null obj
-  // = fresh labelled start; null refPath+obj = continuation fragment at top.
-} as const;
-
-const endStateJsonSchema = {
-  type: "object",
-  properties: {
-    refPath: {
-      type: ["array", "null"],
-      items: { type: "string" },
-      description:
-        "Printed path of the page's LAST entity, VERBATIM (same PATH rules as entities). Never null in the contract — the bottom of the page always ends on some entity's printed path, whether that entity is complete or cut mid-way. No fragment content lives here; the bottom entity's content is in `entities` under its path.",
-    },
-  }, 
-  required: ["refPath"],
-  additionalProperties: false,
-} as const;
-
 const pageSectionsJsonSchema = {
   type: ["object", "null"],
   properties: {
@@ -656,15 +587,27 @@ const partialOCRRawJsonSchema = {
       description:
         "False ONLY for blank / instruction-only / header-only pages (then entities is null or []). Every content page is true.",
     },
-    startState: {
-      ...startStateJsonSchema,
+    hasAnyFigure: {
+      type: "boolean",
       description:
-        "What this page OPENS with: either a fresh start labelled by the first entity's printed path ({refPath, obj: null}), or a continuation fragment at the top whose label is not re-printed here ({refPath: null, obj: <fragment>}). Exactly one of refPath/obj is populated. The fragment must NOT also appear in entities.",
+        "ALWAYS a real boolean (true or false, NEVER null). True if ANY figure, diagram, graph, circuit, geometric drawing, or visual illustration is present anywhere on this page; false if the page contains text/equations only.",
     },
-    endState: {
-      ...endStateJsonSchema,
+    startRef: {
+      type: ["array", "null"],
+      items: { type: "string" },
       description:
-        "What this page ENDS on: the printed path of the page's last entity, never null in the contract. No fragment content lives here — the bottom entity's content (complete or cut mid-way) is in `entities` under its printed path. This reference tells the stitcher which item the next page may continue.",
+        "Printed path of the page's FIRST entity, VERBATIM — set ONLY when the page starts fresh with a labelled entity. Null when continuationEntity is populated or when the page has no labelled first entity.",
+    },
+    continuationEntity: {
+      ...fragmentJsonSchema,
+      description:
+        "Page-TOP continuation entity WITHOUT a printed path (null when none). Populate ONLY when the page opens mid-entity with no printed label at the top; must NOT appear in entities, and startRef must be null.",
+    },
+    endRef: {
+      type: ["array", "null"],
+      items: { type: "string" },
+      description:
+        "Printed path of the page's LAST entity, VERBATIM (same PATH rules as entities). Null only when the page's last entity has no printed path of its own (a passage) or the page has no entities. No fragment content lives here — the bottom entity's content is in `entities` under its path.",
     },
     sections: {
       type: ["array", "null"],
@@ -676,14 +619,16 @@ const partialOCRRawJsonSchema = {
       type: ["array", "null"],
       items: entityJsonSchema,
       description:
-        "Every question, solution, passage, and answer-row extracted from THIS page. Content-less entities (all fields null) must not be emitted at all. Content cut at the page BOTTOM is an entity here; content cut at the page TOP with no printed label is NOT — it lives in startState.obj. At most ONE entity is cut per boundary.",
+        "Every question, solution, passage, and answer-row extracted from THIS page. Content-less entities (all fields null) must not be emitted at all. Content cut at the page BOTTOM is an entity here; content cut at the page TOP with no printed label is NOT — it lives in continuationEntity. At most ONE entity is cut per boundary.",
     },
   },
   required: [
     "pageNo",
     "isRelevant",
-    "startState",
-    "endState",
+    "hasAnyFigure",
+    "startRef",
+    "continuationEntity",
+    "endRef",
     "sections",
     "entities",
   ],

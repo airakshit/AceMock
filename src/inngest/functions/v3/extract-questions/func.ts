@@ -8,24 +8,29 @@ import { JsonifyObject } from "inngest/types";
 import { documentRepository } from "@/features/documents/repositories/documents.repository";
 import {
   questionsRepository,
-  type CreateQuestionItem, 
+  type CreateQuestionItem,
 } from "@/features/questions/repositories/questions.repository";
 import { generateUUIDv7 } from "@/features/shared/utils";
 import type { QuestionOptionData } from "@/features/questions/types";
 import { mergeOcrResults } from "./merge-ocr-results";
 import type { ResolvedQuestion } from "./types";
+import { EXTRACT_QUESTIONS_STEP_NAMES } from "./steps";
 import { QuestionPersistError, QuestionMergeError } from "./errors";
-import { ocrPage, OcrPageResult, OcrPageFailedError } from "../ocr-page";
+import {
+  ocrPage,
+  OcrPageResult,
+  OcrPageFailedError,
+  OCR_PAGE_STEP_NAMES,
+} from "../ocr-page";
 import type { ExtractedFigure } from "../ocr-page/types";
-import { EMPTY_PAGE_STATE } from "../ocr-page/super-schema";
+import {
+  EMPTY_PAGE_STATE,
+  type StructuredPageParseResult,
+} from "../ocr-page/super-schema";
 import { GeminiLLMService, GeminiModels } from "@/services/llm/gemini.service";
 import { env } from "@/config/env/server";
 import { mapExtractedFiguresToQuestions } from "./figures";
 import { resolveUnresolvedEntities } from "./resolver";
-import {
-  applyStandaloneRewrites,
-  rewriteStandaloneEntities,
-} from "./standalone";
 import { createOcrLogger } from "@/lib/logger";
 
 export interface ExtractDocumentQuestionEventData {
@@ -227,26 +232,66 @@ export const extractQuestions = inngest.createFunction(
     }
 
     // 3. Assemble the full set of OCR results across ALL pages of the document
-    // NOTE: previously-completed pages persisted via the v3 page schema carry
-    // their structured parse in ocrText JSON — but stitching requires
-    // parsedData, which older completed pages may not have. When ANY page
-    // lacks parsedData we must re-run its OCR to obtain path-identity data.
-    const allOcrResults: OcrPageResult[] = allDocPages.map((page) => {
+    // NOTE: Check extraction_steps for previous stage outputs and structured parse data
+    const extractionStepRows = await step.run(
+      "fetch-document-extraction-steps",
+      async () => {
+        return await documentQueries.getDocumentExtractionSteps(db, documentId);
+      },
+    );
+
+    const pageStepsByPageId = new Map<
+      string,
+      Record<string, Record<string, unknown> | null>
+    >();
+    const docStepsByName: Record<string, Record<string, unknown> | null> = {};
+
+    for (const row of extractionStepRows) {
+      if (row.fnVersion !== 3) continue;
+      if (row.pageId) {
+        const existing = pageStepsByPageId.get(row.pageId) ?? {};
+        existing[row.stepName] = row.stepOutput;
+        pageStepsByPageId.set(row.pageId, existing);
+      } else {
+        docStepsByName[row.stepName] = row.stepOutput;
+      }
+    }
+
+    const allOcrResults: (OcrPageResult & {
+      extractedFigures?: ExtractedFigure[];
+    })[] = allDocPages.map((page) => {
       const newlyProcessed = newResultsMap.get(page.pageId);
       if (newlyProcessed) return newlyProcessed;
+
+      const pageSteps = pageStepsByPageId.get(page.pageId);
+      const stage1Out = pageSteps?.[OCR_PAGE_STEP_NAMES.OCR_STAGE_1] as
+        | { rawText?: string }
+        | undefined;
+      const mergeOut = pageSteps?.[OCR_PAGE_STEP_NAMES.OCR_MERGE] as
+        | { mergedData?: StructuredPageParseResult }
+        | undefined;
+      const figuresOut = pageSteps?.[OCR_PAGE_STEP_NAMES.EXTRACT_FIGURES] as
+        | { extractedFigures?: ExtractedFigure[] }
+        | undefined;
+
+      const cachedMerged = mergeOut?.mergedData;
+      const cachedFigures = figuresOut?.extractedFigures;
 
       return {
         pageNo: page.pageNo,
         pageId: page.pageId,
         fileId: page.fileId,
-        rawText: page.ocrText,
+        rawText: page.ocrText ?? stage1Out?.rawText ?? null,
         status: (page.ocrStatus === "completed" ? "completed" : "failed") as
           | "completed"
           | "failed",
-        survivedValidation: page.survivedValidation,
+        survivedValidation:
+          page.survivedValidation ?? (cachedMerged != null),
         isRelevant: page.isRelevant,
-        startState: EMPTY_PAGE_STATE,
-        endState: EMPTY_PAGE_STATE,
+        startState: cachedMerged?.startState ?? EMPTY_PAGE_STATE,
+        endState: cachedMerged?.endState ?? EMPTY_PAGE_STATE,
+        parsedData: cachedMerged,
+        extractedFigures: cachedFigures,
       };
     });
 
@@ -361,6 +406,23 @@ export const extractQuestions = inngest.createFunction(
             unresolved: result.unresolved.length,
           });
         }
+        try {
+          await documentRepository.commands.upsertExtractionStep(db, {
+            documentId,
+            stepName: EXTRACT_QUESTIONS_STEP_NAMES.MERGE_QUESTIONS,
+            fnVersion: 3,
+            stepInput: { pageCount: allOcrResults.length },
+            stepOutput: {
+              questionsCount: result.questions.length,
+              unresolvedCount: result.unresolved.length,
+              warnings: result.warnings,
+            },
+          });
+        } catch (err) {
+          log.warn("Failed to persist merge-questions extraction step", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
         return result;
       } catch (error) {
         log.error("Merge-ocr-questions step failed", {}, error);
@@ -422,16 +484,38 @@ export const extractQuestions = inngest.createFunction(
           });
         }
 
-        const outcome = await step.run(
-          "resolve-unresolved-entities",
-          async () => {
-            return await resolveUnresolvedEntities(
-              llmService,
-              stitchResult.unresolved,
-              { pageRawTexts, neighbors },
-            );
-          },
-        );
+        const cachedResolverOut = docStepsByName[
+          EXTRACT_QUESTIONS_STEP_NAMES.RESOLVER_PASS
+        ] as unknown as
+          | Awaited<ReturnType<typeof resolveUnresolvedEntities>>
+          | undefined;
+
+        const outcome =
+          cachedResolverOut && Array.isArray(cachedResolverOut.resolved)
+            ? cachedResolverOut
+            : await step.run("resolve-unresolved-entities", async () => {
+              const res = await resolveUnresolvedEntities(
+                llmService,
+                stitchResult.unresolved,
+                { pageRawTexts, neighbors },
+              );
+              try {
+                await documentRepository.commands.upsertExtractionStep(db, {
+                  documentId,
+                  stepName: EXTRACT_QUESTIONS_STEP_NAMES.RESOLVER_PASS,
+                  fnVersion: 3,
+                  stepInput: {
+                    unresolvedCount: stitchResult.unresolved.length,
+                  },
+                  stepOutput: res as unknown as Record<string, unknown>,
+                });
+              } catch (err) {
+                log.warn("Failed to persist resolver-pass extraction step", {
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
+              return res;
+            });
 
         log.info("LLM resolution pass over unresolved entities complete.", {
           documentId,
@@ -456,57 +540,6 @@ export const extractQuestions = inngest.createFunction(
       }
     }
 
-    // -----------------------------------------------------------------------
-    // STANDALONE REWRITE PASS — non-standalone (fragment) questions get an
-    // LLM pass that combines their own text with the parent stem and
-    // sibling context into complete, self-contained question + solution
-    // text. Figure markers ([[FIG:<path>]]) are preserved verbatim. The
-    // stitcher's deterministic stem-joined text remains the fallback.
-    // -----------------------------------------------------------------------
-    if (stitchResult.standaloneRewrites.length > 0) {
-      try {
-        const rewriteService = new GeminiLLMService(
-          env.GEMINI_API_KEY,
-          GeminiModels.GEMINI_3_5_FLASH_LITE,
-        );
-
-        const outcome = await step.run(
-          "rewrite-standalone-questions",
-          async () => {
-            return await rewriteStandaloneEntities(
-              rewriteService,
-              stitchResult.standaloneRewrites,
-            );
-          },
-        );
-
-        applyStandaloneRewrites(
-          resolvedQuestions,
-          stitchResult.standaloneRewrites,
-          outcome,
-        );
-
-        log.info("Standalone rewrite pass complete.", {
-          documentId,
-          fragments: stitchResult.standaloneRewrites.length,
-          rewritten: outcome.rewrites.length,
-          keptFallback: outcome.skipped.length,
-        });
-      } catch (error) {
-        // Rewrite failure must not kill the extraction: fragments keep
-        // their deterministic stem-joined text.
-        log.error(
-          "Standalone rewrite pass failed; keeping stitched text.",
-          {
-            documentId,
-            fragments: stitchResult.standaloneRewrites.length,
-            error: error instanceof Error ? error.message : String(error),
-          },
-          error,
-        );
-      }
-    }
-
     log.info("All pages merged and questions resolved successfully.", {
       documentId,
       totalDocPages: allDocPages.length,
@@ -520,6 +553,27 @@ export const extractQuestions = inngest.createFunction(
       resolvedQuestions,
       allExtractedFigures,
     );
+
+    await step.run("record-map-figures-step", async () => {
+      try {
+        await documentRepository.commands.upsertExtractionStep(db, {
+          documentId,
+          stepName: EXTRACT_QUESTIONS_STEP_NAMES.MAP_FIGURES,
+          fnVersion: 3,
+          stepInput: {
+            totalFigures: allExtractedFigures.length,
+            totalQuestions: resolvedQuestions.length,
+          },
+          stepOutput: {
+            questionsWithFigures: figurePaths.size,
+          },
+        });
+      } catch (err) {
+        log.warn("Failed to persist map-figures extraction step", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
 
     if (allExtractedFigures.length > 0) {
       logger.info(
@@ -574,18 +628,18 @@ export const extractQuestions = inngest.createFunction(
     const passageMap: Record<string, string> =
       distinctPassages.length > 0
         ? await step.run("create-passages", async () => {
-            const results = await questionsRepository.createManyPassages(
-              db,
-              distinctPassages,
-            );
+          const results = await questionsRepository.createManyPassages(
+            db,
+            distinctPassages,
+          );
 
-            return Object.fromEntries(
-              results.map((result) => [
-                normalizePassage(result.content),
-                result.id,
-              ]),
-            );
-          })
+          return Object.fromEntries(
+            results.map((result) => [
+              normalizePassage(result.content),
+              result.id,
+            ]),
+          );
+        })
         : {};
 
     const saveResult = await step.run("save-questions", async () => {
@@ -602,7 +656,8 @@ export const extractQuestions = inngest.createFunction(
 
           // Figure storage paths mapped during the figure phase
           const diagrams = !q.pathKey.startsWith("resolved:")
-            ? figurePaths.get(q.pathKey)
+            ? (figurePaths.get(q.recordKey ?? q.pathKey) ??
+              figurePaths.get(q.pathKey))
             : undefined;
 
           // No invented text: an empty question stem is persisted as NULL.
@@ -674,8 +729,7 @@ export const extractQuestions = inngest.createFunction(
         );
 
         throw new QuestionPersistError(
-          `Failed to persist questions to database: ${
-            err instanceof Error ? err.message : String(err)
+          `Failed to persist questions to database: ${err instanceof Error ? err.message : String(err)
           }`,
           err,
         );

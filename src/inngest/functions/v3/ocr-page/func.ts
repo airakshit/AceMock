@@ -7,6 +7,7 @@ import {
 import { documentRepository } from "@/features/documents/repositories/documents.repository";
 import { db } from "@/db";
 import { OcrPageResult } from "./types";
+import { OCR_PAGE_STEP_NAMES } from "./steps";
 import { GeminiLLMService, GeminiModels } from "@/services/llm/gemini.service";
 import {
   collectStage2Entities,
@@ -100,6 +101,33 @@ export const ocrPage = inngest.createFunction(
       );
     });
 
+    // 0.5. Fetch intermediate extraction steps for this page
+    const cachedStepsByName = await step.run(
+      "check-page-extraction-steps",
+      async () => {
+        const rows = await documentRepository.queries.getPageExtractionSteps(
+          db,
+          pageId,
+        );
+        const map: Record<
+          string,
+          {
+            stepOutput: Record<string, unknown> | null;
+            fnVersion: number;
+          }
+        > = {};
+        for (const row of rows) {
+          if (row.fnVersion === OCR_FN_VERSION) {
+            map[row.stepName] = {
+              stepOutput: row.stepOutput,
+              fnVersion: row.fnVersion,
+            };
+          }
+        }
+        return map;
+      },
+    );
+
     // 1. Generate a signed URL for the page image in Supabase storage
     const signedUrl = await step.run("get-page-access-url", async () => {
       return await supabaseStorageClient.getPageAccessUrl(storagePath);
@@ -125,6 +153,29 @@ export const ocrPage = inngest.createFunction(
         endState: LoosePageState;
         data?: PartialPageParseResult;
       }> => {
+        const cachedStage1 = cachedStepsByName[OCR_PAGE_STEP_NAMES.OCR_STAGE_1]?.stepOutput as
+          | { rawText?: string; parsed?: PartialPageParseResult }
+          | undefined;
+        if (cachedStage1?.rawText && cachedStage1?.parsed) {
+          log.info("Stage 1 found in extraction_steps; skipping LLM call", {
+            pageNo,
+          });
+          const parsed = cachedStage1.parsed;
+          return {
+            rawText: cachedStage1.rawText,
+            survivedValidation: true,
+            isRelevant: parsed.isRelevant ?? true,
+            startState: {
+              refPath: parsed.startRef ?? null,
+              obj: parsed.continuationEntity ?? null,
+            },
+            endState: {
+              refPath: parsed.endRef ?? null,
+            },
+            data: parsed,
+          };
+        }
+
         let rawText: string | null = null;
         try {
           rawText = await llmService.call(
@@ -223,13 +274,41 @@ export const ocrPage = inngest.createFunction(
           );
         }
 
+        if (survivedValidation && parsedStructuredData) {
+          try {
+            await documentRepository.commands.upsertExtractionStep(db, {
+              documentId,
+              fileId,
+              pageId,
+              stepName: OCR_PAGE_STEP_NAMES.OCR_STAGE_1,
+              fnVersion: OCR_FN_VERSION,
+              stepInput: { model: llmService.model, pageNo },
+              stepOutput: {
+                rawText: cleanedText ?? "",
+                parsed: parsedStructuredData,
+              },
+            });
+          } catch (cacheErr) {
+            log.warn("Failed to persist stage 1 extraction step", {
+              error: cacheErr instanceof Error ? cacheErr.message : String(cacheErr),
+            });
+          }
+        }
+
         const parsed = parsedStructuredData;
         return {
           rawText: cleanedText,
           survivedValidation,
           isRelevant: parsed?.isRelevant ?? true,
-          startState: parsed?.startState ?? EMPTY_PAGE_STATE,
-          endState: parsed?.endState ?? EMPTY_PAGE_STATE,
+          startState: parsed
+            ? {
+                refPath: parsed.startRef ?? null,
+                obj: parsed.continuationEntity ?? null,
+              }
+            : EMPTY_PAGE_STATE,
+          endState: parsed
+            ? { refPath: parsed.endRef ?? null }
+            : EMPTY_PAGE_STATE,
           data: parsed,
         };
       },
@@ -247,20 +326,59 @@ export const ocrPage = inngest.createFunction(
       const stage1Data = stage1.data as PartialPageParseResult;
       const stage2Entities = collectStage2Entities(stage1Data);
 
-      if (stage2Entities.length === 0) {
-        // Nothing to analyse on this page — merge with an empty stage-2 result.
+      const cachedStage2 = cachedStepsByName[OCR_PAGE_STEP_NAMES.OCR_STAGE_2]?.stepOutput as
+        | { rawText?: string; parsed?: any }
+        | undefined;
+      const cachedMerge = cachedStepsByName[OCR_PAGE_STEP_NAMES.OCR_MERGE]?.stepOutput as
+        | { mergedData?: StructuredPageParseResult }
+        | undefined;
+
+      if (!stage1Data.hasAnyFigure || stage2Entities.length === 0) {
+        // Either stage 1 reported no figures on this page or there are no
+        // entities to analyse — skip stage 2 LLM and merge with empty items.
+        if (!stage1Data.hasAnyFigure) {
+          log.info("Stage 1 reported hasAnyFigure=false; skipping stage 2 LLM", {
+            pageNo,
+            entityCount: stage2Entities.length,
+          });
+        }
         mergedData = mergeStage1AndStage2(stage1Data, { items: [] });
+        if (!cachedMerge?.mergedData) {
+          try {
+            await documentRepository.commands.upsertExtractionStep(db, {
+              documentId,
+              fileId,
+              pageId,
+              stepName: OCR_PAGE_STEP_NAMES.OCR_MERGE,
+              fnVersion: OCR_FN_VERSION,
+              stepInput: { pageNo, hasAnyFigure: stage1Data.hasAnyFigure },
+              stepOutput: { mergedData },
+            });
+          } catch (cacheErr) {
+            log.warn("Failed to persist skipped-stage-2 merge extraction step", {
+              error: cacheErr instanceof Error ? cacheErr.message : String(cacheErr),
+            });
+          }
+        }
+      } else if (cachedStage2?.rawText && cachedStage2?.parsed) {
+        log.info("Stage 2 found in extraction_steps; skipping LLM call", {
+          pageNo,
+        });
+        mergedData =
+          cachedMerge?.mergedData ??
+          mergeStage1AndStage2(stage1Data, cachedStage2.parsed);
       } else {
         log.info("Stage-2 entity inventory derived", {
           entityCount: stage2Entities.length,
           entities: stage2Entities.map((entity) => entity.path),
         });
 
+        const stage2Prompt = buildStage2BoundingBoxPrompt(
+          pageNo,
+          stage2Entities,
+        );
+
         const stage2Raw = await step.run("llm-ocr-stage-2-bbox", async () => {
-          const stage2Prompt = buildStage2BoundingBoxPrompt(
-            pageNo,
-            stage2Entities,
-          );
           try {
             return await llmService.call(
               stage2Prompt,
@@ -364,6 +482,34 @@ export const ocrPage = inngest.createFunction(
           log.error("Unexpected merge error", {}, error);
           throw error;
         }
+
+        try {
+          await documentRepository.commands.upsertExtractionStep(db, {
+            documentId,
+            fileId,
+            pageId,
+            stepName: OCR_PAGE_STEP_NAMES.OCR_STAGE_2,
+            fnVersion: OCR_FN_VERSION,
+            stepInput: { model: llmService.model, pageNo, entityCount: stage2Entities.length },
+            stepOutput: {
+              rawText: stage2Raw ?? "",
+              parsed: stage2Parsed.parsedStructuredData,
+            },
+          });
+          await documentRepository.commands.upsertExtractionStep(db, {
+            documentId,
+            fileId,
+            pageId,
+            stepName: OCR_PAGE_STEP_NAMES.OCR_MERGE,
+            fnVersion: OCR_FN_VERSION,
+            stepInput: { pageNo },
+            stepOutput: { mergedData },
+          });
+        } catch (cacheErr) {
+          log.warn("Failed to persist stage 2 / merge extraction steps", {
+            error: cacheErr instanceof Error ? cacheErr.message : String(cacheErr),
+          });
+        }
       }
     }
 
@@ -394,28 +540,62 @@ export const ocrPage = inngest.createFunction(
       });
     });
 
-    // 4. Extract figures if validation survived and we have structured data with bounding boxes
+    // 4. Extract figures if validation survived, hasAnyFigure is true, and we have structured data with bounding boxes
     let extractedFigures: ExtractedFigure[] = [];
-    if (extraction.survivedValidation && extraction.parsedData) {
-      extractedFigures = await step.run(
-        "extract-figures-from-page",
-        async () => {
-          return await extractFiguresFromPage(
-            extraction.parsedData,
-            signedUrl,
-            pageNo,
-            fileId,
-            userId,
-            documentId,
-            fileName,
-          );
-        },
-      );
+    const hasAnyFigure =
+      (stage1.data as PartialPageParseResult | undefined)?.hasAnyFigure ?? false;
+    if (extraction.survivedValidation && extraction.parsedData && hasAnyFigure) {
+      const cachedFiguresStep = cachedStepsByName[
+        OCR_PAGE_STEP_NAMES.EXTRACT_FIGURES
+      ]?.stepOutput as { extractedFigures?: ExtractedFigure[] } | undefined;
 
-      if (extractedFigures.length > 0) {
-        log.info("Figure extraction complete for page", {
-          figuresExtracted: extractedFigures.length,
+      if (
+        cachedFiguresStep?.extractedFigures &&
+        Array.isArray(cachedFiguresStep.extractedFigures)
+      ) {
+        log.info("Extracted figures found in extraction_steps; skipping crop", {
+          count: cachedFiguresStep.extractedFigures.length,
         });
+        extractedFigures = cachedFiguresStep.extractedFigures;
+      } else {
+        extractedFigures = await step.run(
+          "extract-figures-from-page",
+          async () => {
+            return await extractFiguresFromPage(
+              extraction.parsedData,
+              signedUrl,
+              pageNo,
+              fileId,
+              userId,
+              documentId,
+              fileName,
+            );
+          },
+        );
+
+        if (extractedFigures.length > 0) {
+          log.info("Figure extraction complete for page", {
+            figuresExtracted: extractedFigures.length,
+          });
+        }
+
+        try {
+          await step.run("cache-extracted-figures", async () => {
+            await documentRepository.commands.upsertExtractionStep(db, {
+              documentId,
+              fileId,
+              pageId,
+              stepName: OCR_PAGE_STEP_NAMES.EXTRACT_FIGURES,
+              fnVersion: OCR_FN_VERSION,
+              stepInput: { pageNo, fileId },
+              stepOutput: { extractedFigures },
+            });
+          });
+        } catch (cacheErr) {
+          log.warn("Failed to persist extracted figures step", {
+            error: cacheErr instanceof Error ? cacheErr.message : String(cacheErr),
+          });
+        }
       }
     }
 

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * V3 OCR parsing utilities — PATH-BASED two-stage flow.
  *
  * Stage 1 (partial-schemas pageSchema): text/LaTeX only — no figure judgement.
@@ -28,6 +28,7 @@ import {
   START_FRAGMENT_SLOT,
   pathKey,
 } from "./path-utils";
+import { boxesOverlap } from "./crop-region";
 
 type PartialOCRParseResult = {
   cleanedText: string | null;
@@ -172,44 +173,27 @@ function normalizePartialPage(raw: unknown): unknown {
     });
   }
 
-  // Page-boundary states:
-  //   startState: continuation fragment { refPath: null, obj } OR fresh
-  //               start reference { refPath, obj: null }.
-  //   endState:   pure path reference { refPath } â€” no fragment content lives
-  //               here; the bottom entity's content is in `entities`.
-  // A null/non-object state (model noise) becomes a clean boundary instead of
-  // failing the page.
-  for (const stateField of ["startState", "endState"] as const) {
-    const state = root[stateField];
-    if (!state || typeof state !== "object" || Array.isArray(state)) {
-      root[stateField] =
-        stateField === "startState"
-          ? { refPath: null, obj: null }
-          : { refPath: null };
-      continue;
+  // Page-boundary fields:
+  //   startRef:           first printed path on the page (null when continuationEntity is set)
+  //   continuationEntity: unlabelled continuation fragment at the page top (null when none)
+  //   endRef:             last printed path on the page (null when none)
+  if (root.startRef === undefined) root.startRef = null;
+  if (root.endRef === undefined) root.endRef = null;
+
+  const fragment = root.continuationEntity;
+  if (fragment && typeof fragment === "object" && !Array.isArray(fragment)) {
+    const record = fragment as Record<string, unknown>;
+    const hasUsableContent = CONTENT_FIELDS.some(
+      (field) => record[field] !== undefined && record[field] !== null,
+    );
+    root.continuationEntity = hasUsableContent
+      ? normalizePartialEntity(fragment)
+      : null;
+    if (root.continuationEntity) {
+      root.startRef = null;
     }
-    const clean = { ...(state as Record<string, unknown>) };
-    if (stateField === "startState") {
-      const fragment = clean.obj;
-      if (fragment && typeof fragment === "object" && !Array.isArray(fragment)) {
-        const record = fragment as Record<string, unknown>;
-        const hasUsableContent = CONTENT_FIELDS.some(
-          (field) => record[field] !== undefined && record[field] !== null,
-        );
-        clean.obj = hasUsableContent
-          ? normalizePartialEntity(fragment)
-          : null;
-        // Continuation text at the top carries no printed path of its own.
-        clean.refPath = null;
-      } else {
-        clean.obj = null;
-      }
-    } else {
-      // endState: no fragment content lives here â€” drop anything the model
-      // emitted under obj, keep only the path reference.
-      delete clean.obj;
-    }
-    root[stateField] = clean;
+  } else {
+    root.continuationEntity = null;
   }
 
   if (Array.isArray(root.entities)) {
@@ -699,12 +683,12 @@ export function collectStage2Entities(
     }
   };
 
-  // Page-boundary fragment: keyed by refPath when printed, otherwise by the
-  // synthetic "@start" slot. There is no endState fragment — the bottom
+  // Page-boundary fragment: keyed by startRef when printed, otherwise by the
+  // synthetic "@start" slot. There is no endRef fragment — the bottom
   // entity's figures live under its own path in `entities`.
-  const startFragment = stage1.startState?.obj;
+  const startFragment = stage1.continuationEntity;
   if (startFragment) {
-    const refPath = stage1.startState.refPath;
+    const refPath = stage1.startRef;
     push(refPath?.length ? refPath : [START_FRAGMENT_SLOT], startFragment);
   }
 
@@ -757,9 +741,15 @@ function toBoundingBoxes(
     | undefined,
 ): BoundingBox[] {
   if (!boxes?.length) return [];
-  return boxes
-    .map((box) => asBoundingBox(box))
-    .filter((box): box is BoundingBox => box !== null);
+  const unique: BoundingBox[] = [];
+  for (const raw of boxes) {
+    const box = asBoundingBox(raw);
+    if (!box) continue;
+    if (!unique.some((existing) => boxesOverlap(existing, box))) {
+      unique.push(box);
+    }
+  }
+  return unique;
 }
 
 /**
@@ -934,7 +924,6 @@ export function mergeStage1AndStage2(
       figures: toBoundingBoxes(stage2Figures),
       marks: content.marks,
       subject: content.subject,
-      isStandalone: content.isStandalone,
       answerValue: content.answerValue,
     };
   };
@@ -1025,9 +1014,8 @@ export function mergeStage1AndStage2(
    * key (refPath, or the synthetic "@start" slot).
    */
   const mergeStartState = (): SuperStartState => {
-    const state = stage1.startState;
-    const refPath = state.refPath?.length ? state.refPath : null;
-    const fragment = state.obj;
+    const refPath = stage1.startRef?.length ? stage1.startRef : null;
+    const fragment = stage1.continuationEntity;
     if (!fragment) {
       return { refPath, obj: null };
     }
@@ -1072,7 +1060,7 @@ export function mergeStage1AndStage2(
     isRelevant: stage1.isRelevant,
     startState: mergeStartState(),
     endState: {
-      refPath: stage1.endState.refPath?.length ? stage1.endState.refPath : null,
+      refPath: stage1.endRef?.length ? stage1.endRef : null,
     },
     sections: stage1.sections,
     entities: mergedEntities,

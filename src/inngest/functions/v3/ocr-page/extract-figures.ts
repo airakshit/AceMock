@@ -4,7 +4,7 @@ import {
   ImageStoragePathsRetriever,
 } from "@/lib/supabase/storage-paths";
 import type { BoundingBox, StructuredPageParseResult } from "./super-schema";
-import { computeCropRegion } from "./crop-region";
+import { boxesOverlap, computeCropRegion } from "./crop-region";
 import {
   START_FRAGMENT_SLOT,
   pathKey,
@@ -34,6 +34,8 @@ export interface ExtractedFigure {
   pageNo: number;
   /** Document file the figure was cropped from (page numbers restart per file). */
   fileId: string;
+  /** Domain segment within the file (stamped during stitching to isolate content rifts). */
+  domainId?: number;
 }
 
 /**
@@ -94,6 +96,7 @@ export function generateFigureName(input: {
   figureType: "question" | "solution" | "option";
   optionKey?: "A" | "B" | "C" | "D";
   index: number;
+  bbox?: BoundingBox;
 }): string {
   const typePrefix =
     input.figureType === "question"
@@ -101,7 +104,11 @@ export function generateFigureName(input: {
       : input.figureType === "solution"
         ? "s"
         : `opt-${input.optionKey?.toLowerCase() ?? "x"}`;
-  const suffix = Math.random().toString(36).slice(2, 8);
+  const suffix = input.bbox
+    ? [input.bbox.xMin, input.bbox.yMin, input.bbox.xMax, input.bbox.yMax]
+        .map((v) => Math.round(v * 1000))
+        .join("-")
+    : Math.random().toString(36).slice(2, 8);
   return `path-${segmentsForFilename(input.path)}-${typePrefix}-${input.index}-${suffix}`;
 }
 
@@ -177,6 +184,18 @@ export async function extractFiguresFromPage(
    * is its refPath when printed, otherwise the synthetic slot the stitcher
    * re-binds to the paired item's real path after merging.
    */
+  const hasDuplicateCrop = (
+    bbox: BoundingBox,
+    figureType: "question" | "solution" | "option",
+    optionKey?: "A" | "B" | "C" | "D",
+  ): boolean =>
+    extractedFigures.some(
+      (existing) =>
+        existing.figureType === figureType &&
+        existing.optionKey === optionKey &&
+        boxesOverlap(existing.bbox, bbox),
+    );
+
   const extractHolderFigures = async (
     holder: StructuredPageParseResult["entities"][number],
     path: string[] | undefined,
@@ -185,10 +204,12 @@ export async function extractFiguresFromPage(
     if (holder.question?.figures?.length) {
       for (let i = 0; i < holder.question.figures.length; i++) {
         const bbox = holder.question.figures[i];
+        if (hasDuplicateCrop(bbox, "question")) continue;
         const figName = generateFigureName({
           path,
           figureType: "question",
           index: i,
+          bbox,
         });
         extractedFigures.push(
           await cropEntityFigure(
@@ -211,10 +232,12 @@ export async function extractFiguresFromPage(
     if (holder.solution?.figures?.length) {
       for (let i = 0; i < holder.solution.figures.length; i++) {
         const bbox = holder.solution.figures[i];
+        if (hasDuplicateCrop(bbox, "solution")) continue;
         const figName = generateFigureName({
           path,
           figureType: "solution",
           index: i,
+          bbox,
         });
         extractedFigures.push(
           await cropEntityFigure(
@@ -238,12 +261,14 @@ export async function extractFiguresFromPage(
       for (const optionKey of ["A", "B", "C", "D"] as const) {
         const bbox = holder.options[optionKey]?.figure;
         if (!bbox) continue;
+        if (hasDuplicateCrop(bbox, "option", optionKey)) continue;
 
         const figName = generateFigureName({
           path,
           figureType: "option",
           optionKey,
           index: 0,
+          bbox,
         });
         extractedFigures.push(
           await cropEntityFigure(

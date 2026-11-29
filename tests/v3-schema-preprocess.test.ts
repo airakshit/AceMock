@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   pageSchema,
+  partialOCRJsonSchema,
   stage2RootSchema,
 } from "../src/inngest/functions/v3/ocr-page/partial-schemas";
 import { parsePartialStructuredOCR } from "../src/inngest/functions/v3/ocr-page/utils";
@@ -13,8 +14,10 @@ describe("v3 schema preprocessing (ported from v2)", () => {
   const basePage = {
     pageNo: 1,
     isRelevant: true,
-    startState: { refPath: null, obj: null },
-    endState: { refPath: null },
+    hasAnyFigure: false,
+    startRef: null,
+    continuationEntity: null,
+    endRef: null,
   };
 
   it("normalizes option keys: (a)/a./b) -> A/B, numeric (1)..(4) -> A..D", () => {
@@ -185,63 +188,91 @@ describe("v3 schema preprocessing (ported from v2)", () => {
       ],
     });
     expect(parsed.isRelevant).toBe(true);
-    expect(parsed.entities[0].question?.isStandalone).toBe(true);
     // Legacy figure flags are stripped — stage 1 no longer judges figures.
     expect(parsed.entities[0].question).not.toHaveProperty("needsFigure");
   });
 
-  it("coerces boundary refPath: strings, segments, garbage and \"null\"", () => {
-    const parsed = pageSchema.parse({
-      ...basePage,
-      startState: { refPath: "4.ii", obj: null },
-      endState: { refPath: [4, "ii", null, ""] },
-    });
-    expect(parsed.startState.refPath).toEqual(["4.ii"]);
-    expect(parsed.endState.refPath).toEqual(["4", "ii"]);
+  it("requires hasAnyFigure as a non-null boolean on stage-1 output and JSON schema", () => {
+    const withTrue = pageSchema.parse({ ...basePage, hasAnyFigure: true });
+    expect(withTrue.hasAnyFigure).toBe(true);
 
-    // Garbage and "null" collapse to a null anchor, never inferred.
-    const clean = pageSchema.parse({
-      ...basePage,
-      startState: { refPath: { nested: true }, obj: null },
-      endState: { refPath: "null" },
-    });
-    expect(clean.startState.refPath).toBeNull();
-    expect(clean.endState.refPath).toBeNull();
+    const withFalse = pageSchema.parse({ ...basePage, hasAnyFigure: false });
+    expect(withFalse.hasAnyFigure).toBe(false);
+
+    expect(() =>
+      pageSchema.parse({ ...basePage, hasAnyFigure: null }),
+    ).toThrow();
+    expect(() =>
+      pageSchema.parse({ ...basePage, hasAnyFigure: undefined }),
+    ).toThrow();
+
+    expect(partialOCRJsonSchema.schema.required).toContain("hasAnyFigure");
+    const props = partialOCRJsonSchema.schema.properties as Record<
+      string,
+      { type?: string }
+    >;
+    expect(props.hasAnyFigure.type).toBe("boolean");
   });
 
-  it("collapses content-less states and a null state to clean", () => {
-    // A null state object (model noise) still parses as clean.
+  it("coerces boundary startRef / endRef: strings, segments, garbage and \"null\"", () => {
+    const parsed = pageSchema.parse({
+      ...basePage,
+      startRef: "4.ii",
+      continuationEntity: null,
+      endRef: [4, "ii", null, ""],
+    });
+    expect(parsed.startRef).toEqual(["4.ii"]);
+    expect(parsed.endRef).toEqual(["4", "ii"]);
+
+    // Garbage and "null" collapse to null, never inferred.
+    const clean = pageSchema.parse({
+      ...basePage,
+      startRef: { nested: true },
+      continuationEntity: null,
+      endRef: "null",
+    });
+    expect(clean.startRef).toBeNull();
+    expect(clean.endRef).toBeNull();
+  });
+
+  it("collapses content-less continuationEntity and null refs to clean", () => {
     const clean = parsePartialStructuredOCR(
-      JSON.stringify({ ...basePage, endState: null, startState: null }),
+      JSON.stringify({
+        ...basePage,
+        endRef: null,
+        startRef: null,
+        continuationEntity: null,
+      }),
     );
     expect(clean.survivedValidation).toBe(true);
-    expect(clean.parsedStructuredData!.startState.refPath).toBeNull();
-    expect(clean.parsedStructuredData!.startState.obj).toBeNull();
-    expect(clean.parsedStructuredData!.endState.refPath).toBeNull();
+    expect(clean.parsedStructuredData!.startRef).toBeNull();
+    expect(clean.parsedStructuredData!.continuationEntity).toBeNull();
+    expect(clean.parsedStructuredData!.endRef).toBeNull();
 
-    // startState: content-less fragment collapses to obj: null (explicit
-    // nulls are stripped to undefined upstream, then the transform collapses
-    // the all-null fragment).
+    // continuationEntity: content-less fragment collapses to null.
     const parsed = parsePartialStructuredOCR(
       JSON.stringify({
         ...basePage,
-        startState: {
-          refPath: null,
-          obj: { passage: null, question: null, solution: null, options: null, answerKey: null },
+        startRef: null,
+        continuationEntity: {
+          passage: null,
+          question: null,
+          solution: null,
+          options: null,
+          answerKey: null,
         },
       }),
     );
     expect(parsed.survivedValidation).toBe(true);
-    expect(parsed.parsedStructuredData!.startState.refPath).toBeNull();
-    expect(parsed.parsedStructuredData!.startState.obj).toBeNull();
+    expect(parsed.parsedStructuredData!.startRef).toBeNull();
+    expect(parsed.parsedStructuredData!.continuationEntity).toBeNull();
 
-    // endState: only the path reference lives here — obj is not part of the
-    // state at all.
+    // endRef: only the path reference lives here.
     const end = parsePartialStructuredOCR(
-      JSON.stringify({ ...basePage, endState: { refPath: ["4", "ii"] } }),
+      JSON.stringify({ ...basePage, endRef: ["4", "ii"] }),
     );
     expect(end.survivedValidation).toBe(true);
-    expect(end.parsedStructuredData!.endState.refPath).toEqual(["4", "ii"]);
+    expect(end.parsedStructuredData!.endRef).toEqual(["4", "ii"]);
   });
 
   it("coerces path segments (numbers -> strings) and drops empty segments", () => {
@@ -364,33 +395,5 @@ describe("v3 schema preprocessing (ported from v2)", () => {
       entities: [null, null],
     });
     expect(parsed.entities).toEqual([]);
-  });
-
-  it("requires isStandalone on question and solution blocks (model contract)", () => {
-    // Missing on question -> page fails.
-    expect(() =>
-      pageSchema.parse({
-        ...basePage,
-        entities: [{ path: ["5"], question: { text: "q", needsFigure: false } }],
-      }),
-    ).toThrow();
-
-    // Explicit null on solution -> also fails (boolean required).
-    expect(() =>
-      pageSchema.parse({
-        ...basePage,
-        entities: [
-          {
-            path: ["5"],
-            solution: {
-              text: "s",
-              needsFigure: false,
-              answerValue: null,
-              isStandalone: null,
-            },
-          },
-        ],
-      }),
-    ).toThrow();
   });
 });

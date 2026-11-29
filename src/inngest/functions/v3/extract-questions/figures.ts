@@ -1,4 +1,5 @@
 import type { ExtractedFigure } from "../ocr-page/types";
+import { boxesOverlap } from "../ocr-page/crop-region";
 import type { ResolvedQuestion } from "./types";
 
 /**
@@ -43,37 +44,55 @@ export function mapExtractedFiguresToQuestions(
 
   const consumed = new Set<ExtractedFigure>();
 
-  // Pass 1: strict match — pathKey, SAME file, AND page overlap. Page
-  // numbers restart per file, so a fileId check is what prevents figures
+  // Pass 1: strict match — pathKey, SAME file, domain segment, AND page overlap.
+  // Page numbers restart per file, so a fileId check is what prevents figures
   // from one file bleeding onto same-numbered questions of another file.
+  // domainId matching ensures questions across content rifts never cross-attach.
   for (const q of resolvedQuestions) {
     if (q.pathKey.startsWith("resolved:")) continue;
     const candidates = (figuresByKey.get(q.pathKey) ?? []).filter(
       (fig) =>
         !consumed.has(fig) &&
         fig.fileId === q.fileId &&
-        q.pageNos.includes(fig.pageNo),
+        q.pageNos.includes(fig.pageNo) &&
+        (fig.domainId === undefined ||
+          q.domainId === undefined ||
+          fig.domainId === q.domainId),
     );
     if (candidates.length > 0) {
-      result.set(q.pathKey, takeFigures(q, candidates, consumed));
+      const taken = takeFigures(q, candidates, consumed);
+      const key = q.recordKey ?? q.pathKey;
+      result.set(key, taken);
+      if (!result.has(q.pathKey)) {
+        result.set(q.pathKey, taken);
+      }
     }
   }
 
-  // Pass 2: pathKey-only (figures from adjacent pages of a split entity).
+  // Pass 2: pathKey + domain segment match (figures from adjacent pages of a split entity).
   // Prefer figures from the question's own file; only fall back to another
   // file's figures when the question genuinely continues across the file
   // boundary and nothing same-file is left.
   for (const q of resolvedQuestions) {
-    if (result.has(q.pathKey)) continue;
+    const key = q.recordKey ?? q.pathKey;
+    if (result.has(key)) continue;
     const pool = (figuresByKey.get(q.pathKey) ?? []).filter(
-      (fig) => !consumed.has(fig),
+      (fig) =>
+        !consumed.has(fig) &&
+        (fig.domainId === undefined ||
+          q.domainId === undefined ||
+          fig.domainId === q.domainId),
     );
     const candidates =
       pool.filter((fig) => fig.fileId === q.fileId).length > 0
         ? pool.filter((fig) => fig.fileId === q.fileId)
         : pool;
     if (candidates.length > 0) {
-      result.set(q.pathKey, takeFigures(q, candidates, consumed));
+      const taken = takeFigures(q, candidates, consumed);
+      result.set(key, taken);
+      if (!result.has(q.pathKey)) {
+        result.set(q.pathKey, taken);
+      }
     }
   }
 
@@ -94,15 +113,37 @@ function takeFigures(
   // joined with commas into the TEXT column (never an array).
   const questionPaths: string[] = [];
   const solutionPaths: string[] = [];
+  const keptQuestionFigs: ExtractedFigure[] = [];
+  const keptSolutionFigs: ExtractedFigure[] = [];
+
+  const isDuplicateFigure = (
+    kept: ExtractedFigure[],
+    candidate: ExtractedFigure,
+  ): boolean =>
+    kept.some(
+      (existing) =>
+        existing.storagePath === candidate.storagePath ||
+        (existing.fileId === candidate.fileId &&
+          existing.pageNo === candidate.pageNo &&
+          existing.bbox &&
+          candidate.bbox &&
+          boxesOverlap(existing.bbox, candidate.bbox)),
+    );
 
   for (const fig of figures) {
     consumed.add(fig);
     switch (fig.figureType) {
       case "question":
-        questionPaths.push(fig.storagePath);
+        if (!isDuplicateFigure(keptQuestionFigs, fig)) {
+          keptQuestionFigs.push(fig);
+          questionPaths.push(fig.storagePath);
+        }
         break;
       case "solution":
-        solutionPaths.push(fig.storagePath);
+        if (!isDuplicateFigure(keptSolutionFigs, fig)) {
+          keptSolutionFigs.push(fig);
+          solutionPaths.push(fig.storagePath);
+        }
         break;
       case "option":
         if (fig.optionKey && !paths.optionDiagrams[fig.optionKey]) {

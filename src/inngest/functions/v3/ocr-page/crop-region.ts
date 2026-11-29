@@ -49,3 +49,31 @@ export function computeCropRegion(
 
   return { left, top, width: right - left, height: bottom - top };
 }
+
+/**
+ * Returns true when two normalized bounding boxes have Intersection-over-Union
+ * >= `iouThreshold` (default 0.85), indicating they represent the same diagram.
+ */
+export function boxesOverlap(
+  a: { xMin: number; yMin: number; xMax: number; yMax: number },
+  b: { xMin: number; yMin: number; xMax: number; yMax: number },
+  iouThreshold = 0.85,
+): boolean {
+  const xOverlap = Math.max(
+    0,
+    Math.min(a.xMax, b.xMax) - Math.max(a.xMin, b.xMin),
+  );
+  const yOverlap = Math.max(
+    0,
+    Math.min(a.yMax, b.yMax) - Math.max(a.yMin, b.yMin),
+  );
+  const interArea = xOverlap * yOverlap;
+  if (interArea <= 0) return false;
+
+  const areaA = Math.max(0, a.xMax - a.xMin) * Math.max(0, a.yMax - a.yMin);
+  const areaB = Math.max(0, b.xMax - b.xMin) * Math.max(0, b.yMax - b.yMin);
+  const unionArea = areaA + areaB - interArea;
+  if (unionArea <= 0) return false;
+
+  return interArea / unionArea >= iouThreshold;
+}

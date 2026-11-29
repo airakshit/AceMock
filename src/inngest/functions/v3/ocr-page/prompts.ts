@@ -1,4 +1,4 @@
-﻿/**
+/**
  * V3 prompts — PATH-BASED two-stage extraction.
  *
  * Every prompt here is kept in PERFECT sync with ./partial-schemas:
@@ -53,24 +53,25 @@ Every entity you emit is identified by \`path\`: the chain of printed labels fro
 
 PATH RULES:
 1. Copy labels EXACTLY as printed, including case: "(ii)" -> "ii", "Q.7." -> "7", "b)" -> "b".
-2. If an entity's printed label chain is partially visible (e.g. only "(ii)" shows, its parent "4" was printed on an earlier page), emit the VISIBLE suffix only. NEVER invent invisible ancestor labels — the downstream stitcher reconstructs the full chain from context.
-3. Every entity carries its printed path. A printed label ANYWHERE in an
+2. STRICT LABEL STRIPPING: NEVER include path-identifying labels (e.g. "4.", "Q.7.", "(ii)", "a)", "1.") in the \`text\` field of an entity (question, solution, or option). Every path-identifying label MUST live strictly in \`path\` and be stripped from \`text\` so \`text\` contains only the content itself.
+3. If an entity's printed label chain is partially visible (e.g. only "(ii)" shows, its parent "4" was printed on an earlier page), emit the VISIBLE suffix only. NEVER invent invisible ancestor labels — the downstream stitcher reconstructs the full chain from context.
+4. Every entity carries its printed path. A printed label ANYWHERE in an
    entity's label chain — even a single bare suffix such as "(v)" with no
    parent printed on this page — makes it an ENTITY: emit it in "entities"
    with that visible suffix as its path (["v"]) and echo the same path in
-   "startState.refPath". NEVER move content that carries any printed label
-   into "startState.obj". "startState.obj" is ONLY for continuation text at
-   the page TOP with NO printed label of its own (entity shape minus
+   "startRef". NEVER move content that carries any printed label
+   into "continuationEntity". "continuationEntity" is ONLY for continuation
+   text at the page TOP with NO printed label of its own (entity shape minus
    "path"). Content cut at the page BOTTOM IS an entity in "entities" under
    its printed path (even if the text stops mid-sentence);
-   "endState.refPath" then points to that path. Do not guess paths.
-4. Two different entities on one page must not end up with the same full path. If the page restarts numbering under a new section, rely on the sections field to disambiguate — paths stay relative to the printed labels.
-5. A directive/stem line belongs to the PARENT entity ("4. Answer the following:" is the entity with path ["4"]); each sub-question is its own entity with path ["4","i"], ["4","ii"], ...
+   "endRef" then points to that path. Do not guess paths.
+5. Two different entities on one page must not end up with the same full path. If the page restarts numbering under a new section, rely on the sections field to disambiguate — paths stay relative to the printed labels.
+6. A directive/stem line belongs to the PARENT entity ("4. Answer the following:" is the entity with path ["4"] and text "Answer the following:"); each sub-question is its own entity with path ["4","i"], ["4","ii"], ...
 
 ---
 ## Entity kinds (exactly one per entity)
 
-1. PASSAGE entity — contains a reading passage: { "passage": { "text", "startQuestionPath", "endQuestionPath" } }. Never duplicate the passage inside a question entity. If several questions follow one passage, the passage is emitted ONCE; the questions are separate entities. A passage entity has "path": null (passages carry no printed label of their own). Passage continuation across page boundaries is reported through page-level "startState"/"endState" (a fragment whose "obj" holds { "passage": ... }) — do NOT set passage-level flags.
+1. PASSAGE entity — contains a reading passage: { "passage": { "text", "startQuestionPath", "endQuestionPath" } }. Never duplicate the passage inside a question entity. If several questions follow one passage, the passage is emitted ONCE; the questions are separate entities. A passage entity has "path": null (passages carry no printed label of their own). Passage continuation across page boundaries is reported through "continuationEntity" ({ "passage": ... }) — do NOT set passage-level flags.
 2. QUESTION entity — { "question", "solution"?, "options"?, "answerKey"? }. An entity may hold only a question, only a solution, question+options, an answer key row, or any sensible combination that the page prints together. The standalone printed answer value goes inside "solution.answerValue".
 3. ANSWER-ROW entity — an answer-key table row or standalone printed answer: { "path": <the question's printed label chain>, "answerKey": "A"|"B"|"C"|"D" and/or "solution": { "answerValue": <string|number> } }. The path must be the label chain the answer refers to, exactly as printed (e.g. ["4","ii"]). Do not set question/options on an answer row.
 
@@ -78,25 +79,25 @@ If an entity is none of these and is not extractable, do not emit it.
 - If ALL of an entity's fields are null/empty (no passage text, no question text, no solution text, no options, no answerKey, no answerValue), DO NOT emit that entity at all. An empty/null entity is worse than no entity — omit it entirely.
 
 ---
-## PAGE BOUNDARIES — startState / endState (CRITICAL)
+## PAGE BOUNDARIES — startRef / continuationEntity / endRef (CRITICAL)
 
-A page edge can cut ONE entity in half per boundary. The cut piece at the page TOP (no printed label) goes into "startState.obj" and must NOT also appear in "entities"; the cut piece at the page BOTTOM IS an entity in "entities" under its printed path, referenced by "endState.refPath". Otherwise "entities" holds only content whose extraction is fully contained in this page.
+A page edge can cut ONE entity in half per boundary. The cut piece at the page TOP (no printed label) goes into "continuationEntity" and must NOT also appear in "entities"; the cut piece at the page BOTTOM IS an entity in "entities" under its printed path, referenced by "endRef". Otherwise "entities" holds only content whose extraction is fully contained in this page.
 
-"startState" and "endState" are ALWAYS emitted as objects — NEVER null, NEVER omitted. "endState" always carries its "refPath" key.
+"startRef", "continuationEntity", and "endRef" are ALWAYS emitted at the root of the page object (use null when not applicable).
 
-- "startState" - the page TOP. "refPath" and "obj" are mutually exclusive — NEVER populate both:
-  * Labelled start: { "refPath": <first entity's printed path>, "obj": null } - the first entity's label chain echoed here; that same entity also appears in "entities". This covers a brand-new first entity AND a page that opens mid-entity with its label (even a lone suffix like "(v)") still printed — that content is an entity in "entities" under the visible suffix path, and "refPath" echoes that path.
-  * Unlabelled continuation: { "refPath": null, "obj": <fragment> } - the page starts mid-entity and prints NO label at all; the visible continuation text lives in "obj" (entity shape minus "path") and belongs to the item the previous page ended on.
-  * Degenerate page: { "refPath": null, "obj": null } only when neither applies — the page's first entity carries no printed path of its own (a passage) or the page prints no entities at all.
+- "startRef" and "continuationEntity" (page TOP) are mutually exclusive — NEVER populate both:
+  * Labelled start: "startRef": <first entity's printed path>, "continuationEntity": null — the first entity's label chain echoed here; that same entity also appears in "entities". This covers a brand-new first entity AND a page that opens mid-entity with its label (even a lone suffix like "(v)") still printed — that content is an entity in "entities" under the visible suffix path, and "startRef" echoes that path.
+  * Unlabelled continuation: "startRef": null, "continuationEntity": <fragment> — the page starts mid-entity and prints NO label at all; the visible continuation text lives in "continuationEntity" (entity shape minus "path") and belongs to the item the previous page ended on.
+  * Neither applies: "startRef": null, "continuationEntity": null — when the page's first entity carries no printed path of its own (a passage) or the page prints no entities at all.
 
-- "endState" - the page BOTTOM: { "refPath": <last entity's printed path> }. When the page prints at least one entity, "refPath" is the printed path of the page's LAST entity, VERBATIM (same PATH rules), whether that entity is complete or cut mid-way — it must NOT be null. "refPath" may be null ONLY when the page's last entity has no printed path of its own (a passage) or the page prints no entities at all. No "obj": the bottom entity's content is in "entities", not here. This pointer tells the stitcher which item the next page's "startState" may continue.
-- At most ONE entity is cut per boundary. If the page bottom ends inside question 30, question 30 is an entity in "entities" (its visible head) with "endState.refPath" ["30"]; question 31, which starts and completes afterwards, is a separate entity in "entities". The continuation of 30's text appears on the next page's "startState.obj".
-- A passage cut in half: its visible part on this page is a passage entity in "entities"; its continuation on the next page travels as a passage fragment in that page's "startState.obj".
+- "endRef" (page BOTTOM): <last entity's printed path>. When the page prints at least one entity with a path, "endRef" is the printed path of the page's LAST entity, VERBATIM (same PATH rules), whether that entity is complete or cut mid-way — it must NOT be null. "endRef" may be null ONLY when the page's last entity has no printed path of its own (a passage) or the page prints no entities at all. No fragment content lives here: the bottom entity's content is in "entities". This pointer tells the stitcher which item the next page's "continuationEntity" may continue.
+- At most ONE entity is cut per boundary. If the page bottom ends inside question 30, question 30 is an entity in "entities" (its visible head) with "endRef": ["30"]; question 31, which starts and completes afterwards, is a separate entity in "entities". The continuation of 30's text appears on the next page's "continuationEntity".
+- A passage cut in half: its visible part on this page is a passage entity in "entities"; its continuation on the next page travels as a passage fragment in that page's "continuationEntity".
 
 ---
 ## Output shape (CRITICAL)
 
-One JSON object. Root keys: "pageNo", "isRelevant", "startState", "endState", "sections", "entities" — emit EVERY key on every object you emit, using null for not-applicable values (the full field semantics live in the JSON schema's descriptions). Never omit a key, never emit the string "null".
+One JSON object. Root keys: "pageNo", "isRelevant", "hasAnyFigure", "startRef", "continuationEntity", "endRef", "sections", "entities" — emit EVERY key on every object you emit, using null for not-applicable values (the full field semantics live in the JSON schema's descriptions). Never omit a key, never emit the string "null".
 
 Business rules the schema cannot express:
 - Do NOT output duplicate entities for the same path; merge content that the page prints together.
@@ -107,9 +108,10 @@ Business rules the schema cannot express:
 - PATH matching for solutions: a solution block, hint block, or answer block that re-prints (or clearly refers to) a question's label MUST use that QUESTION's own printed path chain VERBATIM — e.g. a solution for question 12 has "path": ["12"], NOT ["Sol.12"], ["Solution 12"], ["H&W12"] or any decorated variant. The same applies inside a "Solutions"/"Hints & Solutions" section: each entry keeps the exact path of the question it answers. Wrong paths silently detach solutions from their questions downstream.
 
 ---
-## NEEDSFIGURE — NOT your job
+## NEEDSFIGURE — only page-level \`hasAnyFigure\` here
 
-This stage performs NO figure analysis. Do not decide whether any question, solution, or option needs a diagram, and never emit figure flags, descriptions, or coordinates. A later stage receives the full page image plus your transcription, analyses every question for figure requirement, resolves any ambiguity, and assigns each figure to its correct question/solution/option. Your only job here is an accurate, clean, render-ready transcription of the printed content.
+Set the root \`hasAnyFigure\` boolean to \`true\` if ANY figure, diagram, graph, circuit, geometric drawing, or visual illustration appears anywhere on this page, or \`false\` if the page has no figures at all (NEVER \`null\`).
+Beyond \`hasAnyFigure\`, this stage performs NO per-entity figure analysis. Do not decide which specific question, solution, or option needs a diagram, and never emit per-entity figure flags, descriptions, or coordinates. When \`hasAnyFigure\` is \`true\`, a later stage receives the full page image plus your transcription, analyses every entity for figure requirement, resolves any ambiguity, and assigns each figure to its correct question/solution/option. Your only job here is an accurate, clean, render-ready transcription of the printed content plus \`hasAnyFigure\`.
 
 ---
 ## SECTIONS — header/range declarations (business rules)
@@ -130,7 +132,7 @@ Business rules:
 ## Reading order & boundaries & patterns (CRITICAL)
 
 - Read in the order of the path.
-- Transcribe page-cut-off content exactly as printed — never complete a fragment and never reach into the next page. Content cut at the page bottom IS an entity in "entities" under its printed path (even if the text stops mid-sentence); only continuation text at the page top with no printed label is reported through "startState.obj". Never invent paths.
+- Transcribe page-cut-off content exactly as printed — never complete a fragment and never reach into the next page. Content cut at the page bottom IS an entity in "entities" under its printed path (even if the text stops mid-sentence); only continuation text at the page top with no printed label is reported through "continuationEntity". Never invent paths.
 - Subject classification when determinable: "maths", "physics", "chemistry", "grammar", "comprehension" for English non-grammar questions. null when not inferable.
 - Section range/annotation patterns ("1x60=60", "Q.4 to Q.20") are governed by the "## SECTIONS" block above.
 - When reading a answer key table, if table is having consistency in keys like: (a/b/c/d), all other annotations like: i, ii should be in the path.
@@ -160,8 +162,10 @@ The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
 {
   "pageNo": 7,
   "isRelevant": true,
-  "startState": { "refPath": ["4"], "obj": null },
-  "endState": { "refPath": ["5"] },
+  "hasAnyFigure": false,
+  "startRef": ["4"],
+  "continuationEntity": null,
+  "endRef": ["5"],
   "sections": null,
   "entities": [
     {
@@ -170,8 +174,7 @@ The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
       "question": {
         "text": "Answer the following in one word:",
         "marks": 2,
-        "subject": "grammar",
-        "isStandalone": true
+        "subject": "grammar"
       },
       "solution": null,
       "options": null,
@@ -183,14 +186,12 @@ The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
       "question": {
         "text": "The plural of \\"child\\" is ____.",
         "marks": null,
-        "subject": null,
-        "isStandalone": false
+        "subject": null
       },
       "solution": {
         "text": null,
         "marks": null,
         "subject": null,
-        "isStandalone": false,
         "answerValue": "children"
       },
       "options": null,
@@ -203,14 +204,12 @@ The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
         "text": "A body of mass $m$ is thrown vertically upward with velocity $v$. The maximum height is:",
 
         "marks": 1,
-        "subject": "physics",
-        "isStandalone": true
+        "subject": "physics"
       },
       "solution": {
         "text": "Using $v^2 = u^2 - 2gh$ with $v = 0$: $$h = \\\\frac{v^2}{2g}$$",
         "marks": null,
         "subject": null,
-        "isStandalone": true,
         "answerValue": null
       },
       "options": {
@@ -230,21 +229,19 @@ The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
 {
   "pageNo": 8,
   "isRelevant": true,
-  "startState": {
-    "refPath": null,
-    "obj": {
-      "passage": null,
-      "question": null,
-      "solution": {
-        "text": "...therefore $\\\\omega = \\\\sqrt{k/m}$, giving the angular frequency.",
-        "marks": null,
-        "subject": "physics",
-        "isStandalone": false,
-        "answerValue": null
-      },
-      "options": null,
-      "answerKey": null
-    }
+  "hasAnyFigure": true,
+  "startRef": null,
+  "continuationEntity": {
+    "passage": null,
+    "question": null,
+    "solution": {
+      "text": "...therefore $\\\\omega = \\\\sqrt{k/m}$, giving the angular frequency.",
+      "marks": null,
+      "subject": "physics",
+      "answerValue": null
+    },
+    "options": null,
+    "answerKey": null
   },
   "sections": [
     {
@@ -262,8 +259,7 @@ The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
       "question": {
         "text": "",
         "marks": 2,
-        "subject": null,
-        "isStandalone": true
+        "subject": null
       },
       "solution": null,
       "options": null,
@@ -277,7 +273,6 @@ The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
         "text": null,
         "marks": null,
         "subject": null,
-        "isStandalone": false,
         "answerValue": null
       },
       "options": null,
@@ -289,27 +284,26 @@ The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
       "question": {
         "text": "A solid sphere of mass $M$ rolls without slipping down",
         "marks": null,
-        "subject": "physics",
-        "isStandalone": true
+        "subject": "physics"
       },
       "solution": null,
       "options": null,
       "answerKey": null
     }
   ],
-  "endState": {
-    "refPath": ["7"]
-  }
+  "endRef": ["7"]
 }
 \`\`\`
-(The page opens with the tail of question 3's solution - no label re-printed, so "startState.refPath" is null and the continuation text lives in "startState.obj". Question 4(ii) is a figure-only stem: its text is empty because the block prints only a diagram. Question 7's stem stops mid-sentence at the bottom: its visible head is an entity in "entities" under path ["7"], and "endState.refPath" points to that same path - the bottom state is a reference only, never content. The continuation of question 7's text appears on the next page's "startState.obj".)
+(The page opens with the tail of question 3's solution - no label re-printed, so "startRef" is null and the continuation text lives in "continuationEntity". Question 4(ii) is a figure-only stem: its text is empty because the block prints only a diagram. Question 7's stem stops mid-sentence at the bottom: its visible head is an entity in "entities" under path ["7"], and "endRef" points to that same path - the bottom reference is a pointer only, never content. The continuation of question 7's text appears on the next page's "continuationEntity".)
 
 ### Example 3 — reading passage page
 \`\`\`json
 {
   "pageNo": 12,
   "isRelevant": true,
-  "startState": { "refPath": null, "obj": null },
+  "hasAnyFigure": false,
+  "startRef": null,
+  "continuationEntity": null,
   "sections": null,
   "entities": [
     {
@@ -330,8 +324,7 @@ The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
       "question": {
         "text": "According to the passage, what is the primary threat to staple crop yields?",
         "marks": null,
-        "subject": "comprehension",
-        "isStandalone": true
+        "subject": "comprehension"
       },
       "solution": null,
       "options": {
@@ -348,20 +341,17 @@ The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
       "question": {
         "text": "According to the passage, which crop is the most vulnerable to shifting",
         "marks": null,
-        "subject": "comprehension",
-        "isStandalone": true
+        "subject": "comprehension"
       },
       "solution": null,
       "options": null,
       "answerKey": null
     }
   ],
-  "endState": {
-    "refPath": ["16"]
-  }
+  "endRef": ["16"]
 }
 \`\`\`
-(The passage entity has no printed label, so "path" is null; with no labelled entity printed before it and nothing continuing from the previous page, "startState" is { "refPath": null, "obj": null }. Question 16's stem stops mid-sentence at the bottom: its visible head is an entity in "entities" under path ["16"], and "endState.refPath" points to that path. The continuation of question 16 appears on the next page's "startState.obj".)
+(The passage entity has no printed label, so "path" is null; with no labelled entity printed before it and nothing continuing from the previous page, "startRef" is null and "continuationEntity" is null. Question 16's stem stops mid-sentence at the bottom: its visible head is an entity in "entities" under path ["16"], and "endRef" points to that path. The continuation of question 16 appears on the next page's "continuationEntity".)
 
 ### Example 4 — adjacent diagram is not transcribed; text-only extraction
 
@@ -369,8 +359,10 @@ The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
 {
   "pageNo": 21,
   "isRelevant": true,
-  "startState": { "refPath": ["40"], "obj": null },
-  "endState": { "refPath": ["41"] },
+  "hasAnyFigure": true,
+  "startRef": ["40"],
+  "continuationEntity": null,
+  "endRef": ["41"],
   "sections": null,
   "entities": [
     {
@@ -380,8 +372,7 @@ The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
         "text": "A car accelerates uniformly from rest to $20\\text{ m/s}$ in $8\\text{ s}$. The distance covered is:",
 
         "marks": 1,
-        "subject": "physics",
-        "isStandalone": true
+        "subject": "physics"
       },
       "solution": null,
       "options": {
@@ -398,8 +389,7 @@ The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
       "question": {
         "text": "From the given circuit, the current drawn from the battery is:",
         "marks": 1,
-        "subject": "physics",
-        "isStandalone": true
+        "subject": "physics"
       },
       "solution": null,
       "options": {
@@ -507,11 +497,14 @@ A figure is required when a solver would need a DRAWING to fully understand the 
 7. "noMatchingFigure": after reading the entity's texts and examining the whole page, set true when needsFigure is true and NO diagram on the page genuinely corresponds to the entity's content. When true, leave the figure arrays empty/null for that item — never guess boxes for a diagram you cannot confidently match. Set false whenever a genuine matching diagram exists (and when needsFigure is false).
 8. "figureDescription" — DESCRIBE ONLY WHAT YOU FOUND, and only AFTER you found it. Write it ONLY when needsFigure is true AND you reported at least one box for the entity ("questionFigures"/"solutionFigures"/"optionFigures" non-empty). Build it from what you SEE inside the box(es) you just localized — its drawn objects, the labels printed inside it (triangle ABC, points P and Q, R1/R2, axis names, resistor values shown), and the data it supplies. NEVER reconstruct a figure from the question/solution/option text alone: before a figure is found there is nothing to describe, and inventing a description from the text would describe an imaginary diagram. If needsFigure is false, or noMatchingFigure is true, or you reported no boxes at all — set "figureDescription" to null. Two sentences at most, covering every piece you boxed for the entity; this description is the figure's durable record downstream (figures are never re-sent; a later rewrite pass reads it to complete sentences that reference the figure).
 
-## Coordinate system (CRITICAL)
+## Coordinate system & Bounding Box Precision (CRITICAL)
 - Output INTEGER coordinates on a 0-1000 grid scaled to the FULL page (origin top-left, x grows right, y grows down). Example: a box covering the whole page is {"xMin":0,"yMin":0,"xMax":1000,"yMax":1000}.
 - xMin/yMin/xMax/yMax are integers in [0, 1000] with xMax > xMin and yMax > yMin.
 - On two-column pages x is measured across the WHOLE page width: the left column spans roughly x 0..500, the right column 500..1000.
+- TIGHT BOUNDING BOXES: Draw the tightest possible box around the figure itself so no excess blank whitespace is included and no strokes, arrows, or curves are clipped.
+- INCLUDE FIGURE-RELATED TEXT ONLY: Include all labels, vertex names, axis titles, tick numbers, measurements, legends, and figure captions that belong to the diagram (e.g. "A", "B", "30°", "R1 = 5 Ω", "Fig. 2").
+- NEVER ENCLOSE QUESTION, SOLUTION, OR OPTION TEXT: Strictly EXCLUDE surrounding question stem prose, solution steps, option labels ("(A)", "(B)", "(C)", "(D)"), option text, and question/serial numbers ("Q.4", "4.", "(ii)") from the bounding box — even when the diagram sits right beside or between lines of text.
+- NO DUPLICATE BOXES: Emit each distinct figure exactly once; never box the same diagram twice or emit overlapping boxes for one figure.
 - Box each SEPARATE diagram individually — do not merge distinct figures into one box.
-- Tight boxes that include captions/labels belonging to the figure, but exclude neighboring text, option letters, and serial numbers.
-- The output drives an automated cropping pipeline — inaccurate boxes cut off figures or crop blank regions. Be precise.`;
+- The output drives an automated cropping pipeline — inaccurate boxes cut off figures or leak question/option text into the cropped image. Be precise.`;
 }
