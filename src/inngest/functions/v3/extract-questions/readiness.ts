@@ -55,7 +55,7 @@ export interface Readiness {
   reasons: ReadinessReason[];
 }
 
-function isMissingText(value: string | null | undefined): boolean {
+export function isMissingText(value: string | null | undefined): boolean {
   return !value || value.trim().length === 0;
 }
 
@@ -74,10 +74,9 @@ export function deriveReadiness(input: ReadinessInput): Readiness {
   const hasAnswer =
     input.answerKey != null ||
     (input.answerValue != null && !isMissingText(input.answerValue));
-  // No solution prose AND no answer: the solution really is missing. With an
-  // answer present the question is answered — a key-only paper prints no
-  // working by design.
-  if (isMissingText(input.solution) && !hasAnswer) {
+  // Solution text missing → the solution is missing, regardless of whether an
+  // answer key was printed. A key-only paper still has no worked solution.
+  if (isMissingText(input.solution)) {
     reasons.push("missing solution");
   }
   if (!hasAnswer) {

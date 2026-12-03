@@ -121,72 +121,137 @@ export function extendPath(
 }
 
 /**
+ * Strips the printer's decoration from a label while PRESERVING CASE. Case is
+ * meaningful for nesting: papers commonly print an outer part in upper roman
+ * ("VI") and its inner part in lower roman ("ii"), so folding case before
+ * comparing kinds erases the only signal that says which level a label belongs
+ * to. `pathKey` still folds case for identity.
+ */
+function normalizePrintedLabel(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^[\(\[\{]+/, "")
+    .replace(/[\)\]\}\.:,]+\s*$/, "")
+    .trim()
+    .replace(/^(?:question|ques|q)\b[\.\:\s]*/i, "")
+    .trim();
+}
+
+/**
+ * Nesting depth of a label kind. Arabic serials sit at the top; roman/alpha
+ * parts nest below them, and a lower-case part nests below its upper-case
+ * sibling ("VI" -> "ii"). Used only to decide whether a label printed without
+ * its ancestors is a CHILD of the open chain (never to renumber anything).
+ */
+const LABEL_KIND_DEPTH: Record<LabelKind, number> = {
+  arabic: 0,
+  upperRoman: 1,
+  lowerRoman: 2,
+  upperAlpha: 3,
+  lowerAlpha: 4,
+  other: Number.POSITIVE_INFINITY,
+};
+
+function isSubLabelKind(kind: LabelKind): boolean {
+  return (
+    kind === "upperRoman" ||
+    kind === "lowerRoman" ||
+    kind === "upperAlpha" ||
+    kind === "lowerAlpha"
+  );
+}
+
+/**
  * Inherit resolution for a page that prints only the tail of a label chain
  * (visibleSuffix only printed on the page). Returns the fully-extended path, or null when no
  * confident interpretation exists.
  *
  * Hypotheses, in order:
- *  1. SIBLING/CONTINUATION — the suffix advances the deepest visible level
- *     of the base. `("4","i")` then a page printing "(ii)" -> ["4","ii"].
- *     The resulting last two segments must keep their sequence sane
- *     (same kind, increasing value, i.e. ii > i) — otherwise rejected.
- *  2. COMPLETE RE-PRINT — the suffix is itself a full path beginning a new
+ *  1. COMPLETE RE-PRINT — the suffix is itself a full path beginning a new
  *     top-level item ("5" printed after ["4","ii"]) — accepted only when
- *     the top-level label plainly advances (same kind, increasing value).
- *  3. DEEPER SUFFIX — k>=2 printed segments are the deepest k levels under
+ *     the top-level label plainly advances (same raw kind, increasing value).
+ *  2. SIBLING — the single printed segment advances a level of the base.
+ *     The DEEPEST matching level is tried first ("(ii)" after ["4","i"] ->
+ *     ["4","ii"]), then shallower ancestors ("(VII)" after ["28","VI","ii"]
+ *     pops back to ["28","VII"]). Raw kinds are compared so upper/lower case
+ *     encodes nesting.
+ *  3. CHILD — a single roman/alpha label printed under a shallower kind is a
+ *     sub-part of the open chain: ["28"] + "(II)" -> ["28","II"]. This is the
+ *     common "serial printed with its first sub-part" page ("28. (I) ...").
+ *  4. DEEPER SUFFIX — k>=2 printed segments are the deepest k levels under
  *     the base's trimmed ancestor chain.
  */
 export function inheritPath(
   base: string[] | null | undefined,
   visibleSuffix: string[] | null | undefined,
 ): string[] | null {
-  const baseSegments = segmentsFromKey(pathKey(base));
+  const baseSegments = (base ?? [])
+    .map(normalizePrintedLabel)
+    .filter(Boolean);
   const suffixSegments = (visibleSuffix ?? [])
-    .map(canonicalizeSegment)
+    .map(normalizePrintedLabel)
     .filter(Boolean);
   if (suffixSegments.length === 0 || baseSegments.length === 0) return null;
 
   const suffixKind = labelKind(suffixSegments[0]);
+  const suffixValue = labelValue(suffixSegments[0]);
 
-  // Hypothesis 2: suffix is a complete path that starts a NEW item.
-  if (
-    suffixSegments.length <= baseSegments.length &&
-    labelKind(baseSegments[0]) === suffixKind
-  ) {
+  // Hypothesis 1: suffix is a complete path that starts a NEW item.
+  if (suffixSegments.length <= baseSegments.length) {
+    const topKind = labelKind(baseSegments[0]);
     const baseValue = labelValue(baseSegments[0]);
-    const suffixValue = labelValue(suffixSegments[0]);
-    if (baseValue !== null && suffixValue !== null && suffixValue > baseValue) {
+    if (
+      topKind === suffixKind &&
+      baseValue !== null &&
+      suffixValue !== null &&
+      suffixValue > baseValue
+    ) {
       return suffixSegments;
     }
   }
 
   if (suffixSegments.length === 1) {
-    // Hypothesis 1: single printed segment = sibling of base's last label.
-    const baseLast = baseSegments[baseSegments.length - 1];
-    if (labelKind(baseLast) === suffixKind) {
-      const baseValue = labelValue(baseLast);
-      const suffixValue = labelValue(suffixSegments[0]);
-      if (
-        baseValue !== null &&
-        suffixValue !== null &&
-        suffixValue > baseValue
-      ) {
-        return [...baseSegments.slice(0, -1), suffixSegments[0]];
+    // Hypothesis 2: single printed segment = sibling of an ancestor level.
+    // Deepest first, then walk up: a paper that prints "(VII)" after
+    // "(VI)(ii)" means VII is a sibling of VI, not of ii.
+    for (let depth = baseSegments.length - 1; depth >= 0; depth--) {
+      const baseKind = labelKind(baseSegments[depth]);
+      if (baseKind !== suffixKind) continue;
+      const baseValue = labelValue(baseSegments[depth]);
+      if (baseValue === null || suffixValue === null) continue;
+      if (suffixValue > baseValue) {
+        return [...baseSegments.slice(0, depth), suffixSegments[0]];
       }
-      // Same label re-printed (or regressed) — the label looks re-printed
-      // in full; if it equals the base's last segment treat as continuation
+      // Same label re-printed at the deepest level: treat as continuation
       // WITH the base unchanged.
-      if (baseValue !== null && suffixValue === baseValue) {
+      if (suffixValue === baseValue && depth === baseSegments.length - 1) {
         return [...baseSegments];
       }
+    }
+
+    // Hypothesis 3: a deeper label kind under the open chain. Only roman/
+    // alpha sub-labels qualify: an arabic serial is a top-level advance (or a
+    // regression we must reject), never a child.
+    const lastKind = labelKind(baseSegments[baseSegments.length - 1]);
+    if (
+      isSubLabelKind(suffixKind) &&
+      LABEL_KIND_DEPTH[suffixKind] > LABEL_KIND_DEPTH[lastKind]
+    ) {
+      return [...baseSegments, suffixSegments[0]];
     }
     return null;
   }
 
-  // Hypothesis 3: deeper suffix — trimmed ancestor chain + suffix.
-  const ancestors = baseSegments.slice(0, baseSegments.length - suffixSegments.length + 1);
+  // Hypothesis 4: deeper suffix — trimmed ancestor chain + suffix.
+  const ancestors = baseSegments.slice(
+    0,
+    baseSegments.length - suffixSegments.length + 1,
+  );
   if (ancestors.length === 0) return null;
-  if (suffixSegments.some((segment) => ancestors.includes(segment))) return null;
+  const ancestorKeys = new Set(ancestors.map(canonicalizeSegment));
+  if (suffixSegments.some((segment) => ancestorKeys.has(canonicalizeSegment(segment)))) {
+    return null;
+  }
   return [...ancestors, ...suffixSegments];
 }
 

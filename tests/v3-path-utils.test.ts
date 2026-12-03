@@ -78,6 +78,30 @@ describe("v3 path-utils: incomplete path inheritance", () => {
     expect(inheritPath(["4", "i"], ["ii", "b"])).toEqual(["4", "ii", "b"]);
   });
 
+  it("attaches a roman sub-part printed under an arabic serial", () => {
+    // "28. (I) ..." then the next page prints only "(II)".
+    expect(inheritPath(["28"], ["II"])).toEqual(["28", "II"]);
+    expect(inheritPath(["28", "I"], ["II"])).toEqual(["28", "II"]);
+  });
+
+  it("pops back to a shallower sibling level", () => {
+    // "28(VI)(ii)" followed by "(VII)": VII is a sibling of VI, not of ii.
+    expect(inheritPath(["28", "VI", "ii"], ["VII"])).toEqual(["28", "VII"]);
+    expect(inheritPath(["28", "VI", "ii"], ["VIII"])).toEqual(["28", "VIII"]);
+    // The deepest level still wins when the kind matches there.
+    expect(inheritPath(["28", "VI", "ii"], ["iii"])).toEqual([
+      "28",
+      "VI",
+      "iii",
+    ]);
+  });
+
+  it("preserves printed case so nesting levels stay distinguishable", () => {
+    expect(inheritPath(["28", "VI"], ["ii"])).toEqual(["28", "VI", "ii"]);
+    expect(labelKind("VI")).toBe("upperRoman");
+    expect(labelKind("ii")).toBe("lowerRoman");
+  });
+
   it("rejects unconfident inheritance", () => {
     // Value regression at top level (section restart ambiguity).
     expect(inheritPath(["12"], ["4"])).toBeNull();

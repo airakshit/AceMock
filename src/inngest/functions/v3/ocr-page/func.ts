@@ -55,7 +55,11 @@ export const PAGE_OCR_EVENT = "v3/page/ocr";
 // v8: page boundary contract is `top.cutoff` / `top.firstLabelPath` /
 //     `bottom.lastLabelPath` / `bottom.lastPieceCutOff` (startState/endState
 //     removed), and the top continuation is the page's first entity.
-export const OCR_FN_VERSION = 9;
+// v9: page-boundary contract finalised.
+// v10: PATH rules keep a sub-part marker printed on the serial's own line
+//      ("28. (I) ..." -> ["28","I"]) and forbid inferring an unprinted answer
+//      key. Both change stage-1 output, so older page caches are invalid.
+export const OCR_FN_VERSION = 10;
 
 export const ocrPage = inngest.createFunction(
   {

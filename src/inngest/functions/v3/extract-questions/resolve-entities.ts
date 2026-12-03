@@ -78,6 +78,7 @@ import {
   deriveFigureFailureReason,
   deriveReadiness,
   deriveTextFailureReason,
+  isMissingText,
   type ReadinessReason,
 } from "./readiness";
 
@@ -637,6 +638,23 @@ export function resolveEntities(input: BuildInput): StitchResult {
       const clusterId =
         clusterIdOverride ??
         `${page.fileId}#d${domain.seq}::${sectionLabel}::${pathKey_}`;
+
+      // A page prints only the visible tail of a chain; stage 2 keyed that
+      // page's crops by the tail too. Record the tail -> full-path rebind so
+      // the crops follow the question after inheritance (e.g. ["ii"] on a
+      // page that prints "28(VI)(ii)" -> ["28","vi","ii"]).
+      if (derived && entity.path?.length) {
+        const printedKey = pathKey(entity.path);
+        if (printedKey !== pathKey_) {
+          figureRebinds.push({
+            syntheticKey: printedKey,
+            fileId: page.fileId,
+            pageNo: page.pageNo,
+            targetPathKey: pathKey_,
+            domainId: domain.seq,
+          });
+        }
+      }
 
       blocks.push({
         seq: seq++,
@@ -1492,7 +1510,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
       solution: joinedSolution,
       answerKey: item.answerKey ?? null,
       answerValue:
-        item.solutionAnswerValue !== undefined
+        item.solutionAnswerValue != null
           ? String(item.solutionAnswerValue)
           : null,
     });
@@ -1550,7 +1568,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
         deriveTextFailureReason(finalIssues.has("incomplete_text")),
       ),
       answerValue:
-        item.solutionAnswerValue !== undefined
+        item.solutionAnswerValue != null
           ? String(item.solutionAnswerValue)
           : null,
       needsReview,
@@ -1573,24 +1591,56 @@ export function resolveEntities(input: BuildInput): StitchResult {
   for (const row of answerRows) {
     const match = matchAnswerRow(row, questions);
     if (match) {
-      if (row.answerKey !== undefined) match.correctOption = row.answerKey;
+      if (row.answerKey !== undefined) {
+        const nextKey = String(row.answerKey).trim().toUpperCase();
+        const existingKey = match.correctOption?.trim().toUpperCase() ?? null;
+        if (!existingKey) {
+          match.correctOption = nextKey;
+        } else if (existingKey !== nextKey) {
+          // Never let a later/ambiguous row silently overwrite a key that is
+          // already known. Keep the first key and surface the conflict.
+          const conflict = `answer-key-conflict: kept ${match.correctOption}, ignored ${nextKey}`;
+          warnings.push(`${match.label}: ${conflict}`);
+          match.needsReview = true;
+          match.reviewReasons = [...(match.reviewReasons ?? []), conflict];
+        }
+      }
       if (row.answerValue !== undefined) {
-        match.answerValue = String(row.answerValue);
+        const nextValue = String(row.answerValue);
+        const existingValue = match.answerValue?.trim() ?? "";
+        if (!existingValue) {
+          match.answerValue = nextValue;
+        } else if (existingValue !== nextValue.trim()) {
+          const conflict = `answer-value-conflict: kept ${match.answerValue}, ignored ${nextValue}`;
+          warnings.push(`${match.label}: ${conflict}`);
+          match.needsReview = true;
+          match.reviewReasons = [...(match.reviewReasons ?? []), conflict];
+        }
       }
       const state = readinessStates.get(match);
       if (state) {
         if (row.answerKey !== undefined) state.hadAnswerKey = true;
-        // The row just answered this question. A key-only paper prints no
-        // working BY DESIGN, so "missing solution" is no longer a gap once the
-        // answer is known (see deriveReadiness).
+
+        // Carry forward readiness reasons that answer-row matching cannot
+        // change (missing question / missing option).
         const reasons: ReadinessReason[] = state.reasons.filter(
-          (r) => r !== "missing answer key" && r !== "missing solution",
+          (r) => r === "missing question" || r === "missing option",
         );
-        const hasAnswerValue =
-          match.answerValue != null && match.answerValue.trim().length > 0;
-        if (!state.hadAnswerKey && !hasAnswerValue) {
+
+        // Recalculate answer/solution gaps from the current (possibly amended)
+        // state. Solution text missing → missing solution, regardless of
+        // whether an answer key was printed. A key-only paper still has no
+        // worked solution.
+        const hasAnswer =
+          match.correctOption != null ||
+          (match.answerValue != null && !isMissingText(match.answerValue));
+        if (isMissingText(match.solution)) {
+          reasons.push("missing solution");
+        }
+        if (!hasAnswer) {
           reasons.push("missing answer key");
         }
+
         state.reasons = reasons;
         match.isReady = reasons.length === 0;
         // Keep the persisted not_ready_reason array in lock-step with the
@@ -1626,6 +1676,16 @@ export function resolveEntities(input: BuildInput): StitchResult {
   if (input.figures) {
     if (figureRebinds.length > 0) {
       for (const rebind of figureRebinds) {
+        // Never steal a crop that another surviving item still owns under the
+        // raw printed key (e.g. a real top-level "ii" next to an inherited
+        // "28(VI)(ii)"). Only re-key when the raw key is otherwise unused.
+        const rawKeyOwnedByAnotherItem = items.some(
+          (item) =>
+            item.fileId === rebind.fileId &&
+            item.pathKey === rebind.syntheticKey &&
+            item.pathKey !== rebind.targetPathKey,
+        );
+        if (rawKeyOwnedByAnotherItem) continue;
         for (const fig of input.figures) {
           if (
             fig.pathKey === rebind.syntheticKey &&
@@ -1821,7 +1881,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
               text: joinText(item.solutionText),
               figures: item.solutionFigures,
               answerValue:
-                item.solutionAnswerValue !== undefined
+                item.solutionAnswerValue != null
                   ? String(item.solutionAnswerValue)
                   : undefined,
             }

@@ -92,6 +92,11 @@ const ANSWER_KEY_SUFFIX = /^[a-d]$/i;
 /**
  * Path key with a trailing answer-key letter removed, or null when the key
  * does not end in one. `pathKey` is the canonical JSON array form.
+ *
+ * Only a TWO-segment `<serial><letter>` path is eligible. A deeper path
+ * ("28","vii","a") is a real sub-part chain whose last segment happens to be a
+ * letter; stripping it would silently retarget the answer onto the wrong
+ * question. This matches `toAnswerKeyCandidate` in ocr-page/page-kind.
  */
 export function stripAnswerKeySuffix(pathKey: string): string | null {
   let segments: unknown;
@@ -100,8 +105,9 @@ export function stripAnswerKeySuffix(pathKey: string): string | null {
   } catch {
     return null;
   }
-  if (!Array.isArray(segments) || segments.length < 2) return null;
-  const last = segments[segments.length - 1];
+  if (!Array.isArray(segments) || segments.length !== 2) return null;
+  const [serial, last] = segments;
+  if (typeof serial !== "string" || !/^\d+$/.test(serial.trim())) return null;
   if (typeof last !== "string" || !ANSWER_KEY_SUFFIX.test(last)) return null;
   return JSON.stringify(segments.slice(0, -1));
 }
@@ -114,8 +120,9 @@ export function answerKeyFromPathSuffix(pathKey: string): string | null {
   } catch {
     return null;
   }
-  if (!Array.isArray(segments) || segments.length < 2) return null;
-  const last = segments[segments.length - 1];
+  if (!Array.isArray(segments) || segments.length !== 2) return null;
+  const [serial, last] = segments;
+  if (typeof serial !== "string" || !/^\d+$/.test(serial.trim())) return null;
   if (typeof last !== "string" || !ANSWER_KEY_SUFFIX.test(last)) return null;
   return last.toUpperCase();
 }

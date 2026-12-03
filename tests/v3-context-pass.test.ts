@@ -36,6 +36,7 @@ function verdict(
   return {
     id,
     requiresParentFigure: false,
+    figurePathKey: null,
     figureNotes: null,
     textStatus: "not_applicable",
     resolvedText: null,
@@ -91,6 +92,159 @@ describe("v3 context pass: parent figure dependency", () => {
     expect(q.issues).toEqual(["missing_figure"]);
     expect(q.figureNotFound).toBe(true);
     expect(q.inheritedFigurePathKey).toBeUndefined();
+  });
+});
+
+describe("v3 context pass: parent figure candidates", () => {
+  const siblingBox = { xMin: 0.1, yMin: 0.2, xMax: 0.3, yMax: 0.4 };
+  const otherBox = { xMin: 0.5, yMin: 0.6, xMax: 0.7, yMax: 0.8 };
+
+  it("inherits from the first sub-part when the parent stem was merged into it", () => {
+    const sibling = question({
+      path: ["28", "vi", "i"],
+      label: "28(VI)(i)",
+      pathKey: '["28","vi","i"]',
+      recordKey: 'd0|A|["28","vi","i"]',
+      questionFigures: [siblingBox],
+      figureDescriptions: ["A resistor network with nodes A to F."],
+    });
+    const child = question({
+      path: ["28", "vi", "ii"],
+      label: "28(VI)(ii)",
+      pathKey: '["28","vi","ii"]',
+      recordKey: 'd0|A|["28","vi","ii"]',
+      question: "Across AD is",
+      issues: ["missing_figure"],
+    });
+
+    applyContextPass(
+      [sibling, child],
+      [verdict(child.recordKey!, { requiresParentFigure: true })],
+    );
+
+    expect(child.questionFigures).toEqual([siblingBox]);
+    expect(child.inheritedFigurePathKey).toBe('["28","vi","i"]');
+    expect(child.issues).toBeUndefined();
+    expect(child.figureNotFound).toBeUndefined();
+    expect(child.figureDescriptions).toEqual([
+      "A resistor network with nodes A to F.",
+    ]);
+  });
+
+  it("uses the model's pathKey only when several candidates exist", () => {
+    const first = question({
+      path: ["28", "vi", "i"],
+      label: "28(VI)(i)",
+      pathKey: '["28","vi","i"]',
+      recordKey: 'd0|A|["28","vi","i"]',
+      questionFigures: [siblingBox],
+      figureDescriptions: ["A circuit with nodes A, B, C."],
+    });
+    const second = question({
+      path: ["28", "vi", "ii"],
+      label: "28(VI)(ii)",
+      pathKey: '["28","vi","ii"]',
+      recordKey: 'd0|A|["28","vi","ii"]',
+      questionFigures: [otherBox],
+      figureDescriptions: ["A circuit with nodes D, E, F."],
+    });
+    const child = question({
+      path: ["28", "vi", "iii"],
+      label: "28(VI)(iii)",
+      pathKey: '["28","vi","iii"]',
+      recordKey: 'd0|A|["28","vi","iii"]',
+      question: "Across AF is",
+      issues: ["missing_figure"],
+    });
+
+    applyContextPass(
+      [first, second, child],
+      [
+        verdict(child.recordKey!, {
+          requiresParentFigure: true,
+          figurePathKey: '["28","vi","ii"]',
+        }),
+      ],
+    );
+
+    expect(child.inheritedFigurePathKey).toBe('["28","vi","ii"]');
+    expect(child.questionFigures).toEqual([otherBox]);
+  });
+
+  it("does not inherit when several candidates exist and the model picks none", () => {
+    const first = question({
+      path: ["28", "vi", "i"],
+      label: "28(VI)(i)",
+      pathKey: '["28","vi","i"]',
+      recordKey: 'd0|A|["28","vi","i"]',
+      questionFigures: [siblingBox],
+      figureDescriptions: ["A circuit with nodes A, B, C."],
+    });
+    const second = question({
+      path: ["28", "vi", "ii"],
+      label: "28(VI)(ii)",
+      pathKey: '["28","vi","ii"]',
+      recordKey: 'd0|A|["28","vi","ii"]',
+      questionFigures: [otherBox],
+      figureDescriptions: ["A circuit with nodes D, E, F."],
+    });
+    const child = question({
+      path: ["28", "vi", "iii"],
+      label: "28(VI)(iii)",
+      pathKey: '["28","vi","iii"]',
+      recordKey: 'd0|A|["28","vi","iii"]',
+      question: "Across AF is",
+      issues: ["missing_figure"],
+    });
+
+    applyContextPass(
+      [first, second, child],
+      [verdict(child.recordKey!, { requiresParentFigure: true })],
+    );
+
+    expect(child.inheritedFigurePathKey).toBeUndefined();
+    expect(child.issues).toEqual(["missing_figure"]);
+    expect(child.figureNotFound).toBe(true);
+  });
+
+  it("never trusts a pathKey that is not a candidate", () => {
+    const first = question({
+      path: ["28", "vi", "i"],
+      label: "28(VI)(i)",
+      pathKey: '["28","vi","i"]',
+      recordKey: 'd0|A|["28","vi","i"]',
+      questionFigures: [siblingBox],
+      figureDescriptions: ["A circuit with nodes A, B, C."],
+    });
+    const second = question({
+      path: ["28", "vi", "ii"],
+      label: "28(VI)(ii)",
+      pathKey: '["28","vi","ii"]',
+      recordKey: 'd0|A|["28","vi","ii"]',
+      questionFigures: [otherBox],
+      figureDescriptions: ["A circuit with nodes D, E, F."],
+    });
+    const child = question({
+      path: ["28", "vi", "iii"],
+      label: "28(VI)(iii)",
+      pathKey: '["28","vi","iii"]',
+      recordKey: 'd0|A|["28","vi","iii"]',
+      question: "Across AF is",
+      issues: ["missing_figure"],
+    });
+
+    applyContextPass(
+      [first, second, child],
+      [
+        verdict(child.recordKey!, {
+          requiresParentFigure: true,
+          figurePathKey: '["99"]',
+        }),
+      ],
+    );
+
+    expect(child.inheritedFigurePathKey).toBeUndefined();
+    expect(child.issues).toEqual(["missing_figure"]);
   });
 });
 
@@ -166,6 +320,14 @@ describe("v3 context pass: prompt", () => {
           question: "In the given circuit, answer the following:",
           figureDescriptions: ["A circuit with a 12 V battery and R1"],
         },
+        figureCandidates: [
+          {
+            pathKey: '["4"]',
+            label: "4",
+            role: "parent",
+            figureDescriptions: ["A circuit with a 12 V battery and R1"],
+          },
+        ],
         neighbors: [
           {
             role: "previous",
@@ -181,6 +343,8 @@ describe("v3 context pass: prompt", () => {
     expect(prompt).toContain("A circuit with a 12 V battery and R1");
     expect(prompt).toContain('"missing_figure"');
     expect(prompt).toContain("requiresParentFigure");
+    expect(prompt).toContain("figurePathKey");
+    expect(prompt).toContain('pathKey: "[\\"4\\"]"');
     expect(prompt).toContain("resolvedText");
     expect(prompt).toContain("unresolved");
   });

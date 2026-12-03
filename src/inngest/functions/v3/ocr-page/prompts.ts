@@ -53,6 +53,10 @@ PATH RULES:
    its printed path (even if the text stops mid-sentence); "bottom.lastLabelPath" then points to that path and "bottom.lastPieceCutOff" is true. Do not guess paths.
 5. Two different entities on one page must not end up with the same full path. If the page restarts numbering under a new section, rely on the sections field to disambiguate — paths stay relative to the printed labels.
 6. A directive/stem line belongs to the PARENT entity ("4. Answer the following:" is the entity with path ["4"] and text "Answer the following:"); each sub-question is its own entity with path ["4","i"], ["4","ii"], ...
+7. A serial and a sub-part marker printed on the SAME line are BOTH path labels, even when the sub-part is the only one on the page and no separate parent stem is printed:
+   - "28. (I) The equivalent resistance from fig." -> path ["28","I"], text "The equivalent resistance from fig."
+   NEVER collapse "28. (I)" to ["28"], and never leave "(I)" inside the text.
+8. Copy every printed sub-part marker, including one whose siblings are on other pages: "(II)" printed under question 28 is path ["II"] (the visible suffix). Never invent an ancestor label that is not printed; the stitcher reconstructs it.
 
 ---
 ## PAGE KIND (page level — decide this FIRST)
@@ -86,6 +90,7 @@ RULES:
 4. Every solution entry repeats the path of the QUESTION it answers — same labels, same segments. A solution for question 12 is ["12"], never ["Sol.12"], ["Solution 12"], ["H&W12"], ["Q12"], or ["12","a"] when "a" is its answer.
 5. Strip decorative prefixes and suffixes ("Sol.", "Solution", "H&W", "Ans.", "Q.", ":") everywhere: only the printed numbering survives in the path.
 6. A letter that is part of the question's own numbering (its sub-parts) always stays in the path, on both the question paper and the solutions paper, so the two still line up.
+7. NEVER infer or pattern-fill an answer key that is not printed. If a sub-part's answer cell is blank (e.g. "(vi)(i) ,(ii)" with no letter after either part), emit no answerKey/answerValue for that entry — never copy a sibling's letter or guess.
 
 ---
 

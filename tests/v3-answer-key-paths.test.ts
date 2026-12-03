@@ -6,6 +6,10 @@ import {
   planAnswerKeyPathRenames,
   renamePagePaths,
 } from "../src/inngest/functions/v3/ocr-page/page-kind";
+import {
+  answerKeyFromPathSuffix,
+  stripAnswerKeySuffix,
+} from "../src/inngest/functions/v3/stitch/pairing";
 import type { OcrPageResult } from "../src/inngest/functions/v3/ocr-page/types";
 import type { StructuredPageParseResult } from "../src/inngest/functions/v3/ocr-page/super-schema";
 
@@ -237,5 +241,21 @@ describe("answer-key path normalization: 1(a), 2(b), 4(a)", () => {
     expect(renamed.boundary.bottom.lastLabelPath).toEqual(["7"]);
     expect(renamed.sections?.[0].startPath).toEqual(["7"]);
     expect(renamed.sections?.[0].endPath).toEqual(["7"]);
+  });
+});
+
+describe("answer-key path suffix fallback", () => {
+  it("strips only a two-segment <serial><letter> path", () => {
+    expect(stripAnswerKeySuffix('["21","a"]')).toBe('["21"]');
+    expect(answerKeyFromPathSuffix('["21","a"]')).toBe("A");
+
+    // A deeper sub-part chain ending in a letter is NOT an answer key. The
+    // Q28 key prints "(vii)a" after "(vii)c"; stripping it would retarget A
+    // onto 28(VII) and overwrite the correct C.
+    expect(stripAnswerKeySuffix('["28","vii","a"]')).toBeNull();
+    expect(answerKeyFromPathSuffix('["28","vii","a"]')).toBeNull();
+
+    // The serial itself must be arabic.
+    expect(stripAnswerKeySuffix('["iv","a"]')).toBeNull();
   });
 });

@@ -38,6 +38,7 @@ import {
 import { resolveUnresolvedEntities } from "./resolver";
 import {
   applyContextPass,
+  collectParentFigureCandidates,
   reviewQuestionContext,
   type ContextPassEntry,
   type ContextPassOutcome,
@@ -58,6 +59,14 @@ export interface ExtractDocumentQuestionEventData {
   userId: string;
   documentId: string;
 }
+
+/**
+ * Document-level step-cache version for this workflow. Bumped whenever the
+ * stitcher/resolver/context output changes: a re-run must never reuse a
+ * resolver or context verdict computed for a different OCR result. Page-level
+ * caches are versioned separately by OCR_FN_VERSION.
+ */
+const EXTRACT_QUESTIONS_FN_VERSION = 5;
 
 export const EXTRACT_QUESTIONS_EVENT = "v3/documents/extract" as const;
 
@@ -96,7 +105,7 @@ export const extractQuestions = inngest.createFunction(
     const log = createOcrLogger({
       documentId,
       userId,
-      fnVersion: 3,
+      fnVersion: EXTRACT_QUESTIONS_FN_VERSION,
       stage: "extract-questions",
     });
 
@@ -270,10 +279,11 @@ export const extractQuestions = inngest.createFunction(
     for (const row of extractionStepRows) {
       // Page-level stage outputs are only reusable at the CURRENT OCR
       // function version (a schema/prompt bump invalidates them); document-
-      // level steps of this workflow stay on version 3.
+      // level steps are versioned separately by EXTRACT_QUESTIONS_FN_VERSION
+      // so a stitcher/resolver change also invalidates its cached verdicts.
       if (row.pageId) {
         if (row.fnVersion !== OCR_FN_VERSION) continue;
-      } else if (row.fnVersion !== 3) {
+      } else if (row.fnVersion !== EXTRACT_QUESTIONS_FN_VERSION) {
         continue;
       }
       if (row.pageId) {
@@ -470,7 +480,7 @@ export const extractQuestions = inngest.createFunction(
         await documentRepository.commands.upsertExtractionStep(db, {
           documentId,
           stepName: EXTRACT_QUESTIONS_STEP_NAMES.STITCH_PROBE,
-          fnVersion: 3,
+          fnVersion: EXTRACT_QUESTIONS_FN_VERSION,
           stepInput: { pageCount: profiles.length, files },
           stepOutput: {
             probe,
@@ -546,7 +556,7 @@ export const extractQuestions = inngest.createFunction(
           await documentRepository.commands.upsertExtractionStep(db, {
             documentId,
             stepName: EXTRACT_QUESTIONS_STEP_NAMES.MERGE_QUESTIONS,
-            fnVersion: 3,
+            fnVersion: EXTRACT_QUESTIONS_FN_VERSION,
             stepInput: { pageCount: allOcrResults.length },
             stepOutput: {
               questionsCount: result.questions.length,
@@ -639,7 +649,7 @@ export const extractQuestions = inngest.createFunction(
                 await documentRepository.commands.upsertExtractionStep(db, {
                   documentId,
                   stepName: EXTRACT_QUESTIONS_STEP_NAMES.RESOLVER_PASS,
-                  fnVersion: 3,
+                  fnVersion: EXTRACT_QUESTIONS_FN_VERSION,
                   stepInput: {
                     unresolvedCount: stitchResult.unresolved.length,
                   },
@@ -718,6 +728,10 @@ export const extractQuestions = inngest.createFunction(
               figureDescriptions: question.parentContext.figureDescriptions,
             }
           : undefined,
+        figureCandidates: collectParentFigureCandidates(
+          question,
+          resolvedQuestions,
+        ),
         neighbors: [previous, next]
           .filter((neighbor): neighbor is ResolvedQuestion => Boolean(neighbor))
           .map((neighbor) => ({
@@ -752,7 +766,7 @@ export const extractQuestions = inngest.createFunction(
                 await documentRepository.commands.upsertExtractionStep(db, {
                   documentId,
                   stepName: EXTRACT_QUESTIONS_STEP_NAMES.CONTEXT_PASS,
-                  fnVersion: 3,
+                  fnVersion: EXTRACT_QUESTIONS_FN_VERSION,
                   stepInput: { entriesReviewed: contextEntries.length },
                   stepOutput: res as unknown as Record<string, unknown>,
                 });
@@ -845,18 +859,30 @@ export const extractQuestions = inngest.createFunction(
       }
     }
 
+    // Count unique questions that have figures, not map entries. A question
+    // can occupy up to two map slots (its recordKey plus a pathKey alias so a
+    // child can reuse its parent's crops), so figurePaths.size overcounts.
+    // Each question that receives a figure — including one that inherits a
+    // shared figure from a parent/sibling — counts once.
+    let questionsWithFigures = 0;
+    for (const q of resolvedQuestions) {
+      const primaryKey =
+        q.recordKey ?? figureKey(scopeOf(q.fileId), q.pathKey);
+      if (figurePaths.has(primaryKey)) questionsWithFigures += 1;
+    }
+
     await step.run("record-map-figures-step", async () => {
       try {
         await documentRepository.commands.upsertExtractionStep(db, {
           documentId,
           stepName: EXTRACT_QUESTIONS_STEP_NAMES.MAP_FIGURES,
-          fnVersion: 3,
+          fnVersion: EXTRACT_QUESTIONS_FN_VERSION,
           stepInput: {
             totalFigures: allExtractedFigures.length,
             totalQuestions: resolvedQuestions.length,
           },
           stepOutput: {
-            questionsWithFigures: figurePaths.size,
+            questionsWithFigures,
           },
         });
       } catch (err) {

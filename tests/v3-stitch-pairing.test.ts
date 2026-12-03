@@ -207,15 +207,16 @@ describe("stitch pairing: question paper <-> solutions paper", () => {
     expect(
       result.warnings.filter((warning) => warning.includes("matched no question")),
     ).toHaveLength(0);
-    // A key-only solutions paper prints no working BY DESIGN: the answered
-    // multiple-choice question is complete, not a row with a missing solution.
+    // A key-only solutions paper prints no working: the answered
+    // multiple-choice question still reports missing solution since the
+    // solution text itself is absent.
     expect(result.questions.every((question) => Boolean(question.solution))).toBe(
       false,
     );
-    expect(result.questions.every((question) => question.isReady)).toBe(true);
+    expect(result.questions.every((question) => question.isReady)).toBe(false);
     expect(
       result.questions.flatMap((question) => question.failureReasons ?? []),
-    ).not.toContain("missing solution");
+    ).toContain("missing solution");
   });
 
   it("drops a solution whose path is missing from the question paper", () => {
