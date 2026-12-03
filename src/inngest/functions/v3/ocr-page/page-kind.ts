@@ -18,8 +18,9 @@
  * `answerKey`.
  *
  * GUARDS (all required, so a genuine sub-question is never demoted):
- *  1. The page must be `solutions` / `answer_key` (or `mixed` with at least
- *     two candidate serials — a lone entry on a mixed page stays untouched).
+ *  1. The page must contain `solutions` or `answer_key` in its pageKind
+ *     (a questions+solutions page with at least two candidate serials — a
+ *     lone entry on such a page stays untouched).
  *  2. The entity must carry solution content and print no options.
  *  3. The path must be exactly [serial, letter], with an arabic serial and a
  *     single a-d letter.
@@ -32,7 +33,8 @@
  *
  * Everything here is pure: same pages in, same renames out.
  */
-import type { PageKind } from "./partial-schemas";
+import type { PageKind, PageKindList } from "./partial-schemas";
+export type { PageKindList };
 import { pathKey } from "./path-utils";
 import type { StructuredPageParseResult, SuperEntity } from "./super-schema";
 
@@ -51,25 +53,28 @@ const ANSWER_KEY_LETTER = /^[a-d]$/i;
 const ARABIC_SERIAL = /^\d+$/;
 
 /** Pages whose content is answers, not questions. */
-export function isSolutionsPageKind(kind?: PageKind | null): boolean {
-  return kind === "solutions" || kind === "answer_key";
+export function isSolutionsPageKind(kind?: PageKindList | null): boolean {
+  return kind?.some((k) => k === "solutions" || k === "answer_key") ?? false;
 }
 
 /** Pages where a trailing letter may be an answer key rather than a label. */
 export function pageKindAllowsAnswerKeySuffixes(
-  kind?: PageKind | null,
+  kind?: PageKindList | null,
 ): boolean {
-  return isSolutionsPageKind(kind) || kind === "mixed";
+  return isSolutionsPageKind(kind);
 }
 
 /**
  * Derives the page kind from the page's content. Used when the model omitted
  * `pageKind` (older cached pages, non-compliant output) so the normalization
  * still sees the page's real shape instead of a null.
+ *
+ * Returns an ARRAY: a page printing both questions and solutions is
+ * ["questions","solutions"] (replacing the old "mixed").
  */
 export function inferPageKind(
   entities: readonly PageKindEntity[],
-): PageKind {
+): PageKind[] {
   let withQuestion = 0;
   let withSolution = 0;
   let answerRowsOnly = 0;
@@ -89,12 +94,16 @@ export function inferPageKind(
     if (!hasQuestion && !hasSolution && hasAnswer) answerRowsOnly += 1;
   }
 
-  if (contentEntities === 0) return "other";
-  if (withQuestion > 0 && withSolution > 0) return "mixed";
-  if (withQuestion > 0) return "questions";
-  if (withSolution > 0) return "solutions";
-  if (answerRowsOnly > 0) return "answer_key";
-  return "other";
+  const kinds: PageKind[] = [];
+  if (contentEntities === 0) {
+    kinds.push("other");
+    return kinds;
+  }
+  if (withQuestion > 0) kinds.push("questions");
+  if (withSolution > 0) kinds.push("solutions");
+  if (answerRowsOnly > 0 && kinds.length === 0) kinds.push("answer_key");
+  if (kinds.length === 0) kinds.push("other");
+  return kinds;
 }
 
 interface AnswerKeyCandidate {
@@ -139,7 +148,7 @@ function toAnswerKeyCandidate(
 export interface AnswerKeyPage {
   fileId: string;
   pageNo: number;
-  pageKind?: PageKind | null;
+  pageKind?: PageKindList | null;
   entities: readonly SuperEntity[];
 }
 
@@ -207,10 +216,11 @@ export function planAnswerKeyPathRenames(
 
     if (pageCandidates.length === 0) continue;
 
-    // Guard 1b: a single candidate on a "mixed" page may be a lone
-    // sub-question printed with its own solution — require document-pattern
-    // evidence before reading it as an answer key.
-    if (kind === "mixed") {
+    // Guard 1b: a page that prints BOTH questions and solutions (old "mixed")
+    // may have a lone lettered entry that is really a sub-question with its
+    // own worked answer — require document-pattern evidence (2+ serials)
+    // before reading it as an answer key.
+    if (kind.includes("questions") && kind.includes("solutions")) {
       const serials = new Set(pageCandidates.map((entry) => entry.parentKey));
       if (serials.size < 2) {
         plan.kept += pageCandidates.length;

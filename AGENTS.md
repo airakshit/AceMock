@@ -39,6 +39,14 @@ Q28 sub-parts now stitch correctly, answer keys bind, figures follow inherited p
 **Map-figures metric — `func.ts`**
 - `questionsWithFigures` now counts unique questions with figures, not map entries. Each question can occupy up to two map slots (recordKey + pathKey alias), so `figurePaths.size` overcounted (6 questions → 12 entries). Now each question counts once; a shared/inherited figure counts once per receiving question.
 
+**Stage 1 pageKind — array type (`partial-schemas.ts`, `super-schema.ts`, `page-kind.ts`, `prompts.ts`, `utils.ts`)**
+- `pageKind` is now `PageKind[]` (array) instead of a single string, because one page can print several layouts (e.g. `["questions","solutions"]` for a page with both stems and worked answers).
+- Removed `"mixed"` and `"front_matter"` values. Kept `"questions"`, `"solutions"`, `"answer_key"`, `"other"`.
+- `inferPageKind()` now returns `PageKind[]`: questions+solutions → `["questions","solutions"]`, empty → `["other"]`, etc.
+- `isSolutionsPageKind()` / `pageKindAllowsAnswerKeySuffixes()` check array membership.
+- The old `"mixed"` guard in `planAnswerKeyPathRenames` is now `kind.includes("questions") && kind.includes("solutions")`.
+- Prompt PAGE KIND section updated: array semantics, removed "mixed"/"front_matter", all examples updated to array form.
+
 ### Tests
 
 - `tests/v3-subpart-stitching.test.ts`: full Q28 regression fixture (reconstruction, answer rows, malformed `(vii)a` protection, figure re-keying/mapping, answer-key conflicts).
@@ -79,11 +87,17 @@ A real re-OCR is still required for page 2: the `(I)` label was lost in cached s
 - `src/inngest/functions/v3/ocr-page/path-utils.ts`
 - `src/inngest/functions/v3/ocr-page/prompts.ts`
 - `src/inngest/functions/v3/ocr-page/func.ts`
+- `src/inngest/functions/v3/ocr-page/partial-schemas.ts`
+- `src/inngest/functions/v3/ocr-page/super-schema.ts`
+- `src/inngest/functions/v3/ocr-page/page-kind.ts`
+- `src/inngest/functions/v3/ocr-page/utils.ts`
 - `src/inngest/functions/v3/stitch/pairing.ts`
 - `src/inngest/functions/v3/extract-questions/resolve-entities.ts`
 - `src/inngest/functions/v3/extract-questions/context-pass.ts`
 - `src/inngest/functions/v3/extract-questions/func.ts`
+- `src/inngest/functions/v3/extract-questions/readiness.ts`
 - `tests/v3-subpart-stitching.test.ts`
 - `tests/v3-path-utils.test.ts`
 - `tests/v3-answer-key-paths.test.ts`
 - `tests/v3-context-pass.test.ts`
+- `tests/v3-readiness.test.ts`

@@ -5,6 +5,7 @@ import {
   inferPageKind,
   planAnswerKeyPathRenames,
   renamePagePaths,
+  type PageKindList,
 } from "../src/inngest/functions/v3/ocr-page/page-kind";
 import {
   answerKeyFromPathSuffix,
@@ -20,7 +21,7 @@ const BOUNDARY = {
 
 function page(
   fileId: string,
-  pageKind: string,
+  pageKind: PageKindList,
   entities: unknown[],
   pageNo = 1,
 ): OcrPageResult {
@@ -72,21 +73,23 @@ const SOLUTION_NAME = "PEA_Engineering_Weekly_Mock_Test_Hints_&_Solution_9th.pdf
 
 describe("page kind inference", () => {
   it("classifies question, solution, answer-row and empty pages", () => {
-    expect(inferPageKind([questionEntity(1)])).toBe("questions");
-    expect(inferPageKind([solutionEntry(["1"])])).toBe("mixed");
+    expect(inferPageKind([questionEntity(1)])).toEqual(["questions"]);
+    expect(
+      inferPageKind([solutionEntry(["1"])]),
+    ).toEqual(["questions","solutions"]);
     expect(
       inferPageKind([
         { path: ["1"], solution: { text: "worked" }, issues: [] },
         { path: ["2"], solution: { text: "worked" }, issues: [] },
       ]),
-    ).toBe("solutions");
+    ).toEqual(["solutions"]);
     expect(
       inferPageKind([
         { path: ["3"], answerKey: "B", issues: [] },
         { path: ["4"], answerKey: "C", issues: [] },
       ]),
-    ).toBe("answer_key");
-    expect(inferPageKind([])).toBe("other");
+    ).toEqual(["answer_key"]);
+    expect(inferPageKind([])).toEqual(["other"]);
   });
 });
 
@@ -96,8 +99,8 @@ describe("answer-key path normalization: 1(a), 2(b), 4(a)", () => {
     const s = "s-file";
     const result = mergeOcrResults(
       [
-        page(q, "questions", [1, 2, 3, 4].map(questionEntity)),
-        page(s, "solutions", [
+        page(q, ["questions"], [1, 2, 3, 4].map(questionEntity)),
+        page(s, ["solutions"], [
           solutionEntry(["1", "a"]),
           solutionEntry(["2", "b"]),
           solutionEntry(["4", "a"]),
@@ -126,7 +129,7 @@ describe("answer-key path normalization: 1(a), 2(b), 4(a)", () => {
     const s = "s-file";
     const result = mergeOcrResults(
       [
-        page(q, "questions", [
+        page(q, ["questions"], [
           {
             path: ["1", "a"],
             question: { text: "Part a of question one.", figures: [] },
@@ -140,7 +143,7 @@ describe("answer-key path normalization: 1(a), 2(b), 4(a)", () => {
             issues: [],
           },
         ]),
-        page(s, "solutions", [
+        page(s, ["solutions"], [
           solutionEntry(["1", "a"]),
           solutionEntry(["1", "b"]),
         ]),
@@ -170,7 +173,7 @@ describe("answer-key path normalization: 1(a), 2(b), 4(a)", () => {
       {
         fileId: "q-file",
         pageNo: 1,
-        pageKind: "questions",
+        pageKind: ["questions"],
         entities: [solutionEntry(["1", "a"]) as never],
       },
     ]);
@@ -183,7 +186,7 @@ describe("answer-key path normalization: 1(a), 2(b), 4(a)", () => {
       {
         fileId: "f",
         pageNo: 1,
-        pageKind: "mixed",
+        pageKind: ["questions","solutions"],
         entities: [solutionEntry(["1", "a"]) as never],
       },
     ]);
@@ -194,7 +197,7 @@ describe("answer-key path normalization: 1(a), 2(b), 4(a)", () => {
       {
         fileId: "f",
         pageNo: 1,
-        pageKind: "mixed",
+        pageKind: ["questions","solutions"],
         entities: [
           solutionEntry(["1", "a"]),
           solutionEntry(["2", "c"]),
@@ -209,7 +212,7 @@ describe("answer-key path normalization: 1(a), 2(b), 4(a)", () => {
   it("moves the page boundary and section ranges with the demoted entity", () => {
     const parsed = {
       pageNo: 1,
-      pageKind: "solutions",
+      pageKind: ["solutions"],
       isRelevant: true,
       boundary: {
         top: { cutoff: true, firstLabelPath: ["7", "c"] },
@@ -229,7 +232,7 @@ describe("answer-key path normalization: 1(a), 2(b), 4(a)", () => {
       {
         fileId: "s-file",
         pageNo: 1,
-        pageKind: "solutions",
+        pageKind: ["solutions"],
         entities: parsed.entities,
       },
     ]);

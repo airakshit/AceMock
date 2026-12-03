@@ -191,13 +191,15 @@ export const superPageSchema = z.object({
   pageNo: z.number().optional(),
   isRelevant: z.boolean(),
   /**
-   * Page classification emitted by stage 1 and carried through the merge:
-   * `questions` | `solutions` | `answer_key` | `mixed` | `front_matter` |
-   * `other`. The answer-key path normalization (./page-kind) reads it to tell
-   * a solutions entry's answer-key letter ("21(a)" -> 21 + key A) from a real
+   * Page classification emitted by stage 1 and carried through the merge.
+   * Array because one page can print several layouts: e.g. ["questions",
+   * "solutions"] for a page that prints both stems and worked answers.
+   * Values: "questions" | "solutions" | "answer_key" | "other".
+   * The answer-key path normalization (./page-kind) reads it to tell a
+   * solutions entry's answer-key letter ("21(a)" -> 21 + key A) from a real
    * sub-question label ("21(a) ... 21(b)" -> ["21","a"] / ["21","b"]).
    */
-  pageKind: z.enum(PAGE_KINDS).optional(),
+  pageKind: z.array(z.enum(PAGE_KINDS)).optional(),
   /** Page shape at its top edge and bottom edge. */
   boundary: superPageBoundarySchema,
   sections: z.array(superPageSectionsSchema).optional(),

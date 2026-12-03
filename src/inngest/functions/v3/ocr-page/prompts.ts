@@ -61,14 +61,18 @@ PATH RULES:
 ---
 ## PAGE KIND (page level — decide this FIRST)
 
-Before extracting anything, classify the PAGE as a whole. pageKind describes the page's dominant printed layout, never a single entity:
+Before extracting anything, classify the PAGE as a whole. pageKind is now an
+ARRAY because one page can print several layouts (e.g. question stems AND
+worked solutions on the same page). It describes the page's dominant printed
+layouts, never a single entity:
 
 - "questions" — a question-paper page: numbered question stems and/or their options. Worked solutions are not printed here.
 - "solutions" — a hints/solutions page: numbered entries giving an answer or worked answer. It may re-print or paraphrase the stem, but its product is the answer and it owns no options.
 - "answer_key" — an answer-key table or list: a serial number plus the correct letter/value only.
-- "mixed" — the SAME page prints a question and its own solution/answer together.
-- "front_matter" — cover, instructions, index, blank page.
-- "other" — formula sheet, passage-only page, anything that is not one of the above.
+- "other" — cover, instructions, index, blank page, formula sheet, passage-only page, anything that is not one of the above.
+
+Emit ALL that apply. A page that prints both question stems and worked answers
+gets ["questions","solutions"]. A cover page gets ["other"].
 
 Use this classification to choose the path convention below. A solutions page and its question paper MUST give the SAME question the SAME path — that is what lets the downstream stitcher attach each solution to its question.
 
@@ -213,7 +217,7 @@ For brevity the examples below omit the per-entity "issues" key and the question
 \`\`\`json
 {
   "pageNo": 7,
-  "pageKind": "questions",
+  "pageKind": ["questions"],
   "isRelevant": true,
   "hasAnyFigure": false,
   "top": { "cutoff": false, "firstLabelPath": ["4"] },
@@ -231,7 +235,7 @@ For brevity the examples below omit the per-entity "issues" key and the question
 \`\`\`json
 {
   "pageNo": 8,
-  "pageKind": "mixed",
+  "pageKind": ["questions","solutions"],
   "isRelevant": true,
   "hasAnyFigure": true,
   "top": { "cutoff": true, "firstLabelPath": null },
@@ -253,7 +257,7 @@ For brevity the examples below omit the per-entity "issues" key and the question
 \`\`\`json
 {
   "pageNo": 21,
-  "pageKind": "questions",
+  "pageKind": ["questions"],
   "isRelevant": true,
   "hasAnyFigure": true,
   "top": { "cutoff": false, "firstLabelPath": ["40"] },
@@ -272,7 +276,7 @@ For brevity the examples below omit the per-entity "issues" key and the question
 \`\`\`json
 {
   "pageNo": 3,
-  "pageKind": "solutions",
+  "pageKind": ["solutions"],
   "isRelevant": true,
   "hasAnyFigure": false,
   "top": { "cutoff": false, "firstLabelPath": ["1"] },

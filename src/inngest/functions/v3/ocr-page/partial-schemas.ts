@@ -42,9 +42,11 @@ export const optionsSchemaPreprocessCb = (value: unknown) => {
 
 /**
  * PAGE KIND — the page-level classification the model emits before it extracts
- * entities: "questions" | "solutions" | "answer_key" | "mixed" |
- * "front_matter" | "other". It describes the PAGE's dominant printed layout,
- * never a single entity.
+ * entities. It is now an ARRAY because a single page can mix printed layouts
+ * (e.g. a page that prints both question stems and worked solutions).
+ * Allowed values: "questions" | "solutions" | "answer_key" | "other".
+ * "mixed" and "front_matter" are removed — a questions+solutions page is
+ * ["questions","solutions"] and a cover/instructions page is ["other"].
  *
  * It exists because solutions papers print `<serial><answerKey><working>`:
  * "1(a) 2(b) 4(a)" are answer keys, while "1(a) 1(b) 1(c)" are sub-question
@@ -56,20 +58,36 @@ export const PAGE_KINDS = [
   "questions",
   "solutions",
   "answer_key",
-  "mixed",
-  "front_matter",
   "other",
 ] as const;
 
 export type PageKind = (typeof PAGE_KINDS)[number];
+export type PageKindList = readonly PageKind[];
 
 /** Free-text tolerant: case/punctuation folded, absent or garbage -> absent. */
-const pageKindSchema = z.preprocess((value) => {
-  if (value == null || typeof value !== "string") return undefined;
+const pageKindSchema = z.preprocess((value: unknown) => {
+  if (value == null) return undefined;
+  if (Array.isArray(value)) {
+    // Normalize each entry; drop empties/garbage; dedupe preserving order.
+    const seen = new Set<string>();
+    const cleaned: PageKind[] = [];
+    for (const entry of value) {
+      if (typeof entry !== "string") continue;
+      const normalized = entry.trim().toLowerCase().replace(/[\s-]+/g, "_");
+      if (normalized === "" || normalized === "null") continue;
+      if (PAGE_KINDS.includes(normalized as PageKind) && !seen.has(normalized)) {
+        seen.add(normalized);
+        cleaned.push(normalized as PageKind);
+      }
+    }
+    return cleaned.length > 0 ? cleaned : undefined;
+  }
+  if (typeof value !== "string") return undefined;
   const normalized = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
   if (normalized === "" || normalized === "null") return undefined;
-  return normalized;
-}, z.enum(PAGE_KINDS).optional());
+  if (PAGE_KINDS.includes(normalized as PageKind)) return [normalized as PageKind];
+  return undefined;
+}, z.array(z.enum(PAGE_KINDS)).optional());
 
 /** Canonical subject values, exactly as the model must emit them. */
 const subjectEnum = z.enum([
@@ -730,10 +748,13 @@ const partialOCRRawJsonSchema = {
       additionalProperties: false,
     },
     pageKind: {
-      type: ["string", "null"],
-      enum: [...PAGE_KINDS, "null"],
+      type: ["array", "null"],
+      items: {
+        type: "string",
+        enum: [...PAGE_KINDS, "null"],
+      },
       description:
-        'The PAGE classification, decided BEFORE extracting anything. "questions": a question-paper page (stems/options, no worked solutions). "solutions": a hints/solutions page — numbered worked answers; it may re-print the stem but owns no options. "answer_key": a table/list of serials plus the correct letter or value only. "mixed": the same page prints a question and its answer together. "front_matter": cover, instructions, index, blank. "other": formula sheet, passage-only, anything else. It never describes one entity.',
+        'The PAGE classification, decided BEFORE extracting anything, as an ARRAY because one page can print several layouts. "questions": question stems/options (no worked solutions). "solutions": worked answers — may re-print the stem but owns no options. "answer_key": serials plus correct letter/value only. "other": formula sheet, passage-only, cover, instructions, anything else. Never describes one entity. At least one value required when present.',
     },
     sections: {
       type: ["array", "null"],
