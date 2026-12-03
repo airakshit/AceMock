@@ -40,6 +40,37 @@ export const optionsSchemaPreprocessCb = (value: unknown) => {
   return normalized;
 };
 
+/**
+ * PAGE KIND — the page-level classification the model emits before it extracts
+ * entities: "questions" | "solutions" | "answer_key" | "mixed" |
+ * "front_matter" | "other". It describes the PAGE's dominant printed layout,
+ * never a single entity.
+ *
+ * It exists because solutions papers print `<serial><answerKey><working>`:
+ * "1(a) 2(b) 4(a)" are answer keys, while "1(a) 1(b) 1(c)" are sub-question
+ * labels. Deciding that per page — and normalizing the paths deterministically
+ * afterwards (./page-kind) — is what keeps a solution's path identical to the
+ * path of the question it answers.
+ */
+export const PAGE_KINDS = [
+  "questions",
+  "solutions",
+  "answer_key",
+  "mixed",
+  "front_matter",
+  "other",
+] as const;
+
+export type PageKind = (typeof PAGE_KINDS)[number];
+
+/** Free-text tolerant: case/punctuation folded, absent or garbage -> absent. */
+const pageKindSchema = z.preprocess((value) => {
+  if (value == null || typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (normalized === "" || normalized === "null") return undefined;
+  return normalized;
+}, z.enum(PAGE_KINDS).optional());
+
 /** Canonical subject values, exactly as the model must emit them. */
 const subjectEnum = z.enum([
   "maths",
@@ -283,35 +314,42 @@ const refPathSchema = z.preprocess(
   z.array(z.string()).nullish().transform((value) => value ?? null),
 );
 
-/** Content-less fragment (all fields null/absent — model noise) → null. */
-const fragmentOrNull = fragmentSchema
-  .nullish()
-  .transform((value) =>
-    value &&
-    !!(
-      value.passage ||
-      value.question ||
-      value.solution ||
-      value.options ||
-      value.answerKey !== undefined
-    )
-      ? value
-      : null,
-  );
+/**
+ * PAGE-TOP boundary. `cutoff` = the page opens mid-content; when it does, the
+ * continuation content is the page's FIRST entity in `entities` (under its
+ * printed label when one is repeated, otherwise with no path). `firstLabelPath`
+ * is the label printed at the top, or null when none is printed.
+ */
+export const pageTopSchema = z.object({
+  cutoff: booleanSchema.nullish().transform((value) => value ?? false),
+  firstLabelPath: refPathSchema,
+});
+
+/**
+ * PAGE-BOTTOM boundary. `lastLabelPath` = printed path of the last entity;
+ * `lastPieceCutOff` = the page stops mid-entity and the next page continues it.
+ */
+export const pageBottomSchema = z.object({
+  lastLabelPath: refPathSchema,
+  lastPieceCutOff: booleanSchema.nullish().transform((value) => value ?? false),
+});
 
 export const pageSchema = z
   .object({
     // page no printed on the page.
     pageNo: numberSchema,
     isRelevant: booleanSchema,
+    pageKind: pageKindSchema,
     /** True if any diagram, figure, graph, or visual illustration is present on the page (never null). */
     hasAnyFigure: booleanSchema,
-    /** Printed path of the page's FIRST entity (null when continuationEntity is set or none). */
-    startRef: refPathSchema,
-    /** Page-TOP continuation entity without path (null when none). */
-    continuationEntity: fragmentOrNull,
-    /** Printed path of the page's LAST entity (null when none). */
-    endRef: refPathSchema,
+    /** Page TOP edge: does it continue content, and what label is printed? */
+    top: pageTopSchema
+      .nullish()
+      .transform((value) => value ?? { cutoff: false, firstLabelPath: null }),
+    /** Page BOTTOM edge: last printed path, and whether it is cut. */
+    bottom: pageBottomSchema.nullish().transform(
+      (value) => value ?? { lastLabelPath: null, lastPieceCutOff: false },
+    ),
     sections: z
       .array(pageSectionsSchema)
       .nullish()
@@ -339,10 +377,7 @@ export const pageSchema = z
         ),
       ),
   })
-  .strict()
-  .transform((page) =>
-    page.continuationEntity ? { ...page, startRef: null } : page,
-  );
+  .strict();
 
 // ---------------------------------------------------------------------------
 // STAGE 2 — bounding boxes keyed by path
@@ -592,7 +627,7 @@ const entityJsonSchema = {
       type: ["array", "null"],
       items: { type: "string" },
       description:
-        'Printed label chain of the entity, VERBATIM (e.g. ["4","ii"]). NEVER inferred. Null ONLY for a passage entity (passages have no printed label) — every question/solution/answer-row entity carries its printed path.',
+        'Printed label chain of the entity, VERBATIM (e.g. ["4","ii"]). NEVER inferred. Null ONLY for a passage entity, or for the page\'s FIRST entity when it is an unlabelled continuation of the previous page — every other question/solution/answer-row entity carries its printed path.',
     },
     ...fragmentJsonSchema.properties,
   },
@@ -658,22 +693,47 @@ const partialOCRRawJsonSchema = {
       description:
         "ALWAYS a real boolean (true or false, NEVER null). True if ANY figure, diagram, graph, circuit, geometric drawing, or visual illustration is present anywhere on this page; false if the page contains text/equations only.",
     },
-    startRef: {
-      type: ["array", "null"],
-      items: { type: "string" },
-      description:
-        "Printed path of the page's FIRST entity, VERBATIM — set ONLY when the page starts fresh with a labelled entity. Null when continuationEntity is populated or when the page has no labelled first entity.",
+    top: {
+      type: "object",
+      properties: {
+        cutoff: {
+          type: "boolean",
+          description:
+            "True when this page OPENS mid-content: the top of the page continues something from the previous page. False when the page starts cleanly (a fresh entity, a section header, or a header/cover). The continuation's content still goes in `entities` (as the FIRST entity), never anywhere else.",
+        },
+        firstLabelPath: {
+          type: ["array", "null"],
+          items: { type: "string" },
+          description:
+            'Printed label chain visible at the page TOP, VERBATIM (e.g. ["4"]). When cutoff is true and the printer repeated the entity label, echo it here and put it on that first entity\'s "path" too. Null when no label is printed at the top (unlabelled continuation) or the page has no labelled content.',
+        },
+      },
+      required: ["cutoff", "firstLabelPath"],
+      additionalProperties: false,
     },
-    continuationEntity: {
-      ...fragmentJsonSchema,
-      description:
-        "Page-TOP continuation entity WITHOUT a printed path (null when none). Populate ONLY when the page opens mid-entity with no printed label at the top; must NOT appear in entities, and startRef must be null.",
+    bottom: {
+      type: "object",
+      properties: {
+        lastLabelPath: {
+          type: ["array", "null"],
+          items: { type: "string" },
+          description:
+            "Printed path of the page's LAST entity, VERBATIM (same PATH rules as entities). Null only when that entity has no printed path of its own (a passage) or the page prints no entities.",
+        },
+        lastPieceCutOff: {
+          type: "boolean",
+          description:
+            "True when the page stops MID-ENTITY: the last piece is cut off and continues on the next page. That cut entity is the LAST entry in `entities`, under its printed path when it has one. False when the page's last entity is complete.",
+        },
+      },
+      required: ["lastLabelPath", "lastPieceCutOff"],
+      additionalProperties: false,
     },
-    endRef: {
-      type: ["array", "null"],
-      items: { type: "string" },
+    pageKind: {
+      type: ["string", "null"],
+      enum: [...PAGE_KINDS, "null"],
       description:
-        "Printed path of the page's LAST entity, VERBATIM (same PATH rules as entities). Null only when the page's last entity has no printed path of its own (a passage) or the page has no entities. No fragment content lives here — the bottom entity's content is in `entities` under its path.",
+        'The PAGE classification, decided BEFORE extracting anything. "questions": a question-paper page (stems/options, no worked solutions). "solutions": a hints/solutions page — numbered worked answers; it may re-print the stem but owns no options. "answer_key": a table/list of serials plus the correct letter or value only. "mixed": the same page prints a question and its answer together. "front_matter": cover, instructions, index, blank. "other": formula sheet, passage-only, anything else. It never describes one entity.',
     },
     sections: {
       type: ["array", "null"],
@@ -685,16 +745,16 @@ const partialOCRRawJsonSchema = {
       type: ["array", "null"],
       items: entityJsonSchema,
       description:
-        "Every question, solution, passage, and answer-row extracted from THIS page. Content-less entities (all fields null) must not be emitted at all. Content cut at the page BOTTOM is an entity here; content cut at the page TOP with no printed label is NOT — it lives in continuationEntity. At most ONE entity is cut per boundary.",
+        "Every question, solution, passage, and answer-row extracted from THIS page, in reading order. Content-less entities (all fields null) must not be emitted at all. Content cut at the page BOTTOM is the LAST entity here (even if its text stops mid-sentence). Content cut at the page TOP is the FIRST entity here: give it its printed path when the label is repeated, otherwise set its \"path\" to null. At most ONE entity is cut per boundary.",
     },
   },
   required: [
     "pageNo",
     "isRelevant",
     "hasAnyFigure",
-    "startRef",
-    "continuationEntity",
-    "endRef",
+    "pageKind",
+    "top",
+    "bottom",
     "sections",
     "entities",
   ],

@@ -143,6 +143,12 @@ export interface StitchResult {
   unresolved: UnresolvedEntity[];
   /** Non-fatal diagnostics from stitching (logged, not thrown). */
   warnings: string[];
+  /**
+   * fileId → figure scope for files that share one printed paper (a solutions
+   * paper and the question paper it annotates). Plain object so it survives
+   * the step boundary; absent/identical means every file is its own scope.
+   */
+  figureScopes?: Record<string, string>;
 }
 
 export type { BoundingBox };

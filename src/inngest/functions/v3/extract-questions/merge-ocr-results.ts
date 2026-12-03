@@ -9,11 +9,20 @@
  * re-binds the crops of PATHLESS boundary fragments (keyed under the
  * synthetic "@start"/"@end" slots) to the paired item's real path — the
  * binding is only known after fragments are merged into their items.
+ *
+ * BEFORE resolving, the pages pass through the answer-key path normalizer
+ * (ocr-page/page-kind): a solutions entry printed as "21(a)" carries its
+ * answer key in the trailing letter, and that letter must not survive as a
+ * path segment — otherwise the solution can never bind to question 21.
  */
 import type { OcrPageResult } from "../ocr-page/types";
 import type { StructuredPageParseResult } from "../ocr-page/super-schema";
-import { EMPTY_PAGE_STATE } from "../ocr-page/super-schema";
 import type { ExtractedFigure } from "../ocr-page/extract-figures";
+import {
+  planAnswerKeyPathRenames,
+  renamePagePaths,
+} from "../ocr-page/page-kind";
+import { pathKey } from "../ocr-page/path-utils";
 import { resolveEntities } from "./resolve-entities";
 import type { StitchResult } from "./types";
 
@@ -27,6 +36,7 @@ import type { StitchResult } from "./types";
 export function mergeOcrResults(
   pages: OcrPageResult[],
   figures?: ExtractedFigure[],
+  files?: Array<{ fileId: string; fileName?: string | null }>,
 ): StitchResult {
   const normalized = pages.map((page) => ({
     pageNo: page.pageNo,
@@ -36,10 +46,56 @@ export function mergeOcrResults(
     status: page.status,
     survivedValidation: page.survivedValidation,
     isRelevant: page.isRelevant,
-    startState: page.startState ?? EMPTY_PAGE_STATE,
-    endState: page.endState ?? EMPTY_PAGE_STATE,
+    boundary: page.boundary,
     parsedData: page.parsedData as StructuredPageParseResult | undefined,
   }));
 
-  return resolveEntities({ pages: normalized, figures });
+  // Answer-key letters are demoted from `path` to `answerKey` here, once for
+  // the whole document, because the decision depends on the numbering pattern
+  // across pages and files (see ocr-page/page-kind).
+  const plan = planAnswerKeyPathRenames(
+    normalized.map((page) => ({
+      fileId: page.fileId,
+      pageNo: page.pageNo,
+      pageKind: page.parsedData?.pageKind,
+      entities: page.parsedData?.entities ?? [],
+    })),
+  );
+
+  const withRenamedPaths =
+    plan.renames.size === 0
+      ? normalized
+      : normalized.map((page) =>
+          page.parsedData
+            ? { ...page, parsedData: renamePagePaths(page.parsedData, plan) }
+            : page,
+        );
+
+  if (plan.demoted > 0) {
+    console.warn(
+      `[v3-stitch] Normalized ${plan.demoted} solution path(s) that carried an answer key as a path segment (e.g. 21(a) -> 21 with key A).`,
+    );
+  }
+
+  // Crops were keyed at extraction time, BEFORE this rename. A solution figure
+  // printed next to "21(a)" must move to path ["21"] with its caption, or it
+  // can never bind to question 21.
+  if (figures && plan.renames.size > 0) {
+    for (const fig of figures) {
+      const renamed = plan.renames.get(fig.pathKey);
+      if (!renamed) continue;
+      fig.pathKey = pathKey(renamed);
+      fig.path = [...renamed];
+    }
+  }
+
+  const result = resolveEntities({
+    pages: withRenamedPaths,
+    figures,
+    files,
+  });
+
+  return plan.warnings.length > 0
+    ? { ...result, warnings: [...plan.warnings, ...result.warnings] }
+    : result;
 }

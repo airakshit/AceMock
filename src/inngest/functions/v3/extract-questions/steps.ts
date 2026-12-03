@@ -1,4 +1,5 @@
 export const EXTRACT_QUESTIONS_STEP_NAMES = {
+  STITCH_PROBE: "stitch-probe",
   MERGE_QUESTIONS: "merge-questions",
   RESOLVER_PASS: "resolver-pass",
   CONTEXT_PASS: "context-pass",
@@ -7,6 +8,11 @@ export const EXTRACT_QUESTIONS_STEP_NAMES = {
 
 export type ExtractQuestionsStepName =
   (typeof EXTRACT_QUESTIONS_STEP_NAMES)[keyof typeof EXTRACT_QUESTIONS_STEP_NAMES];
+
+export interface StitchProbeStepMeta {
+  pageCount: number;
+  tier: number;
+}
 
 export interface MergeQuestionsStepMeta {
   pageCount: number;
@@ -29,6 +35,7 @@ export interface MapFiguresStepMeta {
 }
 
 export type ExtractQuestionsStepMeta =
+  | StitchProbeStepMeta
   | MergeQuestionsStepMeta
   | ResolverPassStepMeta
   | ContextPassStepMeta

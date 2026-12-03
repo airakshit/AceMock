@@ -25,12 +25,16 @@ import {
 } from "../ocr-page";
 import type { ExtractedFigure } from "../ocr-page/types";
 import {
-  EMPTY_PAGE_STATE,
+  EMPTY_PAGE_BOUNDARY,
   type StructuredPageParseResult,
 } from "../ocr-page/super-schema";
 import { GeminiLLMService, GeminiModels } from "@/services/llm/gemini.service";
 import { env } from "@/config/env/server";
-import { mapExtractedFiguresToQuestions } from "./figures";
+import {
+  figureKey,
+  figureScope,
+  mapExtractedFiguresToQuestions,
+} from "./figures";
 import { resolveUnresolvedEntities } from "./resolver";
 import {
   applyContextPass,
@@ -39,6 +43,16 @@ import {
   type ContextPassOutcome,
 } from "./context-pass";
 import { createOcrLogger } from "@/lib/logger";
+import { pageHints } from "../ocr-page/hints";
+import type { PageHints } from "../ocr-page/types";
+import {
+  buildPageProfiles,
+  buildStitchPlan,
+  buildStreamInputs,
+  probeComplexity,
+  toPageProfileInput,
+  toProbePage,
+} from "../stitch";
 
 export interface ExtractDocumentQuestionEventData {
   userId: string;
@@ -302,8 +316,7 @@ export const extractQuestions = inngest.createFunction(
         survivedValidation:
           page.survivedValidation ?? (cachedMerged != null),
         isRelevant: page.isRelevant,
-        startState: cachedMerged?.startState ?? EMPTY_PAGE_STATE,
-        endState: cachedMerged?.endState ?? EMPTY_PAGE_STATE,
+        boundary: cachedMerged?.boundary ?? EMPTY_PAGE_BOUNDARY,
         parsedData: cachedMerged,
         extractedFigures: cachedFigures,
       };
@@ -387,6 +400,108 @@ export const extractQuestions = inngest.createFunction(
       );
     }
 
+    // -----------------------------------------------------------------------
+    // PAGE HINTS + STITCH COMPLEXITY PROBE
+    // Hints independently corroborate the page boundaries (image-only, and
+    // only asked when the OCR boundary is uncertain). The probe then measures
+    // how hard this document is and selects the stitch tier. Both are stored
+    // on the run artifact; neither changes OCR output.
+    // -----------------------------------------------------------------------
+    const hintTargets = allOcrResults.filter((page) => {
+      if (!page.isRelevant) return false;
+      const boundary = page.parsedData?.boundary;
+      if (!boundary) return false;
+      const topUncertain =
+        boundary.top.cutoff && !boundary.top.firstLabelPath?.length;
+      const bottomUncertain =
+        boundary.bottom.lastPieceCutOff &&
+        !boundary.bottom.lastLabelPath?.length;
+      return topUncertain || bottomUncertain;
+    });
+
+    const hintsByPage = new Map<string, PageHints | null>();
+    if (hintTargets.length > 0) {
+      const hintResults = (await Promise.all(
+        hintTargets.map((page) => {
+          const source = allDocPages.find(
+            (item) => item.pageId === page.pageId,
+          );
+          return step.invoke(`page-hints-${page.pageId}`, {
+            function: pageHints,
+            data: {
+              userId,
+              documentId,
+              fileId: page.fileId,
+              pageId: page.pageId,
+              pageNo: page.pageNo,
+              storagePath: source?.storagePath ?? "",
+            },
+          });
+        }),
+      )) as Array<{ hints: PageHints | null }>;
+
+      hintResults.forEach((result, index) => {
+        hintsByPage.set(hintTargets[index].pageId, result?.hints ?? null);
+      });
+    }
+
+    const stitchProbe = await step.run("build-stitch-probe", async () => {
+      const files = docData.files.map((file) => file.fileId);
+      const profiles = buildPageProfiles({
+        files,
+        pages: allOcrResults.map((page) =>
+          toPageProfileInput(page, {
+            hints: hintsByPage.get(page.pageId) ?? null,
+          }),
+        ),
+      });
+      const streams = buildStreamInputs(profiles);
+      const probe = probeComplexity({
+        files,
+        pages: profiles.map(toProbePage),
+      });
+      const issueCandidates = profiles.reduce(
+        (total, profile) => total + profile.issues.length,
+        0,
+      );
+      const plan = buildStitchPlan(probe, { issueCandidates });
+
+      try {
+        await documentRepository.commands.upsertExtractionStep(db, {
+          documentId,
+          stepName: EXTRACT_QUESTIONS_STEP_NAMES.STITCH_PROBE,
+          fnVersion: 3,
+          stepInput: { pageCount: profiles.length, files },
+          stepOutput: {
+            probe,
+            plan,
+            streams: streams.map((stream) => ({
+              streamKey: stream.streamKey,
+              fileId: stream.fileId,
+              pageNos: stream.pages.map((page) => page.pageNo),
+              cutBoundaries: stream.cutBoundaries,
+            })),
+            hints: [...hintsByPage.entries()].map(([pageId, hints]) => ({
+              pageId,
+              hints,
+            })),
+          },
+        });
+      } catch (err) {
+        log.warn("Failed to persist stitch-probe extraction step", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+
+      return { probe, plan };
+    });
+
+    log.info("Stitch complexity measured.", {
+      documentId,
+      tier: stitchProbe.plan.tier,
+      reasons: stitchProbe.plan.reasons,
+    });
+
     // 5. All pages are successful! Ensure status is merging_questions and merge
     await step.run("mark-document-merging-questions", async () => {
       await documentRepository.commands.update(db, {
@@ -409,7 +524,14 @@ export const extractQuestions = inngest.createFunction(
 
     const stitchResult = await step.run("merge-ocr-questions", async () => {
       try {
-        const result = mergeOcrResults(allOcrResults, allExtractedFigures);
+        const result = mergeOcrResults(
+          allOcrResults,
+          allExtractedFigures,
+          docData.files.map((file) => ({
+            fileId: file.fileId,
+            fileName: file.filename,
+          })),
+        );
         if (result.warnings.length > 0) {
           log.warn("Stitching produced warnings during merge.", {
             warnings: result.warnings,
@@ -671,9 +793,17 @@ export const extractQuestions = inngest.createFunction(
     // Phase 2 — Map figures extracted by the ocr-page stage onto resolved
     // questions via the canonical path key (pathless fragment crops were
     // already re-bound during the merge).
+    //
+    // A solutions paper shares its figure scope with the question paper it
+    // annotates: the question row is stored under the QUESTION paper's file
+    // while its diagram is cropped from the SOLUTIONS file.
+    const figureScopes = stitchResult.figureScopes;
+    const scopeOf = (fileId: string) => figureScope(fileId, figureScopes);
+
     const figurePaths = mapExtractedFiguresToQuestions(
       resolvedQuestions,
       allExtractedFigures,
+      figureScopes,
     );
 
     // A question confirmed to depend on its parent's figure owns no crop of
@@ -681,9 +811,14 @@ export const extractQuestions = inngest.createFunction(
     // extracting the same region twice.
     for (const question of resolvedQuestions) {
       if (!question.inheritedFigurePathKey) continue;
-      const key = question.recordKey ?? question.pathKey;
+      const key =
+        question.recordKey ?? figureKey(scopeOf(question.fileId), question.pathKey);
       if (figurePaths.has(key)) continue;
-      const inherited = figurePaths.get(question.inheritedFigurePathKey);
+      // Inheritance stays inside the question's own paper scope: the parent's
+      // path is only unique within that printed paper.
+      const inherited = figurePaths.get(
+        figureKey(scopeOf(question.fileId), question.inheritedFigurePathKey),
+      );
       if (inherited) {
         figurePaths.set(key, {
           ...inherited,
@@ -697,7 +832,7 @@ export const extractQuestions = inngest.createFunction(
         (figure) =>
           figure.pathKey === question.inheritedFigurePathKey &&
           figure.figureType === "question" &&
-          figure.fileId === question.fileId,
+          scopeOf(figure.fileId) === scopeOf(question.fileId),
       );
       if (inheritedFigures.length > 0) {
         figurePaths.set(key, {
@@ -812,8 +947,9 @@ export const extractQuestions = inngest.createFunction(
 
           // Figure storage paths mapped during the figure phase
           const diagrams = !q.pathKey.startsWith("resolved:")
-            ? (figurePaths.get(q.recordKey ?? q.pathKey) ??
-              figurePaths.get(q.pathKey))
+            ? (figurePaths.get(
+              q.recordKey ?? figureKey(scopeOf(q.fileId), q.pathKey),
+            ) ?? figurePaths.get(figureKey(scopeOf(q.fileId), q.pathKey)))
             : undefined;
 
           // No invented text: an empty question stem is persisted as NULL.

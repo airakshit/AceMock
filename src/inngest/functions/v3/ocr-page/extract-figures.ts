@@ -293,16 +293,17 @@ export async function extractFiguresFromPage(
     await extractHolderFigures(entity, entity.path);
   }
 
-  // Page-boundary fragments: only the page-TOP fragment can carry figures -
-  // the bottom state is a pure path reference with no content. A pathless
-  // fragment's boxes were keyed under the synthetic "@start" slot; the
-  // stitcher re-binds them to the paired item's real path after the merge.
-  const startFragment = parsedData.startState?.obj;
-  if (startFragment) {
-    const path = parsedData.startState.refPath?.length
-      ? parsedData.startState.refPath
-      : [START_FRAGMENT_SLOT];
-    await extractHolderFigures(startFragment, path);
+  // The page-TOP continuation is the page's FIRST entity. When the printer did
+  // not repeat its label it has no path, so its crops are keyed under the
+  // synthetic "@start" slot for the stitcher to re-bind after merging. A
+  // labelled continuation is an ordinary entity and was already handled above.
+  const firstEntity = parsedData.entities?.[0];
+  if (
+    parsedData.boundary.top.cutoff &&
+    firstEntity &&
+    (!firstEntity.path || firstEntity.path.length === 0)
+  ) {
+    await extractHolderFigures(firstEntity, [START_FRAGMENT_SLOT]);
   }
 
   return extractedFigures;

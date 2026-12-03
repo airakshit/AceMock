@@ -2,12 +2,18 @@
  * V3 QUESTION READINESS — a single source of truth for the `is_ready` /
  * `not_ready_reason` columns of the questions table.
  *
- * A question row is READY only when every one of its four constituent parts
- * is present: question text (or a question figure), options (for multiple
+ * A question row is READY only when every one of its constituent parts is
+ * present: question text (or a question figure), options (for multiple
  * choice), a solution, and an answer (printed key or worked value).
  * Anything missing is listed in the `not_ready_reason` ARRAY column as
  * machine-readable reason codes, e.g.
  * ["missing solution", "missing answer key"].
+ *
+ * "A solution" is satisfied by a printed ANSWER when the paper prints only a
+ * key: exam solution papers routinely print a compact answer strip
+ * (`48.(c) 49.(d) 50.(a) ...`) with no working, and those questions are
+ * complete — the paper simply gives no working for them. Demanding worked
+ * prose flagged every such row as incomplete.
  *
  * Reason VALUES are canonical in the questions DB schema
  * (`FAILURE_REASONS` / `failureReasonEnum`); this module splits them into
@@ -65,13 +71,16 @@ export function deriveReadiness(input: ReadinessInput): Readiness {
   if (input.hasOptions && input.optionCount === 0) {
     reasons.push("missing option");
   }
-  if (isMissingText(input.solution)) {
+  const hasAnswer =
+    input.answerKey != null ||
+    (input.answerValue != null && !isMissingText(input.answerValue));
+  // No solution prose AND no answer: the solution really is missing. With an
+  // answer present the question is answered — a key-only paper prints no
+  // working by design.
+  if (isMissingText(input.solution) && !hasAnswer) {
     reasons.push("missing solution");
   }
-  if (
-    input.answerKey == null &&
-    (input.answerValue == null || isMissingText(input.answerValue))
-  ) {
+  if (!hasAnswer) {
     reasons.push("missing answer key");
   }
 

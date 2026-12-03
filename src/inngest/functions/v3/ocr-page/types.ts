@@ -1,23 +1,41 @@
 import {
   BoundingBox,
-  EMPTY_PAGE_STATE,
+  EMPTY_PAGE_BOUNDARY,
   StructuredPageParseResult,
 } from "./super-schema";
 import type { ExtractedFigure } from "./extract-figures";
 
 export type { ExtractedFigure } from "./extract-figures";
-export { EMPTY_PAGE_STATE };
+export { EMPTY_PAGE_BOUNDARY };
 
 /**
- * Loosely-typed page-boundary state carried at the OcrPageResult top level.
- * The authoritative, fully-typed states live in `parsedData` (super-schema
- * after the stage-1/stage-2 merge; partial-schemas before it) — this loose
- * shape exists so both variants can ride along on best-effort parses.
+ * An independent, image-only reading of the page's edge shape. Produced by
+ * the page-hints function; `null` whenever hints were disabled or the call
+ * failed. Hints CORROBORATE the OCR boundary — they never override it.
  */
-export interface LoosePageState {
-  refPath: string[] | null;
-  /** Present on startState (may be null). Absent on endState (pure pointer). */
-  obj?: object | null;
+export interface PageHints {
+  /** Page TOP continues content from the previous page. */
+  topContinuesPrevious: boolean;
+  /** Page BOTTOM stops mid-content. */
+  bottomIsCut: boolean;
+  confidence: "low" | "medium" | "high";
+}
+
+/**
+ * Loosely-typed page boundary carried at the OcrPageResult top level. The
+ * authoritative, fully-typed boundary lives in `parsedData` (super-schema
+ * after the stage-1/stage-2 merge) — this loose shape exists so a
+ * best-effort parse still carries the boundary downstream.
+ */
+export interface LoosePageBoundary {
+  top: {
+    cutoff: boolean;
+    firstLabelPath: string[] | null;
+  };
+  bottom: {
+    lastLabelPath: string[] | null;
+    lastPieceCutOff: boolean;
+  };
 }
 
 /**
@@ -48,11 +66,11 @@ export interface OcrPageResult {
   /** Whether the page is relevant */
   isRelevant: boolean;
 
-  /** Page TOP: the single fragment continuing the previous page's entity. */
-  startState: LoosePageState;
+  /** The page's top and bottom edge shape (see ./super-schema). */
+  boundary: LoosePageBoundary;
 
-  /** Page BOTTOM: the single fragment this page leaves open. */
-  endState: LoosePageState;
+  /** Independent image-only boundary reading; null when unavailable. */
+  hints?: PageHints | null;
 
   /** Parsed structured data conforming to super-schema if available */
   parsedData?: StructuredPageParseResult;

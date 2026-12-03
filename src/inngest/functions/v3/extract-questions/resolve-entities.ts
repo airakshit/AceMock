@@ -31,7 +31,7 @@
  *        solutions papers annotate re-prints as "70(c)" (= question 70,
  *        answer c), which the model reads as a child path. Real
  *        sub-questions have siblings and survive.
- *     3. Two question items with the same pathKey merge only when their
+ *     3. Two question items with the same pathKey merge  // ---- 3. Question items with the same pathKey merge only when their
  *        stems re-print each other (word overlap); dissimilar stems are
  *        genuinely different questions (multi-section / multi-set papers)
  *        and stay separate.
@@ -67,6 +67,12 @@ import type {
   StitchResult,
   UnresolvedEntity,
 } from "./types";
+import {
+  answerKeyFromPathSuffix,
+  pairQuestionAndSolutionFiles,
+  stripAnswerKeySuffix,
+  type PairingFileInput,
+} from "../stitch/pairing";
 import {
   buildFailureReasons,
   deriveFigureFailureReason,
@@ -122,6 +128,12 @@ export interface BuildInput {
   >;
   heuristics?: PassageHeuristics;
   /**
+   * File identities (id + printed name). Names let the stitcher recognise a
+   * question paper and its solutions paper as one printed pair; without them
+   * only content-based pairing is possible.
+   */
+  files?: PairingFileInput[];
+  /**
    * Page crops keyed by pathKey (optional). The crops of PATHLESS boundary
    * fragments arrive keyed under the synthetic "@start"/"@end" slots; once
    * fragments are merged into items with real paths, those crops are
@@ -148,6 +160,12 @@ interface ContentBlock {
   pathKey: string;
   /** Some ancestor labels were inherited rather than printed. */
   derivedPath: boolean;
+  /**
+   * Two open anchors disagree about the inherited ancestors. Inheritance
+   * itself is the contract's designed stitch; only a real conflict is an
+   * ambiguity worth a review flag.
+   */
+  pathContested: boolean;
   /** Continuation of the previously open item (same cluster guaranteed). */
   isContinuation: boolean;
   sectionLabel: string;
@@ -218,6 +236,12 @@ interface Item {
   issues: Set<EntityIssue>;
   /** Sequence of reasons why resolution was not fully confident. */
   ambiguous: string[];
+  /**
+   * Provenance of DETERMINISTIC folds (printed-path joins). Recorded for
+   * debugging only: a decidable fold is never a reason to review a question,
+   * so this must never feed `needsReview`.
+   */
+  folds: string[];
 }
 
 /**
@@ -489,9 +513,27 @@ export function resolveEntities(input: BuildInput): StitchResult {
     }
 
     const parsed = page.parsedData;
-    const startState = parsed.startState;
-    const endState = parsed.endState;
-    const startsOpen = startState.obj != null;
+    // New page-boundary contract: the top continuation is the page's FIRST
+    // entity — pathless when the printer did not repeat the label. A labelled
+    // continuation is an ordinary entity with its printed path, so only the
+    // pathless case is paired positionally with the open item.
+    const pageEntities = parsed.entities ?? [];
+    const topFragment =
+      parsed.boundary.top.cutoff &&
+      pageEntities[0] &&
+      !(pageEntities[0].path?.length)
+        ? pageEntities[0]
+        : null;
+    // Local view in the shape this walk already used; nothing downstream of
+    // the boundary read changes.
+    const startState = {
+      refPath: topFragment
+        ? null
+        : (parsed.boundary.top.firstLabelPath ?? null),
+      obj: topFragment as unknown as object | null,
+    };
+    const endState = { refPath: parsed.boundary.bottom.lastLabelPath ?? null };
+    const startsOpen = topFragment != null;
 
     // File boundary: pageNo restarts per file and files are self-contained
     // papers — every piece of walk state (open continuation, active
@@ -569,6 +611,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
       entity: SuperEntity,
       resolvedPath: string[],
       derived: boolean,
+      contestedInheritance: boolean,
       isContinuation: boolean,
       clusterIdOverride?: string,
     ) => {
@@ -605,6 +648,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
         path: resolvedPath,
         pathKey: pathKey_,
         derivedPath: derived,
+        pathContested: contestedInheritance,
         isContinuation,
         sectionLabel,
         sectionEachMarks: activeSection?.eachMarks,
@@ -682,6 +726,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
             fragmentEntity,
             openRecord.path,
             false,
+            false,
             true,
             openRecord.clusterId,
           );
@@ -698,7 +743,9 @@ export function resolveEntities(input: BuildInput): StitchResult {
     }
 
     // ---- 2. Full entities printed on this page ----------------------------
-    entities.forEach((entity) => {
+    entities.forEach((entity, entityIndex) => {
+      // The page-top continuation was already consumed above.
+      if (topFragment && entityIndex === 0) return;
       if (!isVisibleEntity(entity)) return;
 
       // -- Passages ---------------------------------------------------------
@@ -730,7 +777,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
       // an orphan fragment.
       if (!entity.path || entity.path.length === 0) {
         if (openRecord) {
-          collectContent(entity, openRecord.path, false, true, openRecord.clusterId);
+          collectContent(entity, openRecord.path, false, false, true, openRecord.clusterId);
           return;
         }
         pushUnresolvedRawEntity(entity, page, ["unlabeled-fragment"]);
@@ -742,21 +789,23 @@ export function resolveEntities(input: BuildInput): StitchResult {
       // Only extensions that genuinely ADD ancestor levels count as derived.
       let resolvedPath: string[] = entity.path;
       let derived = false;
-      const extended = resolveIncompletePath(entity.path);
-      if (extended && extended.length > resolvedPath.length) {
-        resolvedPath = extended;
+      let contestedInheritance = false;
+      const inherited = resolveInheritance(entity.path);
+      if (inherited.path && inherited.path.length > resolvedPath.length) {
+        resolvedPath = inherited.path;
         derived = true;
+        contestedInheritance = inherited.contested;
       }
 
       // Re-printed continuation: an entity whose path matches the item the
       // previous page left open is that item's continuation (graceful
       // degradation when the model reports boundary content as an entity).
       if (openRecord && pathKey(resolvedPath) === pathKey(openRecord.path)) {
-        collectContent(entity, resolvedPath, derived, true);
+        collectContent(entity, resolvedPath, derived, contestedInheritance, true);
         return;
       }
 
-      collectContent(entity, resolvedPath, derived, false);
+      collectContent(entity, resolvedPath, derived, contestedInheritance, false);
     });
 
     // ---- 3. Page boundary bookkeeping -------------------------------------
@@ -828,7 +877,14 @@ export function resolveEntities(input: BuildInput): StitchResult {
       solutionMarks: entity.solution?.marks,
       figureNotFound: entity.figureNotFound === true,
       issues: new Set(entity.issues ?? []),
-      ambiguous: block.derivedPath
+      // Inheriting printed ancestors from the open chain is the contract's
+      // designed stitch, so it is recorded as provenance. Only an inheritance
+      // that two open anchors reconstruct DIFFERENTLY is an ambiguity.
+      ambiguous:
+        block.derivedPath && block.pathContested
+          ? [`path-inherited:ancestors from page ${block.pageNo}`]
+          : [],
+      folds: block.derivedPath
         ? [`path-inherited:ancestors from page ${block.pageNo}`]
         : [],
     };
@@ -936,12 +992,126 @@ export function resolveEntities(input: BuildInput): StitchResult {
   // Decidable only now that every page has been seen.
   // =========================================================================
 
+  // ---- 0. Question paper <-> solutions paper (DETERMINISTIC).
+  //
+  // A solutions paper re-prints each stem in its own wording, so identity
+  // between the two files can NEVER depend on text similarity: the printed
+  // path is the join. Once the files are paired, a solution entry with path
+  // ["42"] belongs to question ["42"] of the paired paper -- unconditionally.
+  // This runs BEFORE every heuristic below, so those heuristics only ever see
+  // what is left over (same-file attachments and true orphans).
+  const pairingFiles: PairingFileInput[] =
+    input.files && input.files.length > 0
+      ? input.files
+      : [...new Set(items.map((item) => item.fileId))].map((fileId) => ({
+        fileId,
+      }));
+
+  const pairing = pairQuestionAndSolutionFiles(pairingFiles, [
+    ...items.map((item) => ({
+      fileId: item.fileId,
+      pathKey: item.pathKey,
+      hasOptions: item.hasOptions,
+      hasQuestionText: item.ownText.length > 0,
+      hasSolutionText: item.solutionText.length > 0,
+    })),
+    // Bare answer rows are pairing evidence too. A solutions paper that prints
+    // ONLY a key strip ("48.(c) 49.(d) ...") has no content items at all, so
+    // without them its file looks empty and is never paired — and every key it
+    // prints is then discarded for lack of an owner.
+    ...answerRows
+      .filter((row): row is AnswerKeyRow & { pathKey: string } => !!row.pathKey)
+      .map((row) => ({
+        fileId: row.fileId,
+        pathKey: row.pathKey,
+        hasOptions: false,
+        hasQuestionText: false,
+        hasSolutionText: false,
+      })),
+  ]);
+  for (const pairingWarning of pairing.warnings) warnings.push(pairingWarning);
+
+  for (const item of [...items]) {
+    const questionFileId = pairing.bySolutionFile.get(item.fileId);
+    if (!questionFileId) continue;
+
+    const targets = items.filter(
+      (candidate) =>
+        candidate !== item &&
+        candidate.fileId === questionFileId &&
+        candidate.pathKey === item.pathKey &&
+        hasQuestionContent(candidate),
+    );
+
+    if (targets.length === 0) {
+      // Solutions papers print "21(a)": the trailing letter is the ANSWER KEY
+      // read as a path segment. Only when the exact path is absent from the
+      // paired paper (so no real sub-question can be meant) do we strip it and
+      // attach to the stem, recording the letter as the correct option.
+      const strippedKey = stripAnswerKeySuffix(item.pathKey);
+      const answerKey = answerKeyFromPathSuffix(item.pathKey);
+      if (strippedKey && answerKey) {
+        const stemTargets = items.filter(
+          (candidate) =>
+            candidate !== item &&
+            candidate.fileId === questionFileId &&
+            candidate.pathKey === strippedKey &&
+            hasQuestionContent(candidate),
+        );
+        if (stemTargets.length === 1) {
+          const target = stemTargets[0];
+          if (target.answerKey === undefined) target.answerKey = answerKey;
+          foldItem(target, item, "paired-file-answer-suffix");
+          continue;
+        }
+      }
+      // The paired paper never printed this path. A solutions paper is a
+      // COMPANION file: its entries annotate questions, they are never new
+      // questions of their own. Emitting one here is exactly how a 100-question
+      // paper turns into 130 rows. Drop it and say so.
+      warnings.push(
+        `Solutions entry ${formatPathDisplay(item.path)} has no question in the paired paper; dropped.`,
+      );
+      removeItem(item);
+      continue;
+    }
+
+    if (targets.length === 1) {
+      foldItem(targets[0], item, "paired-file-path");
+      continue;
+    }
+
+    // The same printed path exists twice in the question paper (multi-section
+    // paper). Prefer the target printed under the same section label; if that
+    // still leaves several, hand the block to the resolver rather than guess.
+    const sameSection = targets.filter(
+      (candidate) => candidate.sectionLabel === item.sectionLabel,
+    );
+    if (sameSection.length === 1) {
+      foldItem(sameSection[0], item, "paired-file-path");
+      continue;
+    }
+    warnings.push(
+      `Record ${item.key}: solution ${formatPathDisplay(item.path)} matches ${targets.length} questions in the paired paper; left for the LLM resolver.`,
+    );
+    pushUnresolvedItem(item, [
+      `ambiguous-attachment:${formatPathDisplay(item.path)} matches ${targets.length} questions in the paired paper`,
+    ]);
+    removeItem(item);
+  }
+
   /**
    * Folds `source` into `target`. Everything `source` carried is
    * transferred; the target's identity (path, fileId, section, stem) wins.
+   *
+   * `trace` labels a deterministic fold for debugging. It is NOT an
+   * ambiguity: folding the solutions paper's entry for path ["94"] into the
+   * question printed under ["94"] is the normal, fully decidable outcome, so
+   * it must not send the question to review. Ambiguity is recorded by the
+   * callers that actually guess.
    */
-  function foldItem(target: Item, source: Item, reason?: string): void {
-    if (reason) target.ambiguous.push(reason);
+  function foldItem(target: Item, source: Item, trace?: string): void {
+    if (trace) target.folds.push(trace);
     if (!target.ownText.length && source.ownText.length) {
       target.ownText.push(...source.ownText);
     }
@@ -1015,6 +1185,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
   //         (identical printed paths from two numbering streams must never
   //         cross-attach), then same file, then cross-file.
   for (const item of [...items]) {
+    if (!items.includes(item)) continue;
     if (hasQuestionContent(item) || !item.path.length) continue;
     const sameFile = items.filter(
       (r) => r !== item && hasQuestionContent(r) && r.pathKey === item.pathKey,
@@ -1047,11 +1218,12 @@ export function resolveEntities(input: BuildInput): StitchResult {
     // and lands in the resolver via the usable check at emission.
   }
 
-  // ---- 2. Lone-child items fold into their unique parent item when they
+// ---- 2. Lone-child items fold into their unique parent item when they
   //         are mangled re-prints ("70(c)" read as ["70","c"]).
   const parentKeyOf = (item: Item) => pathKey(item.path.slice(0, -1));
 
   for (const item of [...items]) {
+    if (!items.includes(item)) continue;
     if (item.path.length < 2) continue;
     const parentKey = parentKeyOf(item);
     if (!parentKey || parentKey === "[]") continue;
@@ -1098,6 +1270,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
   //         the same file are NEVER merged — they are, by definition,
   //         separate numbering streams.
   for (const item of [...items]) {
+    if (!items.includes(item)) continue;
     if (!hasQuestionContent(item)) continue;
     const others = items.filter(
       (r) => r !== item && hasQuestionContent(r) && r.pathKey === item.pathKey,
@@ -1109,10 +1282,10 @@ export function resolveEntities(input: BuildInput): StitchResult {
     const sameDomainOthers = others.filter(
       (r) => r.fileId === item.fileId && r.domainId === item.domainId,
     );
-    const crossFileOthers = others.filter(
-      (r) => r.fileId !== item.fileId,
-    );
-    const orderedOthers = [...sameDomainOthers, ...crossFileOthers];
+    // Cross-file twins are the pairing step's job (question paper <->
+    // solutions paper). Two QUESTION papers that happen to print the same
+    // paths are different tests: merging them would fabricate one paper.
+    const orderedOthers = sameDomainOthers;
     const itemText = joinText(item.ownText);
     if (!itemText) continue;
     for (const other of orderedOthers) {
@@ -1131,7 +1304,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
   // PHASE C â€” EMIT: path tree, stems, readiness, answer rows, passages
   // =========================================================================
 
-  // ---- Path tree ----------------------------------------------------------
+
   const sectionRoots = new Map<string, PathNode>();
   const nodesByClusterKey = new Map<string, PathNode>();
 
@@ -1227,7 +1400,9 @@ export function resolveEntities(input: BuildInput): StitchResult {
   const questions: ResolvedQuestion[] = [];
   const readinessStates = new Map<ResolvedQuestion, ReadinessState>();
 
+  let iterateCount = 0;
   for (const item of [...items].sort((a, b) => a.seq - b.seq)) {
+    iterateCount += 1;
     const node = nodeForItem(item);
     const stem = stemFor(item);
 
@@ -1246,7 +1421,6 @@ export function resolveEntities(input: BuildInput): StitchResult {
       item.answerKey === undefined &&
       item.solutionAnswerValue === undefined &&
       (node?.children.size ?? 0) > 0;
-    if (isStemOnly) continue;
 
     const ownText = joinText(item.ownText);
     const questionParts = [...stem.textParts];
@@ -1406,8 +1580,11 @@ export function resolveEntities(input: BuildInput): StitchResult {
       const state = readinessStates.get(match);
       if (state) {
         if (row.answerKey !== undefined) state.hadAnswerKey = true;
+        // The row just answered this question. A key-only paper prints no
+        // working BY DESIGN, so "missing solution" is no longer a gap once the
+        // answer is known (see deriveReadiness).
         const reasons: ReadinessReason[] = state.reasons.filter(
-          (r) => r !== "missing answer key",
+          (r) => r !== "missing answer key" && r !== "missing solution",
         );
         const hasAnswerValue =
           match.answerValue != null && match.answerValue.trim().length > 0;
@@ -1425,6 +1602,13 @@ export function resolveEntities(input: BuildInput): StitchResult {
           }),
         );
       }
+    } else if (pairing.bySolutionFile.has(row.fileId)) {
+      // A solutions paper is a companion file, never a source of questions.
+      // An answer row we cannot place is a warning, not a candidate for the
+      // resolver to turn into a fabricated question.
+      warnings.push(
+        `Answer row ${row.path ? formatPathDisplay(row.path) : "(unlabeled)"} on page ${row.pageNo} of a paired solutions paper matched no question; skipped.`,
+      );
     } else {
       pushUnresolvedAnswerRow(row);
     }
@@ -1470,7 +1654,16 @@ export function resolveEntities(input: BuildInput): StitchResult {
     }
   }
 
-  return { questions, unresolved, warnings };
+  // Figure scopes: a solutions paper shares its figure identity with the
+  // question paper it annotates, because the resolved question is emitted
+  // under the QUESTION paper's file while its diagram is cropped from the
+  // solutions paper. Any other file stays its own scope.
+  const figureScopes: Record<string, string> = {};
+  for (const [solutionFileId, questionFileId] of pairing.bySolutionFile) {
+    figureScopes[solutionFileId] = questionFileId;
+  }
+
+  return { questions, unresolved, warnings, figureScopes };
 
   // =========================================================================
   // Walk-time helpers (closures over stitch state)
@@ -1519,17 +1712,30 @@ export function resolveEntities(input: BuildInput): StitchResult {
   }
 
   /** Structural suffix resolution from the in-progress numbering context. */
-  function resolveIncompletePath(visibleSuffix: string[]): string[] | null {
-    const candidates: Array<string[] | null | undefined> = [
-      numberingContext,
-      openItem?.path,
-    ];
-    for (const base of candidates) {
+  /**
+   * Inherit resolution WITH its evidence. A tail-only printed path can be
+   * extended from more than one open anchor (the numbering context and the
+   * item the previous page left open). When the anchors agree — or only one of
+   * them yields a sane extension — the reconstruction is DECIDABLE and must
+   * not be reported as an ambiguity. Only two different reconstructions (an
+   * `endRef` that disagrees with the last printed path) are a real conflict.
+   */
+  function resolveInheritance(visibleSuffix: string[]): {
+    path: string[] | null;
+    contested: boolean;
+  } {
+    const resolutions: string[][] = [];
+    for (const base of [numberingContext, openItem?.path]) {
       if (!base || !base.length) continue;
       const extended = inheritPath(base, visibleSuffix);
-      if (extended) return extended;
+      if (extended) resolutions.push(extended);
     }
-    return null;
+    const distinct = new Set(resolutions.map((candidate) => pathKey(candidate)));
+    return { path: resolutions[0] ?? null, contested: distinct.size > 1 };
+  }
+
+  function resolveIncompletePath(visibleSuffix: string[]): string[] | null {
+    return resolveInheritance(visibleSuffix).path;
   }
 
   /**
@@ -1659,42 +1865,67 @@ export function resolveEntities(input: BuildInput): StitchResult {
     row: AnswerKeyRow,
     resolvedQuestions: ResolvedQuestion[],
   ): ResolvedQuestion | null {
+    // WHO OWNS THIS ROW. A row printed in a PAIRED solutions paper belongs to
+    // the question paper that file annotates: both papers print the same paths
+    // ("1".."100"), so an unscoped lookup across the document sees two
+    // questions per path and binds nothing — which is how a key printed for a
+    // question that has no worked solution silently disappeared.
+    const ownerFileId = pairing.bySolutionFile.get(row.fileId) ?? row.fileId;
+    const pairedRow = ownerFileId !== row.fileId;
+    const candidatesInOwner = (key: string) =>
+      resolvedQuestions.filter(
+        (q) => q.pathKey === key && q.fileId === ownerFileId,
+      );
+
     if (row.path && row.path.length > 0) {
       const key = pathKey(row.path);
-      const sameFile = resolvedQuestions.filter(
-        (q) => q.pathKey === key && q.fileId === row.fileId,
-      );
-      if (sameFile.length === 1) return sameFile[0];
-      if (sameFile.length > 1) {
-        // Same path in the same file is ambiguous — narrow by domain
-        // segment first (content rifts print the same path twice), then by
-        // page proximity.
-        const domainMatch = sameFile.filter(
-          (q) => q.domainId === row.domainId,
-        );
-        if (domainMatch.length === 1) return domainMatch[0];
-        const pageMatch = sameFile.filter((q) =>
-          q.pageNos.includes(row.pageNo),
-        );
-        if (pageMatch.length === 1) return pageMatch[0];
+      let targets = candidatesInOwner(key);
+      if (targets.length === 0) {
+        // "21(a)" printed as a bare answer row: the letter is the ANSWER KEY,
+        // not a path segment. Only when the stem is the unique target.
+        const stripped = stripAnswerKeySuffix(key);
+        const suffixKey = answerKeyFromPathSuffix(key);
+        if (stripped && suffixKey) {
+          const stems = candidatesInOwner(stripped);
+          if (stems.length === 1) {
+            row.answerKey = row.answerKey ?? suffixKey;
+            targets = stems;
+          }
+        }
+      }
+      if (targets.length === 1) return targets[0];
+      if (targets.length > 1) {
+        // Same path printed twice inside ONE paper (multi-section paper):
+        // narrow by domain segment, then by page. A row from a companion file
+        // cannot use either — page numbers and domain segments restart per
+        // file — so it is reported instead of guessed.
+        if (!pairedRow) {
+          const domainMatch = targets.filter((q) => q.domainId === row.domainId);
+          if (domainMatch.length === 1) return domainMatch[0];
+          const pageMatch = targets.filter((q) => q.pageNos.includes(row.pageNo));
+          if (pageMatch.length === 1) return pageMatch[0];
+        }
         warnings.push(
-          `Answer row path ${formatPathDisplay(row.path)} matched ${sameFile.length} question records; left unresolved.`,
+          `Answer row path ${formatPathDisplay(row.path)} matched ${targets.length} question records; left unresolved.`,
         );
         return null;
       }
+      // A companion file never binds into a DIFFERENT paper: its answer keys
+      // are the paired paper's, and only that paper's.
+      if (pairedRow) return null;
       const crossFile = resolvedQuestions.filter((q) => q.pathKey === key);
       return crossFile.length === 1 ? crossFile[0] : null;
     }
 
-    // Unlabeled answer row: bind only when exactly one candidate question
-    // on this page still lacks an answer key AND an answer value.
-    const candidates = resolvedQuestions.filter(
+    // Unlabeled answer row: bind only when exactly one candidate question in
+    // the owning paper on this page still lacks an answer value.
+    const unlabeledCandidates = resolvedQuestions.filter(
       (q) =>
-        q.fileId === row.fileId &&
+        q.fileId === ownerFileId &&
         q.pageNos.includes(row.pageNo) &&
         q.answerValue == null,
     );
-    return candidates.length === 1 ? candidates[0] : null;
+    return unlabeledCandidates.length === 1 ? unlabeledCandidates[0] : null;
   }
 
   function bindPassages(

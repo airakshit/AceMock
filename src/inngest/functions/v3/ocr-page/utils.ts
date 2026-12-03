@@ -18,16 +18,15 @@ import {
 } from "./partial-schemas";
 import {
   BoundingBox,
+  EMPTY_PAGE_BOUNDARY,
   OptionContent,
+  PageBoundary,
   StructuredPageParseResult,
   SuperEntity,
-  SuperStartState,
   superPageSchema,
 } from "./super-schema";
-import {
-  START_FRAGMENT_SLOT,
-  pathKey,
-} from "./path-utils";
+import { pathKey } from "./path-utils";
+import { inferPageKind } from "./page-kind";
 import { boxesOverlap } from "./crop-region";
 
 type PartialOCRParseResult = {
@@ -173,28 +172,25 @@ function normalizePartialPage(raw: unknown): unknown {
     });
   }
 
-  // Page-boundary fields:
-  //   startRef:           first printed path on the page (null when continuationEntity is set)
-  //   continuationEntity: unlabelled continuation fragment at the page top (null when none)
-  //   endRef:             last printed path on the page (null when none)
-  if (root.startRef === undefined) root.startRef = null;
-  if (root.endRef === undefined) root.endRef = null;
+  // Page boundary: `top` / `bottom` are the only boundary contract. Fill in
+  // the defaults here so a partially-emitted boundary never fails the page.
+  const rawTop = root.top;
+  const top: Record<string, unknown> =
+    rawTop && typeof rawTop === "object" && !Array.isArray(rawTop)
+      ? { ...(rawTop as Record<string, unknown>) }
+      : {};
+  if (top.cutoff === undefined) top.cutoff = false;
+  if (top.firstLabelPath === undefined) top.firstLabelPath = null;
+  root.top = top;
 
-  const fragment = root.continuationEntity;
-  if (fragment && typeof fragment === "object" && !Array.isArray(fragment)) {
-    const record = fragment as Record<string, unknown>;
-    const hasUsableContent = CONTENT_FIELDS.some(
-      (field) => record[field] !== undefined && record[field] !== null,
-    );
-    root.continuationEntity = hasUsableContent
-      ? normalizePartialEntity(fragment)
-      : null;
-    if (root.continuationEntity) {
-      root.startRef = null;
-    }
-  } else {
-    root.continuationEntity = null;
-  }
+  const rawBottom = root.bottom;
+  const bottom: Record<string, unknown> =
+    rawBottom && typeof rawBottom === "object" && !Array.isArray(rawBottom)
+      ? { ...(rawBottom as Record<string, unknown>) }
+      : {};
+  if (bottom.lastLabelPath === undefined) bottom.lastLabelPath = null;
+  if (bottom.lastPieceCutOff === undefined) bottom.lastPieceCutOff = false;
+  root.bottom = bottom;
 
   if (Array.isArray(root.entities)) {
     const before = (root.entities as unknown[]).length;
@@ -336,6 +332,9 @@ export function parsePartialStructuredOCR(
   const parsedData: PartialPageParseResult = {
     ...result.data,
     entities: result.data.entities ?? [],
+    // Never leave the page unclassified: older cached pages and
+    // non-compliant output still need a page kind for path normalization.
+    pageKind: result.data.pageKind ?? inferPageKind(result.data.entities ?? []),
   };
 
   return {
@@ -720,15 +719,9 @@ export function collectStage2Entities(
     }
   };
 
-  // Page-boundary fragment: keyed by startRef when printed, otherwise by the
-  // synthetic "@start" slot. There is no endRef fragment — the bottom
-  // entity's figures live under its own path in `entities`.
-  const startFragment = stage1.continuationEntity;
-  if (startFragment) {
-    const refPath = stage1.startRef;
-    push(refPath?.length ? refPath : [START_FRAGMENT_SLOT], startFragment);
-  }
-
+  // The page-TOP continuation is simply the page's FIRST entity: labelled when
+  // the printer repeated the label, otherwise pathless. It is addressed as the
+  // single unlabeled entity (null path); no synthetic key is needed.
   for (const entity of stage1.entities) {
     push(entity.path ?? null, entity);
   }
@@ -1069,65 +1062,46 @@ export function mergeStage1AndStage2(
     };
   });
 
-  /**
-   * Merges the page-TOP state: the continuation fragment's content is filled
-   * with stage-2 boxes exactly like an entity's, keyed by the fragment's own
-   * key (refPath, or the synthetic "@start" slot).
-   */
-  const mergeStartState = (): SuperStartState => {
-    const refPath = stage1.startRef?.length ? stage1.startRef : null;
-    const fragment = stage1.continuationEntity;
-    if (!fragment) {
-      return { refPath, obj: null };
-    }
-    const key = refPath ? pathKey(refPath) : pathKey([START_FRAGMENT_SLOT]);
-    const stage2Item = stage2Map.get(key);
-    const describe = refPath
-      ? `page-boundary fragment of ${describeEntityPath(refPath)}`
-      : "the page-top continuation fragment";
-
-    const question = mergeContent(
-      fragment.question,
-      stage2Item,
-      "question",
-      refPath ?? undefined,
-      describe,
-    );
-    const solution = mergeContent(
-      fragment.solution,
-      stage2Item,
-      "solution",
-      refPath ?? undefined,
-      describe,
-    );
-    const options = mergeOptions(fragment.options, stage2Item, refPath ?? undefined, describe);
-
-    const issues = resolveIssues(fragment.issues ?? [], stage2Item);
-
-    return {
-      refPath,
-      obj: {
-        passage: fragment.passage,
-        question,
-        solution,
-        options,
-        answerKey: fragment.answerKey,
-        issues,
-        figureDescription: stage2Item?.figureDescription?.trim() || undefined,
-        figureNotFound: figureNotFoundFor(issues, stage2Item),
-      },
-    };
-  };
-
+  // The page-top continuation needs no special merge: a labelled one is an
+  // ordinary entity under its printed path, and a pathless one was bound by
+  // the null path key in `takeStage2`. The boundary is copied through as-is.
   return {
     pageNo: stage1.pageNo,
     isRelevant: stage1.isRelevant,
-    startState: mergeStartState(),
-    endState: {
-      refPath: stage1.endRef?.length ? stage1.endRef : null,
+    pageKind: stage1.pageKind ?? inferPageKind(stage1.entities),
+    boundary: {
+      top: {
+        cutoff: stage1.top.cutoff,
+        firstLabelPath: stage1.top.firstLabelPath ?? null,
+      },
+      bottom: {
+        lastLabelPath: stage1.bottom.lastLabelPath ?? null,
+        lastPieceCutOff: stage1.bottom.lastPieceCutOff,
+      },
     },
     sections: stage1.sections,
     entities: mergedEntities,
+  };
+}
+
+/**
+ * Projects the stage-1 boundary onto the page-boundary contract. A failed or
+ * best-effort parse yields the empty boundary (nothing is cut, nothing is
+ * labelled) rather than inventing an edge.
+ */
+export function boundaryFromPartial(
+  parsed: PartialPageParseResult | null | undefined,
+): PageBoundary {
+  if (!parsed) return EMPTY_PAGE_BOUNDARY;
+  return {
+    top: {
+      cutoff: parsed.top.cutoff,
+      firstLabelPath: parsed.top.firstLabelPath ?? null,
+    },
+    bottom: {
+      lastLabelPath: parsed.bottom.lastLabelPath ?? null,
+      lastPieceCutOff: parsed.bottom.lastPieceCutOff,
+    },
   };
 }
 

@@ -15,9 +15,8 @@ describe("v3 schema preprocessing (ported from v2)", () => {
     pageNo: 1,
     isRelevant: true,
     hasAnyFigure: false,
-    startRef: null,
-    continuationEntity: null,
-    endRef: null,
+    top: { cutoff: false, firstLabelPath: null },
+    bottom: { lastLabelPath: null, lastPieceCutOff: false },
   };
 
   it("normalizes option keys: (a)/a./b) -> A/B, numeric (1)..(4) -> A..D", () => {
@@ -216,65 +215,44 @@ describe("v3 schema preprocessing (ported from v2)", () => {
     expect(props.hasAnyFigure.type).toBe("boolean");
   });
 
-  it("coerces boundary startRef / endRef: strings, segments, garbage and \"null\"", () => {
-    const parsed = pageSchema.parse({
-      ...basePage,
-      startRef: "4.ii",
-      continuationEntity: null,
-      endRef: [4, "ii", null, ""],
+  it("coerces the page boundary and defaults a missing one", () => {
+    const page = (overrides: Record<string, unknown>) => ({
+      pageNo: 1,
+      isRelevant: true,
+      hasAnyFigure: false,
+      sections: null,
+      entities: [],
+      ...overrides,
     });
-    expect(parsed.startRef).toEqual(["4.ii"]);
-    expect(parsed.endRef).toEqual(["4", "ii"]);
 
-    // Garbage and "null" collapse to null, never inferred.
-    const clean = pageSchema.parse({
-      ...basePage,
-      startRef: { nested: true },
-      continuationEntity: null,
-      endRef: "null",
-    });
-    expect(clean.startRef).toBeNull();
-    expect(clean.endRef).toBeNull();
-  });
-
-  it("collapses content-less continuationEntity and null refs to clean", () => {
-    const clean = parsePartialStructuredOCR(
-      JSON.stringify({
-        ...basePage,
-        endRef: null,
-        startRef: null,
-        continuationEntity: null,
+    const parsed = pageSchema.parse(
+      page({
+        top: { cutoff: "true", firstLabelPath: "4.ii" },
+        bottom: { lastLabelPath: [4, "ii", null, ""], lastPieceCutOff: 1 },
       }),
     );
-    expect(clean.survivedValidation).toBe(true);
-    expect(clean.parsedStructuredData!.startRef).toBeNull();
-    expect(clean.parsedStructuredData!.continuationEntity).toBeNull();
-    expect(clean.parsedStructuredData!.endRef).toBeNull();
+    expect(parsed.top).toEqual({ cutoff: true, firstLabelPath: ["4.ii"] });
+    expect(parsed.bottom).toEqual({
+      lastLabelPath: ["4", "ii"],
+      lastPieceCutOff: true,
+    });
 
-    // continuationEntity: content-less fragment collapses to null.
-    const parsed = parsePartialStructuredOCR(
-      JSON.stringify({
-        ...basePage,
-        startRef: null,
-        continuationEntity: {
-          passage: null,
-          question: null,
-          solution: null,
-          options: null,
-          answerKey: null,
-        },
+    const clean = pageSchema.parse(page({}));
+    expect(clean.top).toEqual({ cutoff: false, firstLabelPath: null });
+    expect(clean.bottom).toEqual({
+      lastLabelPath: null,
+      lastPieceCutOff: false,
+    });
+
+    // Garbage paths collapse to null, never inferred.
+    const noisy = pageSchema.parse(
+      page({
+        top: { cutoff: false, firstLabelPath: { nested: true } },
+        bottom: { lastLabelPath: "null", lastPieceCutOff: false },
       }),
     );
-    expect(parsed.survivedValidation).toBe(true);
-    expect(parsed.parsedStructuredData!.startRef).toBeNull();
-    expect(parsed.parsedStructuredData!.continuationEntity).toBeNull();
-
-    // endRef: only the path reference lives here.
-    const end = parsePartialStructuredOCR(
-      JSON.stringify({ ...basePage, endRef: ["4", "ii"] }),
-    );
-    expect(end.survivedValidation).toBe(true);
-    expect(end.parsedStructuredData!.endRef).toEqual(["4", "ii"]);
+    expect(noisy.top.firstLabelPath).toBeNull();
+    expect(noisy.bottom.lastLabelPath).toBeNull();
   });
 
   it("coerces path segments (numbers -> strings) and drops empty segments", () => {

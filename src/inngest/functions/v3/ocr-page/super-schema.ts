@@ -11,9 +11,9 @@
  * rescale happens exactly once, in the stage-1/stage-2 merge.
  */
 import { z } from "zod";
-import { entityIssueSchema } from "./partial-schemas";
+import { PAGE_KINDS, entityIssueSchema } from "./partial-schemas";
 
-export type { EntityIssue } from "./partial-schemas";
+export type { EntityIssue, PageKind } from "./partial-schemas";
 
 export const boundingBoxSchema = z.object({
   xMin: z.number(),
@@ -136,32 +136,45 @@ export const superFragmentSchema = superEntitySchema.omit({ path: true });
 export type SuperFragment = z.infer<typeof superFragmentSchema>;
 
 /**
- * Page-TOP state: continuation fragment OR the first entity's path
- * reference. Exactly one of refPath/obj is populated.
+ * PAGE-TOP boundary. `cutoff` says the page opens mid-content; the content
+ * itself is the page's FIRST entity (a labelled one when the printer repeated
+ * the label, otherwise the first entity carries no path). `firstLabelPath` is
+ * the printed label available at the top, or null when nothing is printed.
  */
-export const superStartStateSchema = z.object({
-  refPath: z.array(z.string()).nullable(),
-  obj: superFragmentSchema.nullable(),
+export const superPageTopSchema = z.object({
+  cutoff: z.boolean(),
+  firstLabelPath: z.array(z.string()).nullable(),
 });
-
-export type SuperStartState = z.infer<typeof superStartStateSchema>;
 
 /**
- * Page-BOTTOM state — a pure reference: the printed path of the page's last
- * entity. No fragment content lives here; the bottom entity's content is in
- * `entities` under its printed path.
+ * PAGE-BOTTOM boundary. `lastLabelPath` is the printed path of the page's
+ * last entity (null when it has none), and `lastPieceCutOff` says the page
+ * stops mid-entity — the next page continues it.
  */
-export const superEndStateSchema = z.object({
-  refPath: z.array(z.string()).nullable(),
+export const superPageBottomSchema = z.object({
+  lastLabelPath: z.array(z.string()).nullable(),
+  lastPieceCutOff: z.boolean(),
 });
 
-export type SuperEndState = z.infer<typeof superEndStateSchema>;
+/**
+ * The two page boundaries — the single boundary contract downstream reads.
+ * Replaces the old startState/endState pair: the top continuation's CONTENT
+ * now lives in the page's entities, so the boundary is pure shape.
+ */
+export const superPageBoundarySchema = z.object({
+  top: superPageTopSchema,
+  bottom: superPageBottomSchema,
+});
 
-/** The state of a page boundary that cuts nothing (fresh labelled start). */
-export const EMPTY_PAGE_STATE = {
-  refPath: null,
-  obj: null,
-} satisfies SuperStartState;
+export type SuperPageTop = z.infer<typeof superPageTopSchema>;
+export type SuperPageBottom = z.infer<typeof superPageBottomSchema>;
+export type PageBoundary = z.infer<typeof superPageBoundarySchema>;
+
+/** The boundary of a page that is neither cut at the top nor at the bottom. */
+export const EMPTY_PAGE_BOUNDARY: PageBoundary = {
+  top: { cutoff: false, firstLabelPath: null },
+  bottom: { lastLabelPath: null, lastPieceCutOff: false },
+};
 
 const superPageSectionsSchema = z.object({
   label: z.string(),
@@ -177,10 +190,16 @@ const superPageSectionsSchema = z.object({
 export const superPageSchema = z.object({
   pageNo: z.number().optional(),
   isRelevant: z.boolean(),
-  /** Page TOP: continuation fragment or first-entity path reference. */
-  startState: superStartStateSchema,
-  /** Page BOTTOM: reference to the page's last entity. */
-  endState: superEndStateSchema,
+  /**
+   * Page classification emitted by stage 1 and carried through the merge:
+   * `questions` | `solutions` | `answer_key` | `mixed` | `front_matter` |
+   * `other`. The answer-key path normalization (./page-kind) reads it to tell
+   * a solutions entry's answer-key letter ("21(a)" -> 21 + key A) from a real
+   * sub-question label ("21(a) ... 21(b)" -> ["21","a"] / ["21","b"]).
+   */
+  pageKind: z.enum(PAGE_KINDS).optional(),
+  /** Page shape at its top edge and bottom edge. */
+  boundary: superPageBoundarySchema,
   sections: z.array(superPageSectionsSchema).optional(),
   entities: z.array(superEntitySchema),
 });

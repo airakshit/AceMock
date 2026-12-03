@@ -11,6 +11,7 @@ import {
 export * from "./ocr-page";
 export * from "./extract-questions";
 export * from "./process-document";
+export * from "./stitch";
 
 export const V3_STEP_NAMES = {
   ...OCR_PAGE_STEP_NAMES,

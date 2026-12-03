@@ -12,7 +12,10 @@ import { processDocument as processDocumentV2 } from "@/inngest/functions/v2/pro
 import {
   extractQuestions as extractQuestionsV3,
 } from "@/inngest/functions/v3/extract-questions";
-import { ocrPage as ocrPageV3 } from "@/inngest/functions/v3/ocr-page";
+import {
+  ocrPage as ocrPageV3,
+  pageHints as pageHintsV3,
+} from "@/inngest/functions/v3/ocr-page";
 import { processDocument as processDocumentV3 } from "@/inngest/functions/v3/process-document";
 
 export const { GET, POST, PUT } = serve({
@@ -34,5 +37,6 @@ export const { GET, POST, PUT } = serve({
     processDocumentV3,
     extractQuestionsV3,
     ocrPageV3,
+    pageHintsV3,
   ],
 });

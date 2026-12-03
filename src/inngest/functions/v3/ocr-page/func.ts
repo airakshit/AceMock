@@ -10,6 +10,7 @@ import { OcrPageResult } from "./types";
 import { OCR_PAGE_STEP_NAMES } from "./steps";
 import { GeminiLLMService, GeminiModels } from "@/services/llm/gemini.service";
 import {
+  boundaryFromPartial,
   collectStage2Entities,
   mergeStage1AndStage2,
   parsePartialStructuredOCR,
@@ -25,8 +26,7 @@ import {
   stage2BoundingBoxRootJsonSchema,
 } from "./partial-schemas";
 import type { StructuredPageParseResult } from "./super-schema";
-import { EMPTY_PAGE_STATE } from "./super-schema";
-import type { LoosePageState } from "./types";
+import type { LoosePageBoundary } from "./types";
 import type { PartialPageParseResult } from "./partial-schemas";
 import { env } from "@/config/env/server";
 import { RateLimitError } from "@/services/llm/errors";
@@ -51,9 +51,11 @@ export interface OcrPageEventData {
 export const TOTAL_RETRIES = 2;
 export const PAGE_OCR_EVENT = "v3/page/ocr";
 // Bumped whenever the extraction schema/prompts change: cached stage outputs
-// from an older version must never be reused (stage 2 now receives the
-// stage-1 blocks, so stage-1 outputs are no longer interchangeable).
-export const OCR_FN_VERSION = 7;
+// from an older version must never be reused.
+// v8: page boundary contract is `top.cutoff` / `top.firstLabelPath` /
+//     `bottom.lastLabelPath` / `bottom.lastPieceCutOff` (startState/endState
+//     removed), and the top continuation is the page's first entity.
+export const OCR_FN_VERSION = 9;
 
 export const ocrPage = inngest.createFunction(
   {
@@ -152,8 +154,7 @@ export const ocrPage = inngest.createFunction(
         rawText: string | null;
         survivedValidation: boolean;
         isRelevant: boolean;
-        startState: LoosePageState;
-        endState: LoosePageState;
+        boundary: LoosePageBoundary;
         data?: PartialPageParseResult;
       }> => {
         const cachedStage1 = cachedStepsByName[OCR_PAGE_STEP_NAMES.OCR_STAGE_1]?.stepOutput as
@@ -168,13 +169,7 @@ export const ocrPage = inngest.createFunction(
             rawText: cachedStage1.rawText,
             survivedValidation: true,
             isRelevant: parsed.isRelevant ?? true,
-            startState: {
-              refPath: parsed.startRef ?? null,
-              obj: parsed.continuationEntity ?? null,
-            },
-            endState: {
-              refPath: parsed.endRef ?? null,
-            },
+            boundary: boundaryFromPartial(parsed),
             data: parsed,
           };
         }
@@ -303,15 +298,7 @@ export const ocrPage = inngest.createFunction(
           rawText: cleanedText,
           survivedValidation,
           isRelevant: parsed?.isRelevant ?? true,
-          startState: parsed
-            ? {
-                refPath: parsed.startRef ?? null,
-                obj: parsed.continuationEntity ?? null,
-              }
-            : EMPTY_PAGE_STATE,
-          endState: parsed
-            ? { refPath: parsed.endRef ?? null }
-            : EMPTY_PAGE_STATE,
+          boundary: boundaryFromPartial(parsed),
           data: parsed,
         };
       },
@@ -343,8 +330,7 @@ export const ocrPage = inngest.createFunction(
       // is the merge's binding contract, so a block stage 1 ruled out can never
       // have figures attached to it.
       const stage2Entities = collectStage2Entities(stage1Data);
-      const hasContentToAnalyse =
-        stage1Data.entities.length > 0 || stage1Data.continuationEntity != null;
+      const hasContentToAnalyse = stage1Data.entities.length > 0;
       // Two cheap gates, both required: the page must actually contain a
       // drawing, and stage 1 must have suspected at least one block. A page
       // with no drawing or no suspected block has nothing a figure could
@@ -563,8 +549,7 @@ export const ocrPage = inngest.createFunction(
         | "failed",
       survivedValidation: stage1.survivedValidation && !!mergedData,
       isRelevant: stage1.isRelevant,
-      startState: mergedData?.startState ?? stage1.startState,
-      endState: mergedData?.endState ?? stage1.endState,
+      boundary: mergedData?.boundary ?? stage1.boundary,
       parsedData: mergedData,
     };
 
@@ -599,10 +584,7 @@ export const ocrPage = inngest.createFunction(
       (block.solution?.figures?.length ?? 0) > 0 ||
       Object.values(block.options ?? {}).some((option) => option?.figure);
     const hasResolvedFigures = Boolean(
-      mergedPage &&
-        (mergedPage.entities.some(blockHasFigure) ||
-          (mergedPage.startState.obj != null &&
-            blockHasFigure(mergedPage.startState.obj))),
+      mergedPage && mergedPage.entities.some(blockHasFigure),
     );
     if (extraction.survivedValidation && mergedPage && hasResolvedFigures) {
       const cachedFiguresStep = cachedStepsByName[
@@ -673,8 +655,7 @@ export const ocrPage = inngest.createFunction(
       survivedValidation: extraction.survivedValidation,
       status: extraction.ocrStatus,
       isRelevant: extraction.isRelevant,
-      startState: extraction.startState,
-      endState: extraction.endState,
+      boundary: extraction.boundary,
       parsedData: extraction.parsedData,
       extractedFigures,
     };
