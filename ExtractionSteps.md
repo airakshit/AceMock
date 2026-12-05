@@ -14,129 +14,189 @@ All v3 functions are registered in `src/app/api/inngest/route.ts` and built on t
 
 | Function | File | Event trigger | Inngest id | Role |
 |---|---|---|---|---|
-| `processDocumentV3` | `src/inngest/functions/v3/process-document/func.ts` | `v3/document/process` | `process-document-v3` | Downloads uploaded files, rasterizes PDFs/pages to WEBP, creates `file_pages` rows, then triggers question extraction. |
+| `extractDocument` | `src/inngest/functions/v3/extract-document/func.ts` | `v3/document/extract` | `extract-functions` | **Parent / entry point.** Loads the document, inspects each file (`file-type` + PDFium page count, no render), reconciles `file_pages`, fans out `processPage` per page, then invokes question extraction. |
+| `preprocessPageV3` | `src/inngest/functions/v3/preprocess-page/func.ts` | `v3/page/preprocess` | `preprocess-page-v3` | Prepares **one** page into a lossless PNG (300 DPI PDF render or 3000 px image), uploads it, caches metadata. |
+| `processPageV3` | `src/inngest/functions/v3/process-page/func.ts` | `v3/page/process` | `process-page-v3` | Per-page wrapper: `step.invoke(preprocessPage)` → `step.invoke(ocrPage)` and returns a compact summary. |
 | `ocrPageV3` | `src/inngest/functions/v3/ocr-page/func.ts` | `v3/page/ocr` | `ocr-page-v3` | Two-stage OCR of a single page image: Stage 1 text/LaTeX + boundary, Stage 2 figure bounding boxes + merge. |
 | `pageHintsV3` | `src/inngest/functions/v3/ocr-page/hints.ts` | `v3/page/hints` | `ocr-page-hints-v3` | Independent image-only boundary corroboration (top cut / bottom cut). Optional; never fails the doc. |
-| `extractQuestionsV3` | `src/inngest/functions/v3/extract-questions/func.ts` | `v3/documents/extract` | `extract-questions-from-document-v3` | Reads all pages, fetches cached OCR results, merges/stitches across pages, resolves entities via LLM, context-pass review, figure mapping, persists questions. |
+| `mergeEntitiesV3` | `src/inngest/functions/v3/merge-entities/func.ts` | `v3/document/merge-entities` | `merge-entities-from-document-v3` | Reads all pages, fetches cached OCR results, merges/stitches across pages, resolves entities via LLM, context-pass review, figure mapping, persists questions. |
 
 ### 0.2 Event chain (happy path)
 
 ```
-document uploaded
+UI: DocumentCard → processDocumentAction
     │
     ▼
-features/documents/service.ts  --inngest.send(v3/document/process)-->  processDocumentV3
-    │  (per file: download → PDFium render → WEBP upload → create file_pages)
+features/documents/service.ts  --inngest.send(v3/document/extract)-->  extractDocument
+    │  (per file: download → file-type sniff + PDFium page count, NO render)
+    │  (reconcile file_pages: create missing, delete stale; keep existing ids)
     ▼
-step.sendEvent(v3/documents/extract)  -->  extractQuestionsV3
-    │  (per pending page: step.invoke(ocrPageV3))
+step.invoke(process-page-${pageId})  -- one child run per page (fan-out/fan-in)
+    │
+    ├─ step.invoke(preprocess-page-${pageId}) → v3/preprocess-page/preprocessing.ts
+    │     (one page → 300 DPI PNG / 3000 px image → upload → cache metadata)
+    │
+    └─ step.invoke(ocr-page-${pageId})
+          (two-stage Gemini OCR; page-hints invoked for uncertain boundaries)
     ▼
-ocrPageV3 (fan-out, fan-in)  -->  extractQuestionsV3 continues
-    │  (page-hints invoked for uncertain boundaries)
+step.invoke("merge-entities")  -->  mergeEntitiesV3
+    │  (reuses completed pages; retries failed ones)
     ▼
 merge → stitch → resolver → context-pass → figures → save questions → mark completed
 ```
+
+**Entry point rule:** the UI must emit `v3/document/extract` (`extractDocument`,
+id `extract-functions`). That is the only event that starts the whole pipeline.
+`v3/document/merge` is the standalone trigger of the merge stage
+(`mergeEntitiesV3`) and must not be used to start a fresh document — it does
+no file inspection, page preparation, or OCR fan-out.
 
 ### 0.3 Concurrency & retries (v3)
 
 | Function | Concurrency | Retries | Notes |
 |---|---|---|---|
-| `processDocumentV3` | limit 3, key `event.data.documentId` | default (inngest) | Same-document runs are serialized; different documents run in parallel up to 3. |
+| `extractDocument` | limit 1, key `event.data.documentId` | default (inngest) | One run per document. A re-trigger **queues** behind the active run instead of racing it and double-creating pages. |
+| `preprocessPageV3` | limit 4 | 2 | One page per run. Tune this (not the parent) for render CPU/memory. |
+| `processPageV3` | limit 6 | 1 | Per-page preprocess + OCR wrapper; parents never hold page bytes. |
 | `ocrPageV3` | limit 3 | `TOTAL_RETRIES = 2` | `attempt` param exposed; retries on `OcrEmptyResponseError`, `OcrValidationError` (when `attempt < TOTAL_RETRIES`), `RateLimitError` → `RetryAfterError`. `NonRetriableError` kills the page immediately. |
 | `pageHintsV3` | limit 3 | retries 1 | Never throws; returns `{ hints: null }` on any failure. |
-| `extractQuestionsV3` | default | default | `onFailure` marks document `failed`. LLM sub-passes (resolver, context-pass) catch their own errors and continue. |
+| `mergeEntitiesV3` | default | default | Invoked by `extractDocument` via `step.invoke`. Also has a standalone `v3/document/merge-entities` trigger for manual merge-stage runs. `onFailure` marks document `failed`. LLM sub-passes (resolver, context-pass) catch their own errors and continue. |
 
 ### 0.4 Step caching / `extraction_steps` table
 
-Both `ocrPageV3` and `extractQuestionsV3` write to `documentRepository.commands.upsertExtractionStep` (the `extraction_steps` table). Key fields: `documentId`, `fileId`, `pageId`, `stepName`, `fnVersion`, `stepInput`, `stepOutput`.
+`preprocessPageV3`, `ocrPageV3` and `mergeEntitiesV3` write to `documentRepository.commands.upsertExtractionStep` (the `extraction_steps` table). Key fields: `documentId`, `fileId`, `pageId`, `stepName`, `fnVersion`, `stepInput`, `stepOutput`.
 
 **Version gating is critical:**
-- Page-level steps are reusable only at `OCR_FN_VERSION` (currently `9`). A schema/prompt bump invalidates them.
+- Preprocess page-level rows are reusable only when `fnVersion === PREPROCESS_FN_VERSION` **and** `stepOutput.pipelineVersion === PIPELINE_VERSION`. A render/cleanup/encoder change must bump both (`v3/preprocess-page/preprocessing.ts` and `preprocess-page/func.ts`).
+- OCR page-level steps are reusable only at `OCR_FN_VERSION` (currently `9`). A schema/prompt bump invalidates them.
 - Document-level steps (stitch-probe, merge-questions, resolver-pass, context-pass, map-figures) are reusable only at `fnVersion === 3`.
 
 **What is cached where:**
+- Prepared page PNG + quality metadata → `PREPROCESS_PAGE_STEP_NAMES.PREPROCESS_PAGE` (`preprocess-page`)
 - OCR page stage-1 → `OCR_PAGE_STEP_NAMES.OCR_STAGE_1` (`ocr-stage-1`)
 - OCR page stage-2 → `OCR_PAGE_STEP_NAMES.OCR_STAGE_2` (`ocr-stage-2`)
 - OCR page merge → `OCR_PAGE_STEP_NAMES.OCR_MERGE` (`ocr-merge`)
 - OCR page figures → `OCR_PAGE_STEP_NAMES.EXTRACT_FIGURES` (`extract-figures`)
-- Document stitch probe → `EXTRACT_QUESTIONS_STEP_NAMES.STITCH_PROBE` (`stitch-probe`)
-- Document merge → `EXTRACT_QUESTIONS_STEP_NAMES.MERGE_QUESTIONS` (`merge-questions`)
-- Document resolver pass → `EXTRACT_QUESTIONS_STEP_NAMES.RESOLVER_PASS` (`resolver-pass`)
-- Document context pass → `EXTRACT_QUESTIONS_STEP_NAMES.CONTEXT_PASS` (`context-pass`)
-- Document map figures → `EXTRACT_QUESTIONS_STEP_NAMES.MAP_FIGURES` (`map-figures`)
+- Document stitch probe → `MERGE_ENTITIES_STEP_NAMES.STITCH_PROBE` (`stitch-probe`)
+- Document merge → `MERGE_ENTITIES_STEP_NAMES.MERGE_QUESTIONS` (`merge-questions`)
+- Document resolver pass → `MERGE_ENTITIES_STEP_NAMES.RESOLVER_PASS` (`resolver-pass`)
+- Document context pass → `MERGE_ENTITIES_STEP_NAMES.CONTEXT_PASS` (`context-pass`)
+- Document map figures → `MERGE_ENTITIES_STEP_NAMES.MAP_FIGURES` (`map-figures`)
 
-**Debugging nuance:** If you change a prompt/schema but forget to bump `OCR_FN_VERSION`, stale cached stage outputs will be reused and the new behavior will silently not take effect. Always check `fnVersion` on the cached rows when debugging "prompt change had no effect".
+**Debugging nuance:** If you change a prompt/schema but forget to bump `OCR_FN_VERSION`, stale cached stage outputs will be reused and the new behavior will silently not take effect. The same applies to `PREPROCESS_FN_VERSION` / `PIPELINE_VERSION` for page images. Always check `fnVersion` on the cached rows when debugging "my change had no effect".
 
 ---
 
-## 1. Function: processDocumentV3
+## 1. Function: extractDocument (parent / entry point)
 
-**File:** `src/inngest/functions/v3/process-document/func.ts`  
-**Event:** `v3/document/process` (`PROCESS_DOCUMENT_EVENT`)  
+**File:** `src/inngest/functions/v3/extract-document/func.ts`  
+**Event:** `v3/document/extract` (`EXTRACT_DOCUMENT_EVENT`)  
 **Event data:** `{ userId, documentId }`  
+**Concurrency:** limit 1, key `event.data.documentId` — a re-trigger queues behind the active run.  
 **Steps (in order):**
 
-### Step 1 — `mark-document-as-processing-files`
-**What it does:** Sets `documents.status = "processing_files"` for the given `documentId`/`userId`.  
+### Step 1 — `fetch-document-with-files`
+**What it does:** `documentRepository.queries.getDocumentWithFiles(db, documentId, userId)` (ownership-checked).
 **Nuances:**
-- No return value used downstream; purely a status transition.
-- If this fails, the document is stuck in `processing_files` (no automatic rollback). Check the documents table directly.
-- Runs before anything else; intended to prevent re-processing of an already-processing document, though there is no lock check at entry.
+- Only files with `upload_status = "uploaded"` are used. Rows from a failed/in-flight upload are never downloaded, counted or marked failed by this run.
+- If the document is missing or has no uploaded files → `mark-document-failed-no-files`, status `failed`, return `{ success: false }`.
 
-### Step 2 — `mark-files-as-running`
-**What it does:** Calls `documentRepository.commands.updateFileProcessingStatus(db, { documentId, status: "running" })` and returns the updated `docFiles` array.  
-**Nuances:**
-- **Critical guard:** if `!docFiles || docFiles.length === 0`, the function short-circuits: runs `mark-document-as-failed-no-files`, sets status `failed`, and returns `{ success: true, message: "No files found to process.", processedFiles: [] }`. Note it returns `success: true` even though no processing happened — callers must not treat `success` alone as "work done".
-- `docFiles` elements carry: `id`, `filename`, `mimeType`, `storagePath`.
+### Step 2 — `mark-document-processing-files` + `mark-file-running-${fileId}`
+**What it does:** Sets `documents.status = "processing_files"`, then sets each uploaded file to `running` individually.
 
-### Step 3 — `preprocess-file-${file.id}` (one per file, via `Promise.all`)
-**What it does:** For each file:
-1. `supabaseStorageClient.downloadSingle(file.storagePath)` → downloads the file blob.
-2. Throws if `!downloaded || !downloaded.data` ("Failed to download file from storage path").
-3. `processFileBlob(downloaded.data, file.mimeType)` → rasterizes to normalized WEBP page images (see `preprocessing.ts` below).
-4. Uploads each page to Supabase storage at `PDFStoragePathsRetriever.getDocumentFilePageSourceUrl(userId, documentId, file.id, "webp", page.pageNumber)` with `upsert: true`, `contentType: page.contentType`.
-5. Returns `{ id, filename, totalPages, pages: [{ pageNumber, storagePath, width, height, contentType }] }`.
+### Step 3 — `inspect-file-${fileId}` (one per file)
+**What it does:**
+1. `supabaseStorageClient.downloadSingle(file.storagePath)`.
+2. `inspectFile(buffer)` from `v3/preprocess-page/preprocessing.ts`:
+   - `file-type` sniffs the **real** type from magic bytes (a renamed `.jpg` that is really a PDF is processed as a PDF).
+   - PDF: PDFium opens the document and reads `getPageCount()` only. **No page is rendered and no bitmap is allocated.**
+   - Images: always one page; not decoded during inspection.
+3. Returns `{ mime, pageCount }`.
 
 **Nuances / error sources:**
-- **PDF path:** `renderPdfToImages(buffer, scale=2.5)` uses PDFium WASM (`@hyzyla/pdfium`). Each page is rendered via `page.render({ scale, render: ... })` which feeds raw RGBA into Sharp → WEBP (quality 85, lossless). `document.destroy()` always runs in `finally` to release native/WASM memory — if this leaks, warm containers bloat memory.
-- **Image path:** `normalizeStandaloneImage(buffer)` → single page, `pageNumber: 1`.
-- **Unsupported mime:** throws `Unsupported file type for processing: ${mimeType}` — this aborts the whole `Promise.all` and the function fails (no per-file try/catch).
-- `MAX_INPUT_PIXELS = 100_000_000` and `MAX_OCR_PIXELS = 10_000_000`: oversized images throw before OCR. A huge scanned page can fail here with "Image is too large to process".
-- `sharp.trim({ threshold: 10 })` trims borders before resize; a fully-blank page may produce degenerate dimensions → `_requireDimensions` throws.
-- Each `preprocess-file-*` step is independent; one file failing fails the whole `Promise.all` and the function (no partial success).
-- Timing logs emitted per sub-operation (`downloadSingle`, `processFileBlob`, `uploadSinglePage`) — useful for pinpointing slow steps.
+- **Deterministic rejections are returned, not thrown**, so Inngest does not retry the same bytes: unsupported type, unopenable/password-protected/damaged PDF, PDF with no pages, or a PDF over `MAX_PDF_PAGES` (100). The file is marked `failed` and the other files continue.
+- A transient download/inspection error is retried by Inngest; if it still fails, that file is marked `failed` and other files continue.
+- The declared upload MIME is never trusted for processing. The sniffed `mime` is what downstream sees.
 
-### Step 4 — `mark-files-as-completed`
-**What it does:** Sets all files' processing status to `completed`, returns the files.  
-**Nuances:** Runs after all `preprocess-file-*` steps complete (Promise.all barrier). If any preprocess step threw, this never runs and files stay in `running` — a stuck state to check when debugging.
+### Step 4 — `fetch-existing-file-pages` + `reconcile-file-pages`
+**What it does:** Reads all `file_pages` rows for the usable files, then `planFilePages(...)`:
+- Creates missing rows for `1..pageCount`.
+- **Reuses existing rows and their ids**, preserving cached `extraction_steps` and completed OCR.
+- Deletes duplicate rows and rows above a shrunken page count via `deleteFilePagesByIds` (cascades page-scoped extraction steps).
+- New rows use the DB default `ocr_status = "pending"`.
+**Nuances:** There is no DB unique constraint on `(file_id, page_no)`, so reconciliation must stay in `planFilePages`; do not "just insert" on a re-trigger.
 
-### Step 5 — `create-ready-pages`
-**What it does:** Iterates `processedFiles[*].pages[*]` and inserts `file_pages` rows via `documentRepository.commands.createManyFilePages(db, data)` where each row is `{ id: generateUUIDv7(), fileId, pageNo }`. Returns `createdPages`.  
+### Step 5 — fan-out `process-page-${page.id}` (`step.invoke`, one per page)
+**What it does:** Invokes `processPageV3` once per page with `{ userId, documentId, fileId, fileName, pageId, pageNo, storagePath, mimeType }`.
 **Nuances:**
-- `pageNo` comes from `page.pageNumber as number` (1-based).
-- **Guard:** if `pages.length === 0` → runs `mark-document-as-failed-no-pages`, status `failed`, returns `{ success: false, ... }`. Again `success: false` here but the earlier no-files branch returned `success: true`.
-- These rows are what `extractQuestionsV3` later reads via `getDocumentWithPages`.
+- Preprocessing and OCR overlap *across* pages (page B renders while page A waits on Gemini); within a page they are sequential.
+- The parent only stores the compact `ProcessPageResult` (ids, path, dimensions, status flags) — never OCR text or image bytes.
+- If no pages are planned → `mark-document-failed-no-pages`, status `failed`, return.
 
-### Step 6 — `trigger-extract-questions` (`step.sendEvent`)
-**What it does:** Emits `EXTRACT_QUESTIONS_EVENT_V3` (`v3/documents/extract`) with `{ userId, documentId }`.  
+### Step 6 — `mark-file-completed-${fileId}` (one per usable file)
+**What it does:** Sets each usable file to `completed` once all of its page children returned.
+**Nuances:** OCR failures do **not** prevent this; `mergeEntitiesV3` retries failed pages.
+
+### Step 7 — `mark-document-extracting-questions`
+**What it does:** Sets `documents.status = "extracting_questions"`.
+
+### Step 8 — `merge-entities` (`step.invoke`)
+**What it does:** Invokes `mergeEntitiesV3` with `{ userId, documentId }` and waits for it.
 **Nuances:**
-- `step.sendEvent` is fire-and-forget from this function's perspective; the extract function is invoked asynchronously by Inngest.
-- This is the handoff from processing to extraction. If `extractQuestionsV3` is not registered/deployed, the event is consumed by nothing and the document stays "completed" (pages created) with no questions.
-- `processDocumentV3` returns `{ success: true, documentId, processedFiles }` — it does **not** wait for extraction to finish.
+- This is `step.invoke`, not `step.sendEvent`: the parent barrier waits for the merge stage, and the merge stage owns the final `completed` / `failed` status.
+- `mergeEntitiesV3` rebuilds the full page set from `file_pages` + `extraction_steps`, so it does not re-OCR pages that completed above.
+- Any unhandled parent failure runs `onFailure`, which marks the document `failed`.
 
 ---
 
-### Preprocessing helper — `src/inngest/functions/v3/process-document/preprocessing.ts`
+## 1a. Function: preprocessPageV3
 
-Not an Inngest step itself, but called inside `preprocess-file-*`. Key functions:
+**File:** `src/inngest/functions/v3/preprocess-page/func.ts`  
+**Event:** `v3/page/preprocess` (`PREPROCESS_PAGE_EVENT`) — normally reached via `step.invoke` from `processPageV3`  
+**Event data:** `{ userId, documentId, fileId, fileName, pageId, pageNo, storagePath, mimeType }`  
+**Concurrency:** 4 | **Retries:** 2
 
-- `processFileBlob(blob, mimeType)` — dispatcher: PDF → `renderPdfToImages`; image/* → `normalizeStandaloneImage`; else throw.
-- `renderPdfToImages(pdfBuffer, scale=2.5)` — PDFium WASM render, per page → Sharp WEBP.
-- `normalizeStandaloneImage(imageBuffer)` — Sharp normalize (rotate, trim, optional resize, sharpen, webp 85 lossless).
-- `_normalizeImageBuffer` — the core pipeline: rotate → metadata → trim → optional resize (lanczos3, `withoutEnlargement: true`) → sharpen → webp.
-- `_requireDimensions` — throws if width/height missing (never silently zero-pixel).
+### Cache check — `check-preprocess-cache`
+Looks up `extraction_steps` with `stepName = "preprocess-page"`, the page/file/document ids, `fnVersion === PREPROCESS_FN_VERSION` (currently `2`) and `stepOutput.pipelineVersion === PIPELINE_VERSION` (currently `"v2"`). It also verifies the PNG still exists in storage. A hit skips download/render entirely.
 
-**Debugging:** `pdfiumLibraryPromise` is module-level cached across warm invocations. If PDFium init fails once, the promise stays rejected for the container lifetime (caches the failure) — restart the container to recover.
+### `render-and-upload-page` (one step)
+1. Downloads the **original** upload (never modified).
+2. `preparePage(source, pageNo - 1)` → exactly one PNG + metadata.
+3. Uploads to the deterministic path from `PDFStoragePathsRetriever.getDocumentFilePageSourceUrl(userId, documentId, fileId, "png", pageNo)` with `upsert: true`, `contentType: "image/png"`.
+**Nuance:** the page `Buffer` never crosses the step boundary — only paths and metadata leave this step.
+
+### `cache-preprocess-result`
+Upserts `{ kind, isColour, blurScore, warnings, width, height, storagePath, contentType, pipelineVersion }` into `extraction_steps`. Cache-write failure is warn-only.
+
+---
+
+## 1b. Function: processPageV3
+
+**File:** `src/inngest/functions/v3/process-page/func.ts`  
+**Event:** `v3/page/process` (`PROCESS_PAGE_EVENT`) — normally reached via `step.invoke` from `extractDocument`  
+**Concurrency:** 6 | **Retries:** 1
+
+1. `step.invoke(preprocess-page-${pageId})` → prepared PNG path.
+2. `step.invoke(ocr-page-${pageId})` with that PNG path.
+3. Returns the compact `ProcessPageResult` (`pageId`, `fileId`, `pageNo`, `storagePath`, `width`, `height`, `status`, `survivedValidation`, `isRelevant`).
+
+---
+
+### Preprocessing module — `v3/preprocess-page/preprocessing.ts`
+
+Not an Inngest step itself; called by `inspectFile` (step 3 above) and `preparePage` (inside `preprocessPageV3`).
+
+- `inspectFile(buffer)` → `{ mime, pageCount }`. Real type + PDF page count only; renders nothing.
+- `preparePage(buffer, pageIndex)` → one lossless PNG + metadata. `pageIndex` is 0-based; images accept only `0`, PDFs are range-checked (`RangeError` otherwise).
+- **PDF:** page size in points → render at **300 DPI** capped at **12 MP** → flatten onto white → classify `digital` vs `scanned` by near-white share.
+  - `digital` → grayscale only (keep colour only when it carries meaning); no sharpen/contrast changes.
+  - `scanned` → photo cleanup.
+- **Image:** sniff/decode (HEIC via `heic-decode`), EXIF rotate, sRGB, flatten white, long edge to **3000 px** without enlarging, then cleanup. Warnings: `low_resolution` (<1200 px) and `blurry` (Laplacian variance <100).
+- **Cleanup (scans/photos only):** grayscale unless colour matters → illumination flatten (two sharp pipelines) → `normalise({ lower: 1, upper: 99 })` → `sharpen({ sigma: 0.8 })`.
+- **One PNG encode at the end.** Never trim, never WebP/JPEG, never extract the PDF text layer, never create display/thumbnail copies.
+- `PIPELINE_VERSION = "v2"`. PDFium documents are destroyed in a `finally`; a failed PDFium init is not cached forever.
+
+**Debugging:** cached `preprocess-page` rows from the old WebP pipeline are invalidated by the version bump. If a prepared image looks stale, check both `fnVersion` and `pipelineVersion` on the row.
 
 ---
 
@@ -230,7 +290,7 @@ shouldRunStage2 = hasContentToAnalyse (entities.length > 0)
 - `ocrStatus = "completed"` if `stage1.rawText` truthy else `"failed"`.
 - `survivedValidation = stage1.survivedValidation && !!mergedData` — **both** stage-1 validation AND a successful merge are required. A page with good text but failed stage-2 merge has `survivedValidation = false`.
 - `ocrModel = llmService.model` (Gemini 3.5 Flash Lite).
-- This is the DB record that `extractQuestionsV3` reads via `page.ocrText` / `page.ocrStatus` / `page.survivedValidation`.
+- This is the DB record that `mergeEntitiesV3` reads via `page.ocrText` / `page.ocrStatus` / `page.survivedValidation`.
 
 ### Step 4 — `extract-figures-from-page` (conditional)
 **Runs only when:** `extraction.survivedValidation && mergedPage && hasResolvedFigures` where `hasResolvedFigures` = any entity block has question/solution/option figures.
@@ -275,12 +335,14 @@ shouldRunStage2 = hasContentToAnalyse (entities.length > 0)
 
 ---
 
-## 4. Function: extractQuestionsV3
+## 4. Function: mergeEntitiesV3
 
-**File:** `src/inngest/functions/v3/extract-questions/func.ts`  
-**Event:** `v3/documents/extract` (`EXTRACT_QUESTIONS_EVENT`)  
+**File:** `src/inngest/functions/v3/merge-entities/func.ts`  
+**Event:** `v3/document/merge-entities` (`MERGE_ENTITIES_EVENT`) — **standalone merge-stage trigger only**. On the normal path `extractDocument` calls this function with `step.invoke`.  
 **Event data:** `{ userId, documentId }`  
 **Has `onFailure`:** marks document `failed` via `step.run("mark-document-failed-on-error")`.
+
+> Do not send `v3/document/merge` to start a document. It skips inspection, page preparation and OCR fan-out. Send `v3/document/extract` to start the parent pipeline (`extractDocument`, id `extract-functions`).
 
 **Pipeline phases (steps in order):**
 
@@ -307,7 +369,7 @@ shouldRunStage2 = hasContentToAnalyse (entities.length > 0)
 - Else → log "All pages already completed OCR. Proceeding directly to merge."
 
 **Nuances:**
-- `step.invoke` (not `step.sendEvent`) — waits for the invoked function to complete and returns its result (fan-in). This is the synchronization barrier: extractQuestionsV3 does not proceed until all OCR pages finish.
+- `step.invoke` (not `step.sendEvent`) — waits for the invoked function to complete and returns its result (fan-in). This is the synchronization barrier: mergeEntitiesV3 does not proceed until all OCR pages finish.
 - A page is considered "already completed" only if ALL four conditions hold. If `survivedValidation === false` but ocrStatus completed, it gets re-OCR'd.
 - On re-run after partial failure, only the incomplete pages are re-invoked; completed pages reuse their DB `ocrText`.
 
@@ -341,7 +403,7 @@ shouldRunStage2 = hasContentToAnalyse (entities.length > 0)
 - If any → `mark-document-failed-incomplete-pages`, status `failed`, **throw `OcrPageFailedError`** (first failed page). This aborts before merging.
 
 **Nuances:**
-- `OcrPageFailedError` is thrown (not caught) → triggers `extractQuestionsV3.onFailure` → document marked `failed`.
+- `OcrPageFailedError` is thrown (not caught) → triggers `mergeEntitiesV3.onFailure` → document marked `failed`.
 - One bad page fails the whole document: no partial question extraction.
 
 ### Phase E — Page hints + stitch complexity probe
@@ -525,7 +587,7 @@ shouldRunStage2 = hasContentToAnalyse (entities.length > 0)
   - Tier 3 = pure separate-and-flag, no LLM adjudicator (`usesAdjudicator: false`).
   - `usesLlm` true only when resolver or context conditional stages exist.
 
-### 5.4 Merge/stitch core — `src/inngest/functions/v3/extract-questions/resolve-entities.ts`
+### 5.4 Merge/stitch core — `src/inngest/functions/v3/merge-entities/resolve-entities.ts`
 Pure pipeline: **COLLECT → CLUSTER → RECONCILE → EMIT**.
 - **Domain segments:** contiguous numbering streams within a file; detected ordering-based (`maybeAdvanceDomain`). Content rift = multiple question sets numbered from 1 again; segments prevent cross-attachment.
 - **Cluster key:** `fileId :: domain :: sectionLabel :: pathKey`.
@@ -533,13 +595,13 @@ Pure pipeline: **COLLECT → CLUSTER → RECONCILE → EMIT**.
 - **Path tree:** per-section parent/child/sibling via path chain; phantom nodes for unprinted ancestors.
 - Output: `StitchResult { questions[], unresolved[], warnings[], figureScopes? }`.
 
-### 5.5 Resolver — `src/inngest/functions/v3/extract-questions/resolver.ts`
+### 5.5 Resolver — `src/inngest/functions/v3/merge-entities/resolver.ts`
 LLM call over `UnresolvedEntity[]` with neighboring context + raw page OCR text. Output: `resolve`/`discard` per entity with full question content. Resolver never edits successfully stitched questions — only leftovers. Resolver-recovered questions: `pathKey: "resolved:${id}"`, `needsReview: true`, no figure data.
 
-### 5.6 Context pass — `src/inngest/functions/v3/extract-questions/context-pass.ts`
+### 5.6 Context pass — `src/inngest/functions/v3/merge-entities/context-pass.ts`
 Post-stitch review of questions with issues (`missing_figure`, `incomplete_text`). Sends text only: question, issues, parent stem, stage-2 figure descriptions, neighbors. Model outputs `requiresParentFigure`, `textStatus` (resolved/unresolved/not_applicable), `resolvedText`, `notes`. `applyContextPass` mutates questions: inherits parent figures, rewrites resolved text, marks unresolved as needsReview, refreshes readiness.
 
-### 5.7 Readiness — `src/inngest/functions/v3/extract-questions/readiness.ts`
+### 5.7 Readiness — `src/inngest/functions/v3/merge-entities/readiness.ts`
 Single source of truth for `is_ready` / `not_ready_reason`.
 - **READINESS_REASONS:** `missing question`, `missing option`, `missing solution`, `missing answer key`.
 - `deriveReadiness`: missing question if no question text AND no question figures; missing option if hasOptions but 0 options; missing solution if no solution text AND no answer (answerKey or answerValue); missing answer key if no answer. `isReady = reasons.length === 0`.
@@ -548,7 +610,7 @@ Single source of truth for `is_ready` / `not_ready_reason`.
 - **TEXT_FAILURE_REASONS:** `incomplete_text` (survived context pass as unresolved).
 - `buildFailureReasons` combines all three into the persisted array.
 
-### 5.8 Figure mapping — `src/inngest/functions/v3/extract-questions/figures.ts`
+### 5.8 Figure mapping — `src/inngest/functions/v3/merge-entities/figures.ts`
 - `figureKey(scopeId, pathKey) = "${scopeId}::${pathKey}"` — scope-scoped so "3" of different papers don't collide.
 - `figureScope(fileId, scopes)` — returns paired scope or the fileId itself.
 - `mapExtractedFiguresToQuestions(...)` — two-pass matching (see Phase I), consume-each-figure-once, option diagrams keyed by letter, question/solution joined with commas.
@@ -571,13 +633,13 @@ Merged two-stage output. Entities: `path`, `passage`, `question` (text/figures/m
 | `OcrValidationError` | ocr-page/errors.ts | Stage-1 or stage-2 schema validation failed; carries validationErrors, entityIndex, rawOutput, stage | Yes while attempts remain; stage-1 final attempt degrades best-effort; stage-2 final attempt → `NonRetriableError` | Page retried or degrades / dies |
 | `OcrMergeError` | ocr-page/errors.ts | Stage-1/stage-2 merge path mismatch | **No** → wrapped in `NonRetriableError` | Page dies immediately |
 | `NonRetriableError` | inngest | Merge failure, stage-2 final validation failure | No | Fails page/ocrPage invocation |
-| `OcrPageFailedError` | ocr-page/errors.ts | (constructed in extractQuestionsV3) one or more pages failed OCR | No | Fails extractQuestionsV3 → document marked failed |
-| `QuestionPersistError` | extract-questions/errors.ts | DB save of questions failed | No | Fails extractQuestionsV3 → document marked failed |
-| `QuestionMergeError` | extract-questions/errors.ts | Exported; merge-level errors | — | Caller-defined |
+| `OcrPageFailedError` | ocr-page/errors.ts | (constructed in mergeEntitiesV3) one or more pages failed OCR | No | Fails mergeEntitiesV3 → document marked failed |
+| `QuestionPersistError` | merge-entities/errors.ts | DB save of questions failed | No | Fails mergeEntitiesV3 → document marked failed |
+| `QuestionMergeError` | merge-entities/errors.ts | Exported; merge-level errors | — | Caller-defined |
 | `RetryAfterError` | inngest | Gemini `RateLimitError` | Yes (Inngest schedules retry) | Page retried after delay |
-| `ChapterResolutionError` | extract-questions/errors.ts | Chapter resolve/create failure | No | — |
+| `ChapterResolutionError` | merge-entities/errors.ts | Chapter resolve/create failure | No | — |
 
-**Retry accounting:** `ocrPageV3` declares `retries: TOTAL_RETRIES` (2). Inngest `attempt` is 0-indexed. So attempt 0 and 1 throw retriable errors; attempt 2 (final) either degrades (stage-1) or throws `NonRetriableError` (stage-2) / `OcrPageFailedError`-adjacent. If all retries exhausted, Inngest marks the invocation failed and `extractQuestionsV3` sees that page as `status !== "completed"` → `failedPages` → document failed.
+**Retry accounting:** `ocrPageV3` declares `retries: TOTAL_RETRIES` (2). Inngest `attempt` is 0-indexed. So attempt 0 and 1 throw retriable errors; attempt 2 (final) either degrades (stage-1) or throws `NonRetriableError` (stage-2) / `OcrPageFailedError`-adjacent. If all retries exhausted, Inngest marks the invocation failed and `mergeEntitiesV3` sees that page as `status !== "completed"` → `failedPages` → document failed.
 
 ---
 
@@ -587,15 +649,16 @@ Merged two-stage output. Entities: `path`, `passage`, `question` (text/figures/m
 
 | stepName | fnVersion | scope | written by | cached/reused by |
 |---|---|---|---|---|
+| `preprocess-page` | `PREPROCESS_FN_VERSION` (2) + `pipelineVersion` | page | preprocessPage | preprocessPage cache check |
 | `ocr-stage-1` | `OCR_FN_VERSION` (9) | page | ocrPage stage-1 | ocrPage stage-1 cache lookup |
 | `ocr-stage-2` | `OCR_FN_VERSION` | page | ocrPage stage-2 | ocrPage stage-2 cache lookup |
 | `ocr-merge` | `OCR_FN_VERSION` | page | ocrPage merge | ocrPage merge cache lookup |
 | `extract-figures` | `OCR_FN_VERSION` | page | ocrPage figures | ocrPage figures cache lookup |
-| `stitch-probe` | `3` | document | extractQuestions probe | extractQuestions docStepsByName |
-| `merge-questions` | `3` | document | extractQuestions merge | extractQuestions docStepsByName |
-| `resolver-pass` | `3` | document | extractQuestions resolver | extractQuestions docStepsByName |
-| `context-pass` | `3` | document | extractQuestions context-pass | extractQuestions docStepsByName |
-| `map-figures` | `3` | document | extractQuestions figure map | (not re-read) |
+| `stitch-probe` | `3` | document | mergeEntitiesV3 probe | mergeEntitiesV3 docStepsByName |
+| `merge-questions` | `3` | document | mergeEntitiesV3 merge | mergeEntitiesV3 docStepsByName |
+| `resolver-pass` | `3` | document | mergeEntitiesV3 resolver | mergeEntitiesV3 docStepsByName |
+| `context-pass` | `3` | document | mergeEntitiesV3 context-pass | mergeEntitiesV3 docStepsByName |
+| `map-figures` | `3` | document | mergeEntitiesV3 figure map | (not re-read) |
 
 All cache reads are **warn-only on write failure** — a failed `upsertExtractionStep` never fails a page/document; it just forces recomputation next run.
 
@@ -603,16 +666,18 @@ All cache reads are **warn-only on write failure** — a failed `upsertExtractio
 `ocr_status` (running/completed/failed), `ocr_text`, `ocr_model`, `survived_validation`, `is_relevant`, `fn_version`.
 
 ### `documents.status` lifecycle
-`processing_files` → `extracting_questions` → `merging_questions` → `completed` (or `failed` at any branch).
+`queued` (set by `documentsService.processDocument`) → `processing_files` → `extracting_questions` → `merging_questions` → `completed` (or `failed` at any branch). `extractDocument` sets the first four; `mergeEntitiesV3` sets the last two.
 
 ---
 
 ## 8. Concurrency & idempotency cheat sheet
 
-- **processDocumentV3:** concurrency keyed by `documentId` (limit 3) — same document serializes across parallel uploads; different documents parallel.
-- **ocrPageV3:** concurrency limit 3 (global). `step.invoke` from extractQuestionsV3 waits for completion — fan-out bounded by 3, fan-in barrier.
+- **extractDocument:** concurrency keyed by `documentId`, **limit 1** — one run per document; a re-trigger queues behind the active run instead of double-creating pages. Different documents still run in parallel.
+- **preprocessPageV3:** concurrency limit 4; one page per run. Version-gated cache skips download/render when `fnVersion` + `pipelineVersion` match and the PNG still exists.
+- **processPageV3:** concurrency limit 6; wraps preprocess + OCR per page.
+- **ocrPageV3:** concurrency limit 3 (global). `step.invoke` from mergeEntitiesV3 waits for completion — fan-out bounded by 3, fan-in barrier.
 - **pageHintsV3:** concurrency limit 3, retries 1, never fatal.
-- **Idempotency:** extractQuestionsV3 skips already-completed pages (`ocrStatus=completed`, non-empty ocrText, survivedValidation !== false) and resumes from `merging_questions` when appropriate. Re-running after partial failure only re-OCRs incomplete pages. `upsertExtractionStep` is keyed by (document/file/page, stepName) — re-runs overwrite.
+- **Idempotency:** `file_pages` rows are reconciled (existing ids reused; duplicates/stale rows deleted), not recreated. `preprocess-page` skips when cached at the current versions. mergeEntitiesV3 skips already-completed pages (`ocrStatus=completed`, non-empty ocrText, survivedValidation !== false) and resumes from `merging_questions` when appropriate. Re-running after partial failure only re-OCRs incomplete pages. `upsertExtractionStep` is keyed by (document/file/page, stepName) — re-runs overwrite.
 
 ---
 

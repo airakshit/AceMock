@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { resolveEntities } from "../src/inngest/functions/v3/extract-questions/resolve-entities";
+import { resolveEntities } from "../src/inngest/functions/v3/merge-entities/resolve-entities";
 import type { OcrPageResult } from "../src/inngest/functions/v3/ocr-page/types";
 
 const BOUNDARY = {
@@ -50,9 +50,9 @@ describe("stitcher: printed-path inheritance", () => {
     });
 
     expect(result.questions.map((q) => q.label)).toEqual(["4(i)", "4(ii)"]);
-    expect(result.questions.flatMap((q) => q.reviewReasons ?? [])).not.toContain(
-      "path-inherited:ancestors from page 2",
-    );
+    expect(
+      result.questions.flatMap((q) => q.reviewReasons ?? []),
+    ).not.toContain("path-inherited:ancestors from page 2");
     expect(result.questions.filter((q) => q.needsReview)).toHaveLength(0);
   });
 });

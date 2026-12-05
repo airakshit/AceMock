@@ -1,5 +1,5 @@
 /**
- * V3 extract-questions types — PATH-BASED resolved questions.
+ * V3 merge-entities types — PATH-BASED resolved questions.
  */
 import type { QuestionOptionData } from "@/features/questions/types";
 import type { QuestionFailureReason } from "@/db/schemas/questions/questions";

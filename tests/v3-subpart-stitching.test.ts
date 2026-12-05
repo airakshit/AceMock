@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { resolveEntities } from "../src/inngest/functions/v3/extract-questions/resolve-entities";
-import { mapExtractedFiguresToQuestions } from "../src/inngest/functions/v3/extract-questions/figures";
+import { resolveEntities } from "../src/inngest/functions/v3/merge-entities/resolve-entities";
+import { mapExtractedFiguresToQuestions } from "../src/inngest/functions/v3/merge-entities/figures";
 import { pathKey } from "../src/inngest/functions/v3/ocr-page/path-utils";
 import type { ExtractedFigure } from "../src/inngest/functions/v3/ocr-page/extract-figures";
 import type { OcrPageResult } from "../src/inngest/functions/v3/ocr-page/types";
@@ -60,7 +60,11 @@ function answerRow(path: string[], answerKey: string) {
 }
 
 let figureSeq = 0;
-function figure(fileId: string, pageNo: number, path: string[]): ExtractedFigure {
+function figure(
+  fileId: string,
+  pageNo: number,
+  path: string[],
+): ExtractedFigure {
   figureSeq += 1;
   return {
     fileId,

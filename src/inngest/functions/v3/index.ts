@@ -1,27 +1,29 @@
 import { OCR_PAGE_STEP_NAMES, type OcrPageStepMeta } from "./ocr-page/steps";
 import {
-  EXTRACT_QUESTIONS_STEP_NAMES,
-  type ExtractQuestionsStepMeta,
-} from "./extract-questions/steps";
+  MERGE_ENTITIES_STEP_NAMES,
+  type MergeEntitiesStepMeta,
+} from "./merge-entities/steps";
 import {
-  PROCESS_DOCUMENT_STEP_NAMES,
-  type ProcessDocumentStepMeta,
-} from "./process-document/steps";
+  PREPROCESS_PAGE_STEP_NAMES,
+  type PreprocessPageStepMeta,
+} from "./preprocess-page/steps";
 
 export * from "./ocr-page";
-export * from "./extract-questions";
-export * from "./process-document";
+export * from "./merge-entities";
 export * from "./stitch";
+export * from "./extract-document";
+export * from "./preprocess-page";
+export * from "./process-page";
 
 export const V3_STEP_NAMES = {
   ...OCR_PAGE_STEP_NAMES,
-  ...EXTRACT_QUESTIONS_STEP_NAMES,
-  ...PROCESS_DOCUMENT_STEP_NAMES,
+  ...MERGE_ENTITIES_STEP_NAMES,
+  ...PREPROCESS_PAGE_STEP_NAMES,
 } as const;
 
 export type V3StepName = (typeof V3_STEP_NAMES)[keyof typeof V3_STEP_NAMES];
 
 export type V3StepMeta =
   | OcrPageStepMeta
-  | ExtractQuestionsStepMeta
-  | ProcessDocumentStepMeta;
+  | MergeEntitiesStepMeta
+  | PreprocessPageStepMeta;

@@ -1,13 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { mapExtractedFiguresToQuestions } from "../src/inngest/functions/v3/extract-questions/figures";
-import type { ResolvedQuestion } from "../src/inngest/functions/v3/extract-questions/types";
+import { mapExtractedFiguresToQuestions } from "../src/inngest/functions/v3/merge-entities/figures";
+import type { ResolvedQuestion } from "../src/inngest/functions/v3/merge-entities/types";
 import type { ExtractedFigure } from "../src/inngest/functions/v3/ocr-page/extract-figures";
 
 const box = { xMin: 0.1, yMin: 0.2, xMax: 0.5, yMax: 0.6 };
 
-function question(
-  overrides: Partial<ResolvedQuestion> = {},
-): ResolvedQuestion {
+function question(overrides: Partial<ResolvedQuestion> = {}): ResolvedQuestion {
   return {
     fileId: "file-a",
     pageNos: [4],
@@ -24,9 +22,7 @@ function question(
   };
 }
 
-function figure(
-  overrides: Partial<ExtractedFigure> = {},
-): ExtractedFigure {
+function figure(overrides: Partial<ExtractedFigure> = {}): ExtractedFigure {
   return {
     pathKey: JSON.stringify(["3"]),
     path: ["3"],
@@ -142,9 +138,9 @@ describe("v3 figure attribution is file-scoped", () => {
 
     const map = mapExtractedFiguresToQuestions([qa, qb], figures);
 
-    expect(
-      map.get(qa.recordKey ?? qa.pathKey)?.optionDiagrams.A,
-    ).toBe("opt-a.png");
+    expect(map.get(qa.recordKey ?? qa.pathKey)?.optionDiagrams.A).toBe(
+      "opt-a.png",
+    );
     expect(qb.options.length).toBe(1);
     expect(map.has(qb.recordKey ?? qb.pathKey)).toBe(false);
   });

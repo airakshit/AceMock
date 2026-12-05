@@ -3,14 +3,12 @@ import {
   applyContextPass,
   buildContextPassPrompt,
   type ContextPassVerdict,
-} from "../src/inngest/functions/v3/extract-questions/context-pass";
-import type { ResolvedQuestion } from "../src/inngest/functions/v3/extract-questions/types";
+} from "../src/inngest/functions/v3/merge-entities/context-pass";
+import type { ResolvedQuestion } from "../src/inngest/functions/v3/merge-entities/types";
 
 const parentBox = { xMin: 0.1, yMin: 0.2, xMax: 0.3, yMax: 0.4 };
 
-function question(
-  overrides: Partial<ResolvedQuestion> = {},
-): ResolvedQuestion {
+function question(overrides: Partial<ResolvedQuestion> = {}): ResolvedQuestion {
   return {
     fileId: "file-1",
     pageNos: [1],
@@ -310,7 +308,7 @@ describe("v3 context pass: prompt", () => {
   it("passes text and figure descriptions, never an image", () => {
     const prompt = buildContextPassPrompt([
       {
-        id: "d0|A|[\"4\",\"ii\"]",
+        id: 'd0|A|["4","ii"]',
         label: "4(ii)",
         question: "Find the current through R1.",
         options: ["A. $2\\text{ A}$", "B. $4\\text{ A}$"],

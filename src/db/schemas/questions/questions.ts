@@ -27,7 +27,7 @@ export const questionDifficutlyEnum = pgEnum("question_difficulty_enum", [
  * array of these values.
  *
  * Groups (the pipeline codes in
- * src/inngest/functions/v3/extract-questions/readiness.ts — sync asserted
+ * src/inngest/functions/v3/merge-entities/readiness.ts — sync asserted
  * by tests):
  * - readiness gaps:    "missing question" | "missing option" |
  *                      "missing solution" | "missing answer key"

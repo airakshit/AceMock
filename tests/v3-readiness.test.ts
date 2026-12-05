@@ -1,22 +1,18 @@
 import { describe, expect, it } from "vitest";
 
-import { resolveEntities } from "../src/inngest/functions/v3/extract-questions/resolve-entities";
+import { resolveEntities } from "../src/inngest/functions/v3/merge-entities/resolve-entities";
 import {
   buildFailureReasons,
   deriveReadiness,
   isMissingText,
-} from "../src/inngest/functions/v3/extract-questions/readiness";
+} from "../src/inngest/functions/v3/merge-entities/readiness";
 
 const BOUNDARY = {
   top: { cutoff: false, firstLabelPath: null },
   bottom: { lastLabelPath: null, lastPieceCutOff: false },
 };
 
-function page(
-  fileId: string,
-  pageNo: number,
-  entities: unknown[],
-): unknown {
+function page(fileId: string, pageNo: number, entities: unknown[]): unknown {
   return {
     pageNo,
     pageId: `${fileId}-p${pageNo}`,
@@ -66,9 +62,7 @@ describe("v3 readiness: answer-row amendment", () => {
     const result = resolveEntities({
       files: [{ fileId, fileName: "questions.pdf" }],
       pages: [
-        page(fileId, 1, [
-          question(["5"], "A printed question.", true),
-        ]),
+        page(fileId, 1, [question(["5"], "A printed question.", true)]),
         page(fileId, 2, [answerRow(["5"], "B")]),
       ],
     });
@@ -192,12 +186,7 @@ describe("v3 readiness: buildFailureReasons", () => {
   });
 
   it("omits null figure and text reasons", () => {
-    const reasons = buildFailureReasons(
-      ["missing solution"],
-      null,
-      null,
-    );
+    const reasons = buildFailureReasons(["missing solution"], null, null);
     expect(reasons).toEqual(["missing solution"]);
   });
 });
-

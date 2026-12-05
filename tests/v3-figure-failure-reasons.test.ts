@@ -10,7 +10,7 @@ import {
   FIGURE_FAILURE_REASONS,
   READINESS_REASONS,
   TEXT_FAILURE_REASONS,
-} from "../src/inngest/functions/v3/extract-questions/readiness";
+} from "../src/inngest/functions/v3/merge-entities/readiness";
 
 /**
  * `FAILURE_REASONS` in the questions DB schema is the SINGLE source of
@@ -35,11 +35,12 @@ describe("failure reasons: pipeline <-> db enum sync", () => {
   });
 
   it("buildFailureReasons combines readiness + figure codes", () => {
-    expect(buildFailureReasons(["missing solution", "missing answer key"], null)).toEqual([
-      "missing solution",
-      "missing answer key",
+    expect(
+      buildFailureReasons(["missing solution", "missing answer key"], null),
+    ).toEqual(["missing solution", "missing answer key"]);
+    expect(buildFailureReasons([], "figure_unresolved")).toEqual([
+      "figure_unresolved",
     ]);
-    expect(buildFailureReasons([], "figure_unresolved")).toEqual(["figure_unresolved"]);
     expect(buildFailureReasons([], null, "incomplete_text")).toEqual([
       "incomplete_text",
     ]);
@@ -52,9 +53,9 @@ describe("failure reasons: pipeline <-> db enum sync", () => {
   });
 
   it("derivation: figureNotFound true -> figure_unresolved", () => {
-    expect(
-      deriveFigureFailureReason({ figureNotFound: true }),
-    ).toBe("figure_unresolved");
+    expect(deriveFigureFailureReason({ figureNotFound: true })).toBe(
+      "figure_unresolved",
+    );
     // Stage 2 judged the entity needs no figure: no issue.
     expect(deriveFigureFailureReason({ figureNotFound: false })).toBeNull();
     // No figure verdict at all — no reason.

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { resolveEntities } from "../src/inngest/functions/v3/extract-questions/resolve-entities";
+import { resolveEntities } from "../src/inngest/functions/v3/merge-entities/resolve-entities";
 import type { OcrPageResult } from "../src/inngest/functions/v3/ocr-page/types";
 import { pairQuestionAndSolutionFiles } from "../src/inngest/functions/v3/stitch/pairing";
 
@@ -71,10 +71,14 @@ function solutionEntity(n: number) {
   };
 }
 
-const QUESTION_9 = "PEA_Engineering_Weekly_Mock_Test_Questions_9th_of_Jestha_2083.pdf";
-const QUESTION_16 = "PEA_Engineering_Weekly_Mock_Test_Questions_16th_of_Jestha_2083.pdf";
-const SOLUTION_9 = "PEA_Engineering_Weekly_Mock_Test_Hints_&_Solution_9th_of_Jestha.pdf";
-const SOLUTION_16 = "PEA_Engineering_Weekly_Mock_Test_Hints_&_Solution_16th_of_Jestha.pdf";
+const QUESTION_9 =
+  "PEA_Engineering_Weekly_Mock_Test_Questions_9th_of_Jestha_2083.pdf";
+const QUESTION_16 =
+  "PEA_Engineering_Weekly_Mock_Test_Questions_16th_of_Jestha_2083.pdf";
+const SOLUTION_9 =
+  "PEA_Engineering_Weekly_Mock_Test_Hints_&_Solution_9th_of_Jestha.pdf";
+const SOLUTION_16 =
+  "PEA_Engineering_Weekly_Mock_Test_Hints_&_Solution_16th_of_Jestha.pdf";
 
 function ids(prefix: string) {
   return `${prefix}-file`;
@@ -113,15 +117,20 @@ describe("stitch pairing: question paper <-> solutions paper", () => {
     const result = pairQuestionAndSolutionFiles(
       doc.files,
       doc.pages.flatMap((p) =>
-        (p.parsedData!.entities as Array<{ path: string[]; options?: unknown; question?: unknown; solution?: unknown }>).map(
-          (entity) => ({
-            fileId: p.fileId,
-            pathKey: JSON.stringify(entity.path),
-            hasOptions: Boolean(entity.options),
-            hasQuestionText: Boolean(entity.question),
-            hasSolutionText: Boolean(entity.solution),
-          }),
-        ),
+        (
+          p.parsedData!.entities as Array<{
+            path: string[];
+            options?: unknown;
+            question?: unknown;
+            solution?: unknown;
+          }>
+        ).map((entity) => ({
+          fileId: p.fileId,
+          pathKey: JSON.stringify(entity.path),
+          hasOptions: Boolean(entity.options),
+          hasQuestionText: Boolean(entity.question),
+          hasSolutionText: Boolean(entity.solution),
+        })),
       ),
     );
 
@@ -184,9 +193,15 @@ describe("stitch pairing: question paper <-> solutions paper", () => {
         { fileId: q16, fileName: QUESTION_16 },
       ],
       pages: [
-        page(s9, [1, 2, 3].map((n) => keyRow(n, "A"))),
+        page(
+          s9,
+          [1, 2, 3].map((n) => keyRow(n, "A")),
+        ),
         page(q9, [1, 2, 3].map(questionEntity)),
-        page(s16, [1, 2, 3].map((n) => keyRow(n, "C"))),
+        page(
+          s16,
+          [1, 2, 3].map((n) => keyRow(n, "C")),
+        ),
         page(q16, [1, 2, 3].map(questionEntity)),
       ],
     });
@@ -205,14 +220,16 @@ describe("stitch pairing: question paper <-> solutions paper", () => {
         .map((question) => question.correctOption),
     ).toEqual(["C", "C", "C"]);
     expect(
-      result.warnings.filter((warning) => warning.includes("matched no question")),
+      result.warnings.filter((warning) =>
+        warning.includes("matched no question"),
+      ),
     ).toHaveLength(0);
     // A key-only solutions paper prints no working: the answered
     // multiple-choice question still reports missing solution since the
     // solution text itself is absent.
-    expect(result.questions.every((question) => Boolean(question.solution))).toBe(
-      false,
-    );
+    expect(
+      result.questions.every((question) => Boolean(question.solution)),
+    ).toBe(false);
     expect(result.questions.every((question) => question.isReady)).toBe(false);
     expect(
       result.questions.flatMap((question) => question.failureReasons ?? []),
@@ -236,9 +253,9 @@ describe("stitch pairing: question paper <-> solutions paper", () => {
     // Never a question: the solutions paper annotates the paper, it does not
     // add to it. The mismatch is reported, not materialized.
     expect(result.questions).toHaveLength(3);
-    expect(
-      result.questions.some((question) => question.label === "999"),
-    ).toBe(false);
+    expect(result.questions.some((question) => question.label === "999")).toBe(
+      false,
+    );
     expect(
       result.warnings.some((warning) => warning.includes("has no question")),
     ).toBe(true);
@@ -267,13 +284,20 @@ describe("stitch pairing: question paper <-> solutions paper", () => {
       pages: [
         page(q, [20, 21, 22].map(questionEntity)),
         page(s, [
-          { path: ["21", "a"], question: { text: "worked", figures: [] }, solution: { text: "Sol 21", figures: [] }, issues: [] },
+          {
+            path: ["21", "a"],
+            question: { text: "worked", figures: [] },
+            solution: { text: "Sol 21", figures: [] },
+            issues: [],
+          },
         ]),
       ],
     });
 
     expect(result.questions).toHaveLength(3);
-    const twentyOne = result.questions.find((question) => question.label === "21");
+    const twentyOne = result.questions.find(
+      (question) => question.label === "21",
+    );
     expect(twentyOne!.correctOption).toBe("A");
     expect(twentyOne!.solution).toContain("Sol 21");
   });
@@ -289,10 +313,7 @@ describe("stitch pairing: question paper <-> solutions paper", () => {
       pages: [
         page(q, [1, 2, 3].map(questionEntity)),
         // The solutions paper covers 100 questions, but only 3 are printed.
-        page(
-          s,
-          [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(solutionEntity),
-        ),
+        page(s, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(solutionEntity)),
       ],
     });
 

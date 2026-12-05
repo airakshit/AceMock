@@ -1,103 +1,301 @@
-## V3 Q28 sub-part stitching + parent-figure inheritance — implementation status
+# AGENTS.md — Ace Mock document pipeline
 
-### Scope (Phases 0–4 complete)
+This file is the working guide for anyone (human or AI) changing the document
+processing pipeline. Read it before editing `src/inngest/functions/`.
 
-Q28 sub-parts now stitch correctly, answer keys bind, figures follow inherited paths, and sub-questions that depend on a parent/sibling figure get that figure linked via the context pass.
+## Stack in one line
 
-### What was implemented
+Next.js App Router · Drizzle/Postgres · Supabase Storage · Inngest · Sharp ·
+PDFium WASM (`@hyzyla/pdfium`) · `file-type` · `heic-decode` · Gemini for OCR.
 
-**Path reconstruction — `src/inngest/functions/v3/ocr-page/path-utils.ts`**
-- `inheritPath` preserves printed case; roman/alpha sub-parts attach under arabic serials (`["28"] + ["II"] → ["28","II"]`).
-- Sibling pops back to shallower levels (`["28","VI","ii"] + ["VII"] → ["28","VII"]`).
-- Added `normalizePrintedLabel`, `LABEL_KIND_DEPTH`, `isSubLabelKind`.
+V1, V2 and V3 live side by side under `src/inngest/functions/`. **New work goes
+in `v3/` only.** V1/V2 remain registered for old runs; do not extend them.
 
-**OCR prompt + cache invalidation — `prompts.ts`, `func.ts`**
-- New PATH rules: keep same-line serial + sub-part labels, copy visible suffixes, never invent ancestors.
-- New answer-key rule: never infer/pattern-fill an unprinted answer key.
-- `OCR_FN_VERSION` 9 → 10 (invalidates old page caches; page 2 `["28"]` must become `["28","I"]` on re-OCR).
-- `EXTRACT_QUESTIONS_FN_VERSION` 3 → 4 → 5 (invalidates stale resolver/context verdicts).
+## V3 pipeline
 
-**Strict answer-row matching — `pairing.ts`**
-- `stripAnswerKeySuffix` / `answerKeyFromPathSuffix` accept exactly `<arabic serial><letter>` only. `["28","vii","a"]` can no longer strip to `["28","vii"]`.
+```mermaid
+flowchart TD
+  UI[processDocumentAction] -->|v3/document/extract| ED[extract-document]
+  ED -->|inspect: file-type + PDFium page count| PC[v3/preprocess-page/preprocessing<br/>no page rendered]
+  ED -->|reconcile file_pages pending| DB[(Postgres)]
+  ED -->|one child per page| PP[process-page]
+  PP --> PRE[preprocess-page<br/>prepare ONE page -> PNG]
+  PP --> OCR[ocr-page<br/>2-stage Gemini OCR + figures]
+  ED -->|all pages done| EQ[merge-entities<br/>stitch + resolve + save]
+  EQ --> DB
+```
 
-**Readiness / failure-reason consistency — `readiness.ts`, `resolve-entities.ts`**
-- Fixed `solutionAnswerValue: null` being converted to the string `"null"` (suppressed both `missing solution` and `missing answer key`). Now `null`/`undefined` stays `null` everywhere it's read.
-- `missing solution` is now pushed whenever solution text is missing, regardless of whether an answer key was printed. Previously it was suppressed when a key existed, so answer-key-only questions with no worked solution were incorrectly marked ready.
-- Answer-row amendment now recalculates BOTH `missing solution` and `missing answer key` from the current (possibly amended) state instead of blindly stripping both and only re-adding `missing answer key`. Missing question / missing option are carried forward unchanged.
-- Exported `isMissingText` for reuse.
+### Entry and exit
 
-**Figure rebinding + conflict guards — `resolve-entities.ts`**
-- Tail → full-path crop rebind for derived/inherited paths (guard: never steal a raw key owned by another surviving item).
-- Answer-key/value conflict guards: first key/value wins; adds `answer-key-conflict` / `answer-value-conflict` review reasons.
+- **Entry event:** `v3/document/extract` (`extract-document/events.ts`).
+- **Entry/exit function:** `extractDocument` (`extract-document/func.ts`),
+  Inngest id `extract-functions`.
+- The UI calls `documentsService.processDocument`, which sets the document to
+  `queued` and emits the event above.
+- `extractDocument` sets `processing_files`, fans out pages, then invokes
+  `mergeEntities`, which owns the final `completed` / `failed` status.
+- `v3/document/merge-entities` is the standalone trigger of the merge stage only. Do not
+  send it to start a document; use `v3/document/extract`.
 
-**Parent/sibling figure inheritance — `context-pass.ts`, `func.ts`**
-- `collectParentFigureCandidates()`: deterministic candidate list — nearest ancestor item first, then higher ancestors, then sibling providers (first sub-part, previous sibling, next sibling) only when no ancestor holds the figure.
-- Context-pass verdict now includes `figurePathKey`; the LLM picks among candidates only when >1 exist. One candidate → resolved without an LLM call (never trusts a pathKey that isn't a candidate).
-- `applyContextPass` rebinds `questionFigures` + `inheritedFigurePathKey`, clears `missing_figure`, refreshes readiness.
-- `mapExtractedFiguresToQuestions` reuses inherited crops at figure-mapping time (stays inside the question's own paper scope).
+### Page-level work
 
-**Map-figures metric — `func.ts`**
-- `questionsWithFigures` now counts unique questions with figures, not map entries. Each question can occupy up to two map slots (recordKey + pathKey alias), so `figurePaths.size` overcounted (6 questions → 12 entries). Now each question counts once; a shared/inherited figure counts once per receiving question.
+- `v3/preprocess-page/preprocessing.ts` owns OCR input preparation: `inspectFile()` sniffs
+  the real type and counts pages without rendering; `preparePage()` prepares
+  **exactly one** page to a single PNG.
+- `preprocess-page/func.ts` (`preprocessPage`) downloads the source, calls
+  `preparePage`, uploads the PNG and caches metadata. It is the unit that
+  replaced the old "render every page into memory" step.
+- `process-page/func.ts` (`processPage`) is a compact per-page wrapper:
+  `preprocessPage` → `ocrPage` → returns a small summary to the parent.
+- Preprocessing and OCR overlap *across* pages: page B can render while page A
+  is waiting on Gemini. Within a page they are sequential, because OCR needs the
+  normalized image.
 
-**Stage 1 pageKind — array type (`partial-schemas.ts`, `super-schema.ts`, `page-kind.ts`, `prompts.ts`, `utils.ts`)**
-- `pageKind` is now `PageKind[]` (array) instead of a single string, because one page can print several layouts (e.g. `["questions","solutions"]` for a page with both stems and worked answers).
-- Removed `"mixed"` and `"front_matter"` values. Kept `"questions"`, `"solutions"`, `"answer_key"`, `"other"`.
-- `inferPageKind()` now returns `PageKind[]`: questions+solutions → `["questions","solutions"]`, empty → `["other"]`, etc.
-- `isSolutionsPageKind()` / `pageKindAllowsAnswerKeySuffixes()` check array membership.
-- The old `"mixed"` guard in `planAnswerKeyPathRenames` is now `kind.includes("questions") && kind.includes("solutions")`.
-- Prompt PAGE KIND section updated: array semantics, removed "mixed"/"front_matter", all examples updated to array form.
+## Where things live
 
-### Tests
+| Concern | Location |
+| --- | --- |
+| Entry event + orchestrator | `v3/extract-document/` |
+| OCR input preparation (type sniff, PNG) | `v3/preprocess-page/preprocessing.ts` |
+| Single-page Inngest wrapper | `v3/preprocess-page/` |
+| Per-page preprocess + OCR wrapper | `v3/process-page/` |
+| Two-stage OCR, schemas, figures | `v3/ocr-page/` |
+| Stitch, path identity, pairing | `v3/stitch/` |
+| Merge / resolver / context / save | `v3/merge-entities/` |
+| Document/code DB access | `src/features/documents/repositories/` |
+| Storage paths | `src/lib/supabase/storage-paths.ts` |
+| Storage client | `src/features/shared/storage-service.ts` |
+| DB schema | `src/db/schemas/documents/` |
 
-- `tests/v3-subpart-stitching.test.ts`: full Q28 regression fixture (reconstruction, answer rows, malformed `(vii)a` protection, figure re-keying/mapping, answer-key conflicts).
-- `tests/v3-path-utils.test.ts`: inheritance + case-preservation tests.
-- `tests/v3-answer-key-paths.test.ts`: two-segment suffix guard tests.
-- `tests/v3-context-pass.test.ts`: single-candidate deterministic inheritance, model-choice among multiple candidates, pathKey-not-a-candidate guard, prompt emits no image.
+### Important repositories
 
-All v3 tests pass: **152 passed across 13 files**. Full suite: **215 passed / 4 failed**, all 4 failures are pre-existing and unrelated (`tests/resumable-uploads.test.ts`, UPLOAD_MAX_CONCURRENCY recovery decisions). `tsc --noEmit` reports no type errors in changed v3 files (only pre-existing errors in upload/v1 files).
+Use the repository layer; do not query Drizzle tables from Inngest functions
+unless a repository method is genuinely missing.
 
-### Real-document replay (`01a23ab7`, page 2 `["28"]` → `["28","I"]` correction applied)
+- `documentRepository.queries.getDocumentWithFiles(db, documentId, userId)`
+  — ownership-checked document + files.
+- `documentRepository.queries.findFilePagesByFileIds(db, fileIds)`
+  — page rows for reconciliation.
+- `documentRepository.commands.createManyFilePages(...)`
+- `documentRepository.commands.deleteFilePagesByIds(...)`
+- `documentRepository.commands.updateFileProcessingStatusByFileId(...)`
+- `documentRepository.commands.updateFilePage(...)` / `updateFilePageStatusByPageId(...)`
+- `documentRepository.commands.upsertExtractionStep(...)`
+- `documentRepository.queries.getExtractionStep(...)` / `getPageExtractionSteps(...)`
 
-| Metric | After |
-|---:|---|
-| Questions | 59 |
-| Ready | 56 |
-| Not-ready | 3 |
-| Unresolved answer rows | 1 |
+## File inspection rule
 
-Remaining not-ready:
-- `13` — `['missing solution', 'missing answer key']` (source answer cell genuinely blank)
-- `28(VI)(ii)` — `['missing solution', 'missing answer key', 'figure_unresolved']` (figure now linked to `28(VI)(i)`; answer remains missing)
-- `28(VIII)` — `['missing solution', 'missing answer key']` (source prints `(vii)a` again instead of `(viii)a`)
+`extract-document` downloads each uploaded file once and calls
+`inspectFile(buffer)` from `v3/preprocess-page/preprocessing.ts`:
 
-Ready questions (e.g. `28(I)` with answer key `C`) correctly have empty reasons.
+- **Real type, not the declared MIME.** `file-type` sniffs the magic bytes, so a
+  renamed `.jpg` that is really a PDF is processed as a PDF.
+- **PDF page count from metadata only.** PDFium opens the document and reads
+  `getPageCount()`. No page is rendered and no bitmap is allocated.
+- **Clear rejection.** An unopenable/password-protected/damaged PDF throws
+  `UnsupportedFileError`; a PDF over `MAX_PDF_PAGES` (100) is rejected there too.
+- **Images are always one page** and are not decoded during inspection.
 
-### Not implemented (deliberate omissions)
+A page count is required before `file_pages` rows exist. A rejected file is
+marked `failed` individually; the other files still proceed. Do not replace the
+real page count with a filename/declared-MIME heuristic.
 
-- Auto-repair `(vii)a` → `(viii)a` (would require guessing).
-- Phase 5 `28(VI)(ii)` figure recovery via sibling context (figure now linked; answer still missing — that's a source defect).
-- Skipping pure answer rows in the LLM resolver (cost optimization only).
+## File-page invariants
 
-### Prerequisite for production
+- Only files with `upload_status = 'uploaded'` are counted and processed; rows
+  from a failed/in-flight upload are left untouched.
+- One `file_pages` row per `(fileId, pageNo)` in `1..pageCount`.
+- New rows are created with the DB default `ocr_status = 'pending'`.
+- **Existing rows are reused.** `planFilePages` keeps their ids, which keeps
+  `extraction_steps` caches and completed OCR attached.
+- Duplicate rows and rows above a shrunken page count are deleted via
+  `deleteFilePagesByIds` (cascades page-scoped extraction steps).
+- There is **no DB unique constraint on `(file_id, page_no)`**, so reconciliation
+  must stay in `planFilePages`; do not "just insert" without checking.
+- A failed/unsupported file is marked `failed` individually; other files still
+  proceed.
 
-A real re-OCR is still required for page 2: the `(I)` label was lost in cached stage-1 output and cannot be reconstructed from answer rows alone. The `OCR_FN_VERSION` bump invalidates old page caches on the next run.
+## Preprocessing contract
 
-### Changed files
+`v3/preprocess-page/preprocessing.ts` has two public entry points:
 
-- `src/inngest/functions/v3/ocr-page/path-utils.ts`
-- `src/inngest/functions/v3/ocr-page/prompts.ts`
-- `src/inngest/functions/v3/ocr-page/func.ts`
-- `src/inngest/functions/v3/ocr-page/partial-schemas.ts`
-- `src/inngest/functions/v3/ocr-page/super-schema.ts`
-- `src/inngest/functions/v3/ocr-page/page-kind.ts`
-- `src/inngest/functions/v3/ocr-page/utils.ts`
-- `src/inngest/functions/v3/stitch/pairing.ts`
-- `src/inngest/functions/v3/extract-questions/resolve-entities.ts`
-- `src/inngest/functions/v3/extract-questions/context-pass.ts`
-- `src/inngest/functions/v3/extract-questions/func.ts`
-- `src/inngest/functions/v3/extract-questions/readiness.ts`
-- `tests/v3-subpart-stitching.test.ts`
-- `tests/v3-path-utils.test.ts`
-- `tests/v3-answer-key-paths.test.ts`
-- `tests/v3-context-pass.test.ts`
-- `tests/v3-readiness.test.ts`
+- `inspectFile(buffer)` → `{ mime, pageCount }`, no rendering.
+- `preparePage(buffer, pageIndex)` → one PNG + metadata. `pageIndex` is 0-based;
+  images accept only `0`, PDFs are range-checked.
+
+What `preparePage` does:
+
+- **PDF:** read the page size in points, render at **300 DPI** capped at 12 MP,
+  flatten onto white, classify `digital` vs `scanned` by the share of pure-white
+  pixels, then:
+  - `digital` → grayscale only (keep colour only when colour carries meaning);
+    no sharpen, no contrast/lighting changes.
+  - `scanned` → the photo cleanup below.
+- **Image (JPEG/PNG/WebP/TIFF/AVIF/HEIC):** sniff/decode (HEIC via
+  `heic-decode`), EXIF rotate, convert to sRGB, flatten onto white, resize long
+  edge to 3000 px without enlarging, then cleanup. Warnings:
+  `low_resolution` (< 1200 px long edge) and `blurry` (Laplacian variance
+  < 100).
+- **Cleanup (scans/photos only):** grayscale unless colour matters, flatten
+  illumination (two separate sharp pipelines: shrink → median → blur → enlarge,
+  then divide), `normalise({ lower: 1, upper: 99 })`, `sharpen({ sigma: 0.8 })`.
+- **Encode once, at the end**, as PNG. No WebP, no JPEG, no text-layer
+  extraction, no display/thumbnail copies.
+- **Never trim.** Trimming shifts coordinates away from the original file the
+  user sees and behaves unpredictably on photos.
+
+`preprocessPage` must stay idempotent:
+
+- Cache key: `extraction_steps` row with
+  `stepName = "preprocess-page"`, `pageId`, `fileId`,
+  `fnVersion = PREPROCESS_FN_VERSION`, and a matching `pipelineVersion`.
+- If the cache row exists, the versions match and the object still exists in
+  storage, it returns the cached metadata without downloading or rendering.
+- Otherwise it downloads the original, calls `preparePage(source, pageNo - 1)`,
+  uploads to the deterministic path from
+  `PDFStoragePathsRetriever.getDocumentFilePageSourceUrl(userId, documentId,
+  fileId, "png", pageNo)` and writes the cache row.
+
+**Never pass a page `Buffer` through an Inngest step boundary.** Download,
+prepare and upload happen inside one `step.run`; only metadata/paths leave it.
+
+## Version bumps
+
+Three independent cache versions exist. Bump the right one:
+
+| Constant | File | Bump when |
+| --- | --- | --- |
+| `PIPELINE_VERSION` | `v3/preprocess-page/preprocessing.ts` | classification, cleanup, DPI, resize, encoder changes |
+| `PREPROCESS_FN_VERSION` | `preprocess-page/func.ts` | Inngest cache/output shape changes |
+| `OCR_FN_VERSION` | `ocr-page/func.ts` | OCR prompts/schema/merge contract changes |
+| `MERGE_ENTITIES_FN_VERSION` | `merge-entities/func.ts` | stitch/resolver/context output changes |
+
+Bump `PIPELINE_VERSION` together with `PREPROCESS_FN_VERSION` for a real
+preprocessing change; the cache checks both.
+
+Page-level caches are reusable only at the current version. Document-level
+caches use their own version and are read from `extraction_steps`.
+
+## Inngest conventions
+
+- Function ids are stable. The parent entry is `extract-functions`; page/OCR
+  functions end with `-v3`.
+- `extractDocument` concurrency is keyed by document with `limit: 1`; a
+  re-trigger queues instead of racing the active run.
+- `preprocessPage` and `ocrPage` have their own concurrency limits. Tune those,
+  not the parent, for provider rate limits.
+- `step.invoke` is used for fan-out/fan-in. Each invoke id must be unique:
+  `process-page-${pageId}`, `preprocess-page-${pageId}`, `ocr-page-${pageId}`.
+- `processPage` returns a compact result on purpose. Do not return the full OCR
+  payload (`parsedData`, figures) to `extractDocument`; it is already persisted
+  in `extraction_steps` and rebuilt by the merge stage.
+- Function failures mark the document `failed` via `onFailure`.
+
+### Scaling note
+
+The current design does one child run per page, which is fine for normal
+documents. Two known limits to revisit for very large PDFs:
+
+1. Every page worker downloads the original PDF. A future file-level batched
+   worker (one download, bounded-memory page loop) would cut bandwidth.
+2. A parent with thousands of `step.invoke` calls can hit per-run step limits.
+   At that point move to event fan-out plus a completion counter/aggregator.
+
+Neither change should compromise the invariant: **only one page is decoded at a
+time**.
+
+## OCR and merge (do not break these contracts)
+
+- `ocr-page` writes cleaned `ocrText`, `ocrStatus`, `survivedValidation`,
+  `isRelevant`, `fnVersion` to `file_pages`.
+- It caches stage outputs in `extraction_steps` under the page id.
+- `merge-entities` rebuilds the full page set from `file_pages` +
+  `extraction_steps`, retries pages that are not complete, then stitches,
+  resolves, maps figures and inserts questions.
+- Any page-scoped step name used with `merge-entities` caches must be part of
+  `V3_STEP_NAMES` (`v3/index.ts`). Add it there first.
+
+### Extraction-step unique-index gotcha
+
+`extraction_steps` has:
+
+- page-scoped unique: `(document_id, file_id, page_id, step_name) WHERE page_id IS NOT NULL`
+- document-scoped unique: `(document_id, step_name) WHERE page_id IS NULL`
+
+That means a document-level row with `fileId` set but `pageId = NULL` still
+collides across files. Do not attempt per-file document-level cache rows; use a
+page-scoped row or extend the schema/index deliberately.
+
+## Status model
+
+`documents.processing_status`:
+
+`queued → processing_files → extracting_questions → merging_questions → completed | failed`
+
+`document_files.processing_status`: `pending → running → completed | failed`
+
+`file_pages.ocr_status`: `pending → running → completed | failed`
+
+`extractDocument` marks files `completed` once preprocessing is done for every
+usable file; OCR failures are retried by `mergeEntities`. The final document
+status is set by `mergeEntities` (or by `extractDocument.onFailure`).
+
+## Adding or changing work
+
+### Change page normalization
+
+1. Edit `v3/preprocess-page/preprocessing.ts`.
+2. Bump `PIPELINE_VERSION` and `PREPROCESS_FN_VERSION` together.
+3. Add/adjust a test under `tests/` (generated buffers preferred; no env
+   needed).
+4. Mention the visual/OCR impact in the PR.
+
+### Add a per-page extraction step
+
+1. Add the step name to `V3_STEP_NAMES` (`v3/index.ts`).
+2. Persist with `upsertExtractionStep` using `documentId`, `fileId`, `pageId`.
+3. Read it back with `getExtractionStep`, checking `fnVersion`.
+4. Keep the step output JSON-safe and small.
+
+### Change OCR/stitching
+
+Do not touch the preprocessing flow unless necessary. See
+`DocExtraction.md` for the historical Q28 sub-part/figure-inheritance notes and
+the V3 OCR/stitch test inventory.
+
+## Testing
+
+```powershell
+npx tsc --noEmit
+npx vitest run tests/v3
+npx vitest run tests/v3-preprocess.test.ts tests/v3-page-plan.test.ts
+```
+
+Some pre-existing type errors exist outside V3 (`src/features/documents/service.ts`,
+upload/V1 files). Filter `tsc` output to the files you changed.
+
+Tests must not require live env vars. `v3/preprocess-page/preprocessing.ts` deliberately does
+not import the server env or storage clients; keep it that way so image tests
+can run with generated buffers.
+
+## Local running
+
+```powershell
+npm run dev
+npm run inngest:dev
+```
+
+Inngest app: `src/app/api/inngest/route.ts`. Register every new function there.
+
+## Do not
+
+- Do not reintroduce “download the PDF and render all pages in memory”.
+- Do not render a page inside the DB/reconciliation steps.
+- Do not insert duplicate `file_pages` rows on a re-trigger.
+- Do not delete and recreate page rows casually — it discards OCR/figures.
+- Do not put a `Buffer` in `step.run` output or event data.
+- Do not let a single unsupported file take down every other file.
+- Do not add a document-scoped cache keyed by `fileId`; the unique index ignores
+  `fileId` when `pageId` is null.
+- Do not add WebP/JPEG output, `trim()`, text-layer extraction or display copies
+  to `v3/preprocess-page/preprocessing.ts`. OCR input is one PNG per page.

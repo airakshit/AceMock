@@ -1,4 +1,4 @@
-export const EXTRACT_QUESTIONS_STEP_NAMES = {
+export const MERGE_ENTITIES_STEP_NAMES = {
   STITCH_PROBE: "stitch-probe",
   MERGE_QUESTIONS: "merge-questions",
   RESOLVER_PASS: "resolver-pass",
@@ -6,8 +6,8 @@ export const EXTRACT_QUESTIONS_STEP_NAMES = {
   MAP_FIGURES: "map-figures",
 } as const;
 
-export type ExtractQuestionsStepName =
-  (typeof EXTRACT_QUESTIONS_STEP_NAMES)[keyof typeof EXTRACT_QUESTIONS_STEP_NAMES];
+export type MergeEntitiesStepName =
+  (typeof MERGE_ENTITIES_STEP_NAMES)[keyof typeof MERGE_ENTITIES_STEP_NAMES];
 
 export interface StitchProbeStepMeta {
   pageCount: number;
@@ -34,7 +34,7 @@ export interface MapFiguresStepMeta {
   totalQuestions: number;
 }
 
-export type ExtractQuestionsStepMeta =
+export type MergeEntitiesStepMeta =
   | StitchProbeStepMeta
   | MergeQuestionsStepMeta
   | ResolverPassStepMeta

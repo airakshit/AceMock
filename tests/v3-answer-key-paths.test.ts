@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { mergeOcrResults } from "../src/inngest/functions/v3/extract-questions/merge-ocr-results";
+import { mergeOcrResults } from "../src/inngest/functions/v3/merge-entities/merge-ocr-results";
 import {
   inferPageKind,
   planAnswerKeyPathRenames,
@@ -69,14 +69,16 @@ function solutionEntry(path: string[]) {
 }
 
 const QUESTION_NAME = "PEA_Engineering_Weekly_Mock_Test_Questions_9th.pdf";
-const SOLUTION_NAME = "PEA_Engineering_Weekly_Mock_Test_Hints_&_Solution_9th.pdf";
+const SOLUTION_NAME =
+  "PEA_Engineering_Weekly_Mock_Test_Hints_&_Solution_9th.pdf";
 
 describe("page kind inference", () => {
   it("classifies question, solution, answer-row and empty pages", () => {
     expect(inferPageKind([questionEntity(1)])).toEqual(["questions"]);
-    expect(
-      inferPageKind([solutionEntry(["1"])]),
-    ).toEqual(["questions","solutions"]);
+    expect(inferPageKind([solutionEntry(["1"])])).toEqual([
+      "questions",
+      "solutions",
+    ]);
     expect(
       inferPageKind([
         { path: ["1"], solution: { text: "worked" }, issues: [] },
@@ -100,11 +102,15 @@ describe("answer-key path normalization: 1(a), 2(b), 4(a)", () => {
     const result = mergeOcrResults(
       [
         page(q, ["questions"], [1, 2, 3, 4].map(questionEntity)),
-        page(s, ["solutions"], [
-          solutionEntry(["1", "a"]),
-          solutionEntry(["2", "b"]),
-          solutionEntry(["4", "a"]),
-        ]),
+        page(
+          s,
+          ["solutions"],
+          [
+            solutionEntry(["1", "a"]),
+            solutionEntry(["2", "b"]),
+            solutionEntry(["4", "a"]),
+          ],
+        ),
       ],
       undefined,
       [
@@ -129,24 +135,29 @@ describe("answer-key path normalization: 1(a), 2(b), 4(a)", () => {
     const s = "s-file";
     const result = mergeOcrResults(
       [
-        page(q, ["questions"], [
-          {
-            path: ["1", "a"],
-            question: { text: "Part a of question one.", figures: [] },
-            options: { A: { text: "x" }, B: { text: "y" } },
-            issues: [],
-          },
-          {
-            path: ["1", "b"],
-            question: { text: "Part b of question one.", figures: [] },
-            options: { A: { text: "z" }, B: { text: "w" } },
-            issues: [],
-          },
-        ]),
-        page(s, ["solutions"], [
-          solutionEntry(["1", "a"]),
-          solutionEntry(["1", "b"]),
-        ]),
+        page(
+          q,
+          ["questions"],
+          [
+            {
+              path: ["1", "a"],
+              question: { text: "Part a of question one.", figures: [] },
+              options: { A: { text: "x" }, B: { text: "y" } },
+              issues: [],
+            },
+            {
+              path: ["1", "b"],
+              question: { text: "Part b of question one.", figures: [] },
+              options: { A: { text: "z" }, B: { text: "w" } },
+              issues: [],
+            },
+          ],
+        ),
+        page(
+          s,
+          ["solutions"],
+          [solutionEntry(["1", "a"]), solutionEntry(["1", "b"])],
+        ),
       ],
       undefined,
       [
@@ -186,7 +197,7 @@ describe("answer-key path normalization: 1(a), 2(b), 4(a)", () => {
       {
         fileId: "f",
         pageNo: 1,
-        pageKind: ["questions","solutions"],
+        pageKind: ["questions", "solutions"],
         entities: [solutionEntry(["1", "a"]) as never],
       },
     ]);
@@ -197,7 +208,7 @@ describe("answer-key path normalization: 1(a), 2(b), 4(a)", () => {
       {
         fileId: "f",
         pageNo: 1,
-        pageKind: ["questions","solutions"],
+        pageKind: ["questions", "solutions"],
         entities: [
           solutionEntry(["1", "a"]),
           solutionEntry(["2", "c"]),

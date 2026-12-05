@@ -33,6 +33,7 @@ import {
   documentDTOReturning,
   documentFileDTOReturning,
   filePageProjectionReturning,
+  FilePageProjection,
   uploadSessionDTOReturning,
   SingleDocumentFileAndSessionProjection,
 } from "../dto/projections";
@@ -647,6 +648,23 @@ export class DocumentQueries {
       .limit(query.pagination.pageSize + 1);
 
     return { documents: validateDocumentSearchRows(rows) };
+  }
+
+  /**
+   * Batch read of the page rows for several files. Used by the extraction
+   * orchestrator to reconcile the existing `file_pages` rows with the page
+   * count of each uploaded file before fanning out preprocessing.
+   */
+  async findFilePagesByFileIds(
+    db: DbExecutor,
+    fileIds: string[],
+  ): Promise<FilePageProjection[]> {
+    if (fileIds.length === 0) return [];
+
+    return db
+      .select(filePageProjectionReturning)
+      .from(filePages)
+      .where(inArray(filePages.fileId, fileIds));
   }
 
   async getPageExtractionSteps(

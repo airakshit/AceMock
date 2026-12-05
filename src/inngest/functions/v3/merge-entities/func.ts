@@ -14,7 +14,7 @@ import { generateUUIDv7 } from "@/features/shared/utils";
 import type { QuestionOptionData } from "@/features/questions/types";
 import { mergeOcrResults } from "./merge-ocr-results";
 import type { ResolvedQuestion } from "./types";
-import { EXTRACT_QUESTIONS_STEP_NAMES } from "./steps";
+import { MERGE_ENTITIES_STEP_NAMES } from "./steps";
 import { QuestionPersistError, QuestionMergeError } from "./errors";
 import {
   ocrPage,
@@ -55,7 +55,7 @@ import {
   toProbePage,
 } from "../stitch";
 
-export interface ExtractDocumentQuestionEventData {
+export interface MergeDocumentEventData {
   userId: string;
   documentId: string;
 }
@@ -66,24 +66,25 @@ export interface ExtractDocumentQuestionEventData {
  * resolver or context verdict computed for a different OCR result. Page-level
  * caches are versioned separately by OCR_FN_VERSION.
  */
-const EXTRACT_QUESTIONS_FN_VERSION = 5;
+const MERGE_ENTITIES_FN_VERSION = 5;
 
-export const EXTRACT_QUESTIONS_EVENT = "v3/documents/extract" as const;
+/** Standalone trigger for the merge stage. The normal path is `step.invoke` from `extractDocument`. */
+export const MERGE_ENTITIES_EVENT = "v3/document/merge-entities" as const;
 
-export const extractQuestions = inngest.createFunction(
+export const mergeEntities = inngest.createFunction(
   {
-    id: "extract-questions-from-document-v3",
-    triggers: { event: EXTRACT_QUESTIONS_EVENT },
+    id: "merge-entities-from-document-v3",
+    triggers: { event: MERGE_ENTITIES_EVENT },
     onFailure: async ({ event, step, logger }) => {
       const eventData = (event.data as any)?.event?.data as
-        | ExtractDocumentQuestionEventData
+        | MergeDocumentEventData
         | undefined;
       const documentId = eventData?.documentId;
 
       if (documentId && eventData?.userId) {
         logger.error(
           { documentId },
-          "Extract questions workflow failed permanently. Marking document as failed.",
+          "Merge entities workflow failed permanently. Marking document as failed.",
         );
         await step.run("mark-document-failed-on-error", async () => {
           await documentRepository.commands.update(db, {
@@ -97,7 +98,7 @@ export const extractQuestions = inngest.createFunction(
   },
 
   async ({ step, logger, event }) => {
-    const eventData = event.data as ExtractDocumentQuestionEventData;
+    const eventData = event.data as MergeDocumentEventData;
     const { documentId, userId } = eventData;
 
     // Structured document-scoped logger. Every log line carries
@@ -105,11 +106,11 @@ export const extractQuestions = inngest.createFunction(
     const log = createOcrLogger({
       documentId,
       userId,
-      fnVersion: EXTRACT_QUESTIONS_FN_VERSION,
-      stage: "extract-questions",
+      fnVersion: MERGE_ENTITIES_FN_VERSION,
+      stage: "merge-entities",
     });
 
-    log.info("Extract questions started");
+    log.info("Merge entities started");
 
     // 1. Fetch document files and pages metadata from the database
     const docData: JsonifyObject<DocumentWithPagesDTO> | null = await step.run(
@@ -160,7 +161,7 @@ export const extractQuestions = inngest.createFunction(
             userId,
             documentId,
             file.fileId,
-            "webp",
+            "png",
             page.pageNo,
           );
         allDocPages.push({
@@ -279,11 +280,11 @@ export const extractQuestions = inngest.createFunction(
     for (const row of extractionStepRows) {
       // Page-level stage outputs are only reusable at the CURRENT OCR
       // function version (a schema/prompt bump invalidates them); document-
-      // level steps are versioned separately by EXTRACT_QUESTIONS_FN_VERSION
+      // level steps are versioned separately by MERGE_ENTITIES_FN_VERSION
       // so a stitcher/resolver change also invalidates its cached verdicts.
       if (row.pageId) {
         if (row.fnVersion !== OCR_FN_VERSION) continue;
-      } else if (row.fnVersion !== EXTRACT_QUESTIONS_FN_VERSION) {
+      } else if (row.fnVersion !== MERGE_ENTITIES_FN_VERSION) {
         continue;
       }
       if (row.pageId) {
@@ -479,8 +480,8 @@ export const extractQuestions = inngest.createFunction(
       try {
         await documentRepository.commands.upsertExtractionStep(db, {
           documentId,
-          stepName: EXTRACT_QUESTIONS_STEP_NAMES.STITCH_PROBE,
-          fnVersion: EXTRACT_QUESTIONS_FN_VERSION,
+          stepName: MERGE_ENTITIES_STEP_NAMES.STITCH_PROBE,
+          fnVersion: MERGE_ENTITIES_FN_VERSION,
           stepInput: { pageCount: profiles.length, files },
           stepOutput: {
             probe,
@@ -555,8 +556,8 @@ export const extractQuestions = inngest.createFunction(
         try {
           await documentRepository.commands.upsertExtractionStep(db, {
             documentId,
-            stepName: EXTRACT_QUESTIONS_STEP_NAMES.MERGE_QUESTIONS,
-            fnVersion: EXTRACT_QUESTIONS_FN_VERSION,
+            stepName: MERGE_ENTITIES_STEP_NAMES.MERGE_QUESTIONS,
+            fnVersion: MERGE_ENTITIES_FN_VERSION,
             stepInput: { pageCount: allOcrResults.length },
             stepOutput: {
               questionsCount: result.questions.length,
@@ -631,7 +632,7 @@ export const extractQuestions = inngest.createFunction(
         }
 
         const cachedResolverOut = docStepsByName[
-          EXTRACT_QUESTIONS_STEP_NAMES.RESOLVER_PASS
+          MERGE_ENTITIES_STEP_NAMES.RESOLVER_PASS
         ] as unknown as
           | Awaited<ReturnType<typeof resolveUnresolvedEntities>>
           | undefined;
@@ -648,8 +649,8 @@ export const extractQuestions = inngest.createFunction(
               try {
                 await documentRepository.commands.upsertExtractionStep(db, {
                   documentId,
-                  stepName: EXTRACT_QUESTIONS_STEP_NAMES.RESOLVER_PASS,
-                  fnVersion: EXTRACT_QUESTIONS_FN_VERSION,
+                  stepName: MERGE_ENTITIES_STEP_NAMES.RESOLVER_PASS,
+                  fnVersion: MERGE_ENTITIES_FN_VERSION,
                   stepInput: {
                     unresolvedCount: stitchResult.unresolved.length,
                   },
@@ -751,7 +752,7 @@ export const extractQuestions = inngest.createFunction(
         );
 
         const cachedContextOut = docStepsByName[
-          EXTRACT_QUESTIONS_STEP_NAMES.CONTEXT_PASS
+          MERGE_ENTITIES_STEP_NAMES.CONTEXT_PASS
         ] as unknown as ContextPassOutcome | undefined;
 
         const outcome =
@@ -765,8 +766,8 @@ export const extractQuestions = inngest.createFunction(
               try {
                 await documentRepository.commands.upsertExtractionStep(db, {
                   documentId,
-                  stepName: EXTRACT_QUESTIONS_STEP_NAMES.CONTEXT_PASS,
-                  fnVersion: EXTRACT_QUESTIONS_FN_VERSION,
+                  stepName: MERGE_ENTITIES_STEP_NAMES.CONTEXT_PASS,
+                  fnVersion: MERGE_ENTITIES_FN_VERSION,
                   stepInput: { entriesReviewed: contextEntries.length },
                   stepOutput: res as unknown as Record<string, unknown>,
                 });
@@ -875,8 +876,8 @@ export const extractQuestions = inngest.createFunction(
       try {
         await documentRepository.commands.upsertExtractionStep(db, {
           documentId,
-          stepName: EXTRACT_QUESTIONS_STEP_NAMES.MAP_FIGURES,
-          fnVersion: EXTRACT_QUESTIONS_FN_VERSION,
+          stepName: MERGE_ENTITIES_STEP_NAMES.MAP_FIGURES,
+          fnVersion: MERGE_ENTITIES_FN_VERSION,
           stepInput: {
             totalFigures: allExtractedFigures.length,
             totalQuestions: resolvedQuestions.length,

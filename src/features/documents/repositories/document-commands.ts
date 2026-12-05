@@ -17,7 +17,7 @@ import {
   UpsertExtractionStepCommand,
 } from "../dto/commands";
 import { DbExecutor } from "../../shared/types";
-import { FilePageOCRStatus } from "../types";
+import { FilePageOCRStatus, FileProcessingStatus } from "../types";
 import {
   DocumentDTO,
   DocumentFileDTO,
@@ -278,6 +278,25 @@ export class DocumentCommands {
       .returning(documentFileProcessingRowReturning);
   }
 
+  /**
+   * Per-file processing status. The document-wide variant above flips every
+   * file at once; this one lets the orchestrator mark a single unsupported or
+   * failed file without touching the files that are still running.
+   */
+  async updateFileProcessingStatusByFileId(
+    db: DbExecutor,
+    fileId: string,
+    status: FileProcessingStatus,
+  ): Promise<DocumentFileProcessingRow | null> {
+    const [file] = await db
+      .update(documentFiles)
+      .set({ processingStatus: status })
+      .where(eq(documentFiles.id, fileId))
+      .returning(documentFileProcessingRowReturning);
+
+    return file || null;
+  }
+
   async updateFilePage(
     db: DbExecutor,
     data: UpdateFilePageCommand,
@@ -397,6 +416,25 @@ export class DocumentCommands {
       .returning(filePageProjectionReturning);
 
     return page || null;
+  }
+
+  /**
+   * Batch delete of page rows that no longer correspond to the source file
+   * (duplicates or pages beyond a shrunken page count). Cascades to any
+   * page-scoped `extraction_steps`, so stale OCR caches disappear with them.
+   */
+  async deleteFilePagesByIds(
+    db: DbExecutor,
+    pageIds: string[],
+  ): Promise<string[]> {
+    if (pageIds.length === 0) return [];
+
+    const deleted = await db
+      .delete(filePages)
+      .where(inArray(filePages.id, pageIds))
+      .returning({ id: filePages.id });
+
+    return deleted.map((row) => row.id);
   }
 
   async upsertExtractionStep(
