@@ -36,6 +36,12 @@ export interface ProfileBoundary {
     cutoff: boolean;
     /** Printed label chain of the first entity starting on this page. */
     firstLabelPath: readonly string[] | null;
+    /**
+     * Unlabelled continuation content carried by this page's top edge. It is
+     * NOT an entity (its path belongs to the previous page), so the profile
+     * only records which parts it carries.
+     */
+    continuation?: { parts: readonly ProfileEntityPart[] } | null;
   };
   bottom: {
     /** Printed label chain of the last entity ending on this page. */
@@ -217,8 +223,12 @@ export function buildPageProfile(page: PageProfileInput): PageProfile {
     printedPaths.push(path);
   }
 
+  const continuationParts = page.boundary.top.continuation?.parts ?? [];
+  const continuationIsAnswerRow =
+    continuationParts.length === 1 && continuationParts[0] === "answer";
   const answerRowCount =
-    page.answerRowCount ?? entities.filter(isAnswerOnly).length;
+    page.answerRowCount ??
+    entities.filter(isAnswerOnly).length + (continuationIsAnswerRow ? 1 : 0);
 
   const hints = page.hints ?? null;
 
@@ -253,7 +263,10 @@ export function buildPageProfile(page: PageProfileInput): PageProfile {
     sectionLabels: (page.sections ?? []).map((section) => section.label),
     answerRowCount,
     answerSourceId: page.answerSourceId ?? null,
-    entityCounts: countEntityParts(entities),
+    entityCounts: countEntityParts([
+      ...entities,
+      ...(continuationParts.length > 0 ? [{ parts: continuationParts }] : []),
+    ]),
     hints,
     issues,
   };

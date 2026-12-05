@@ -253,8 +253,93 @@ const passageSchema = z.object({
   endQuestionPath: z.array(z.string()).optional(),
 });
 
+/** Canonical option slots. An MCQ block prints at most four options. */
+export const OPTION_SLOTS = ["A", "B", "C", "D"] as const;
+
+const ROMAN_OPTION_LABELS: Record<string, number> = {
+  i: 0,
+  ii: 1,
+  iii: 2,
+  iv: 3,
+};
+
+/**
+ * Reads an option's PRINTED marker and returns its canonical slot index, or
+ * null when the marker does not identify one. Accepted, after stripping
+ * brackets/dots and lowercasing: `a`..`d`, `1`..`4`, `i`..`iv`.
+ *
+ * The printed marker is the option's identity across a page break: a page that
+ * prints only "(d)" contributes slot D, whatever its position on the page.
+ */
+export function optionLabelIndex(label: unknown): number | null {
+  if (typeof label !== "string") return null;
+  const normalized = label
+    .trim()
+    .toLowerCase()
+    .replace(/^[\(\[]+|[\).\]:]+$/g, "")
+    .trim();
+  if (normalized.length === 0) return null;
+  if (/^[a-d]$/.test(normalized)) return normalized.charCodeAt(0) - 97;
+  if (/^[1-4]$/.test(normalized)) return Number(normalized) - 1;
+  if (normalized in ROMAN_OPTION_LABELS) return ROMAN_OPTION_LABELS[normalized];
+  return null;
+}
+
+/**
+ * OPTIONS — an ORDERED list of what the page actually prints, each entry with
+ * its printed marker (or null when it prints none).
+ *
+ * The model never pads the list to four and never invents a missing option:
+ * three options on this page with the fourth on the next page is normal, and a
+ * single unlabelled option continuing a block is normal. This preprocess turns
+ * the list into the canonical A-D slots the rest of the pipeline uses:
+ *   1. an entry whose printed marker identifies a slot takes THAT slot (so a
+ *      lone "(d)" continuation is D, not A);
+ *   2. the remaining entries fill the lowest free slots in printed order;
+ *   3. anything beyond four slots is dropped with a warning.
+ *
+ * A legacy letter-keyed object (older cached pages, hand-built fixtures) is
+ * still accepted and normalized the same way.
+ */
+function normalizeOptionsInput(value: unknown): unknown {
+  if (value == null) return undefined;
+  if (!Array.isArray(value)) return optionsSchemaPreprocessCb(value);
+
+  const entries = value.map((entry) =>
+    typeof entry === "string" ? { label: null, text: entry } : entry,
+  );
+  const slots: Array<unknown> = [undefined, undefined, undefined, undefined];
+  const positional: unknown[] = [];
+
+  for (const entry of entries) {
+    const record =
+      entry && typeof entry === "object" && !Array.isArray(entry)
+        ? (entry as Record<string, unknown>)
+        : null;
+    const index = optionLabelIndex(record?.label);
+    if (index !== null && slots[index] === undefined) {
+      slots[index] = entry;
+    } else {
+      positional.push(entry);
+    }
+  }
+
+  for (const entry of positional) {
+    const free = slots.findIndex((slot) => slot === undefined);
+    if (free === -1) {
+      console.warn(
+        "[v3-ocr] More than four options printed on one entity; ignoring the extras.",
+      );
+      break;
+    }
+    slots[free] = entry;
+  }
+
+  return { A: slots[0], B: slots[1], C: slots[2], D: slots[3] };
+}
+
 const optionsSchema = z.preprocess(
-  optionsSchemaPreprocessCb,
+  normalizeOptionsInput,
   z.object({
     A: textBlockSchema.optional(),
     B: textBlockSchema.optional(),
@@ -332,15 +417,43 @@ const refPathSchema = z.preprocess(
   z.array(z.string()).nullish().transform((value) => value ?? null),
 );
 
+/** True when a fragment actually carries extracted content. */
+export function fragmentHasContent(
+  fragment: PartialFragment | null | undefined,
+): boolean {
+  return Boolean(
+    fragment &&
+      (fragment.passage ||
+        fragment.question ||
+        fragment.solution ||
+        fragment.options ||
+        fragment.answerKey),
+  );
+}
+
 /**
- * PAGE-TOP boundary. `cutoff` = the page opens mid-content; when it does, the
- * continuation content is the page's FIRST entity in `entities` (under its
- * printed label when one is repeated, otherwise with no path). `firstLabelPath`
- * is the label printed at the top, or null when none is printed.
+ * PAGE-TOP boundary.
+ *
+ * `cutoff` = the page opens mid-content. `firstLabelPath` is the label printed
+ * at the top, or null when none is printed.
+ *
+ * `continuation` carries the content that continues from the previous page
+ * when NO label was re-printed for it: exactly the entity shape minus `path`,
+ * so it can hold a question stem, a solution body, the tail of an option list,
+ * an answer row or a passage. Content at the page top that DOES re-print its
+ * label is an ordinary entity in `entities` under that path.
+ *
+ * Continuation content is deliberately not an entity: it has no identity of
+ * its own (its path lives on the previous page), and keeping it out of the
+ * entity list is what makes the stitcher's join explicit instead of
+ * positional.
  */
 export const pageTopSchema = z.object({
   cutoff: booleanSchema.nullish().transform((value) => value ?? false),
   firstLabelPath: refPathSchema,
+  continuation: fragmentSchema
+    .nullish()
+    .transform((value) => (fragmentHasContent(value) ? value : null)),
 });
 
 /**
@@ -390,10 +503,11 @@ export const pageSchema = z
     pageKind: pageKindSchema,
     /** True if any diagram, figure, graph, or visual illustration is present on the page (never null). */
     hasAnyFigure: booleanSchema,
-    /** Page TOP edge: does it continue content, and what label is printed? */
-    top: pageTopSchema
-      .nullish()
-      .transform((value) => value ?? { cutoff: false, firstLabelPath: null }),
+    /** Page TOP edge: does it continue content, what label is printed, and
+     *  the pathless content itself when the label was not repeated. */
+    top: pageTopSchema.nullish().transform(
+      (value) => value ?? { cutoff: false, firstLabelPath: null, continuation: null },
+    ),
     /** Page BOTTOM edge: last printed path, and whether it is cut. */
     bottom: pageBottomSchema.nullish().transform(
       (value) => value ?? { lastLabelPath: null, lastPieceCutOff: false },
@@ -628,16 +742,29 @@ const passageJsonSchema = {
   additionalProperties: false,
 } as const;
 
-const optionsJsonSchema = {
-  type: ["object", "null"],
+const optionItemJsonSchema = {
+  type: "object",
   properties: {
-    A: textBlockJsonSchema,
-    B: textBlockJsonSchema,
-    C: textBlockJsonSchema,
-    D: textBlockJsonSchema,
+    label: {
+      type: ["string", "null"],
+      description:
+        'The option\'s printed marker VERBATIM — "a.", "(B)", "1", "(iii)" — or null when the option prints no readable marker. Never invent a label for an unlabelled option.',
+    },
+    text: {
+      type: ["string", "null"],
+      description:
+        'Printed option text including math/LaTeX, WITHOUT the label. Null when the option prints no text at all (a diagram-only option) — stage 2 finds and assigns any diagram.',
+    },
   },
-  required: ["A", "B", "C", "D"],
+  required: ["label", "text"],
   additionalProperties: false,
+} as const;
+
+const optionsJsonSchema = {
+  type: ["array", "null"],
+  items: optionItemJsonSchema,
+  description:
+    "The options printed WITH this entity, in visual order — only what is actually printed here. Three options with the fourth on the next page is normal, and so is a single option continuing a block from the previous page: never pad the list to four and never invent a missing option. A page-split option list continues on the next page (see the PAGE BOUNDARIES contract).",
 } as const;
 
 const fragmentJsonSchema = {
@@ -678,7 +805,7 @@ const entityJsonSchema = {
       type: ["array", "null"],
       items: { type: "string" },
       description:
-        'Printed label chain of the entity, VERBATIM (e.g. ["4","ii"]). NEVER inferred. Null ONLY for a passage entity, or for the page\'s FIRST entity when it is an unlabelled continuation of the previous page — every other question/solution/answer-row entity carries its printed path.',
+        'Printed label chain of the entity, VERBATIM (e.g. ["4","ii"]). NEVER inferred. Null ONLY for a passage entity (passages carry no printed label of their own) — every question/solution/option/answer-row entity here carries its printed path. Unlabelled page-top continuation content is NOT an entity: it belongs in "top.continuation".',
     },
     ...fragmentJsonSchema.properties,
   },
@@ -758,8 +885,16 @@ const partialOCRRawJsonSchema = {
           description:
             'Printed label chain visible at the page TOP, VERBATIM (e.g. ["4"]). When cutoff is true and the printer repeated the entity label, echo it here and put it on that first entity\'s "path" too. Null when no label is printed at the top (unlabelled continuation) or the page has no labelled content.',
         },
+        continuation: {
+          type: ["object", "null"],
+          properties: { ...fragmentJsonSchema.properties },
+          required: [...fragmentJsonSchema.required],
+          additionalProperties: false,
+          description:
+            'Content at the page TOP that continues an entity from the previous page AND re-prints NO label: the same shape as one entity without "path". Transcribe everything visible there — question stem, solution body, the tail of an option list (labels included when printed), answer row, or passage — exactly as printed. It is NOT an entity: never repeat it in "entities", and never put it here when the printer DID repeat the label (then it is an ordinary entity under that path).',
+        },
       },
-      required: ["cutoff", "firstLabelPath"],
+      required: ["cutoff", "firstLabelPath", "continuation"],
       additionalProperties: false,
     },
     bottom: {
@@ -822,7 +957,7 @@ const partialOCRRawJsonSchema = {
       type: ["array", "null"],
       items: entityJsonSchema,
       description:
-        "Every question, solution, passage, and answer-row extracted from THIS page, in reading order. Content-less entities (all fields null) must not be emitted at all. Content cut at the page BOTTOM is the LAST entity here (even if its text stops mid-sentence). Content cut at the page TOP is the FIRST entity here: give it its printed path when the label is repeated, otherwise set its \"path\" to null. At most ONE entity is cut per boundary.",
+        "Every labelled question, solution, passage, and answer-row extracted from THIS page, in reading order. Content-less entities (all fields null) must not be emitted at all. Content cut at the page BOTTOM is the LAST entity here (even if its text stops mid-sentence). Content at the page TOP goes here ONLY when its label is re-printed (then it carries that path); unlabelled continuation content belongs in \"top.continuation\" and is never repeated here. At most ONE entity is cut per boundary.",
     },
   },
   required: [

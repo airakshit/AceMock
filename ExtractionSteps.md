@@ -613,10 +613,11 @@ Single source of truth for `is_ready` / `not_ready_reason`.
 - `mapExtractedFiguresToQuestions(...)` — two-pass matching (see Phase I), consume-each-figure-once, option diagrams keyed by letter, question/solution joined with commas.
 
 ### 5.9 Super schema — `src/inngest/functions/v3/ocr-page/super-schema.ts`
-Merged two-stage output. Entities: `path`, `passage`, `question` (text/figures/marks/subject/answerValue), `solution`, `options` (A-D each text+figure), `answerKey`, `issues` (missing_figure/incomplete_text), `figureDescription`, `figureNotFound`. Boundary: `top {cutoff, firstLabelPath}`, `bottom {lastLabelPath, lastPieceCutOff}` — replaces old startState/endState. Boxes normalized 0-1 fractions.
+Merged two-stage output. Entities: `path`, `passage`, `question` (text/figures/marks/subject/answerValue), `solution`, `options` (A-D each text+figure), `answerKey`, `issues` (missing_figure/incomplete_text), `figureDescription`, `figureNotFound`. Boundary: `top {cutoff, firstLabelPath, continuation}`, `bottom {lastLabelPath, lastPieceCutOff}`. `top.continuation` is the pathless fragment holding unlabelled page-top content (it is NOT an entity); the bottom edge carries flags only. Boxes normalized 0-1 fractions.
 
 ### 5.10 Stage schemas — `src/inngest/functions/v3/ocr-page/partial-schemas.ts`
-- Stage 1 `pageSchema`: `pageNo`, `isRelevant`, `pageKind`, `hasAnyFigure`, `top`, `bottom`, `sections`, `entities[]` (each: path, passage/question/solution/options/answerKey, `canNeedFigure`, `issues`). `.strict()`.
+- Stage 1 `pageSchema`: `pageNo`, `isRelevant`, `pageKind`, `hasAnyFigure`, `top {cutoff, firstLabelPath, continuation}`, `bottom`, `sections`, `entities[]` (each: path, passage/question/solution/options/answerKey, `canNeedFigure`, `issues`). `.strict()`.
+- `options` is an ordered `[{ label, text }]` list on input (labels optional, any subset, page-split allowed); `normalizeOptionsInput` turns it into the A-D slots (printed label wins its slot, unlabelled entries fill from the front). A pathless first entity is moved into `top.continuation` by `normalizePartialPage`, so `entities` only ever holds labelled content.
 - Stage 2 `stage2RootSchema`: `items[]` each: `path`, `questionFigures[]`, `solutionFigures[]`, `optionFigures {A-D}`, `needsFigure`, `noMatchingFigure`, `figureDescription`.
 - JSON schemas (`partialOCRJsonSchema`, `stage2BoundingBoxRootJsonSchema`) for structured output with detailed descriptions driving LLM behavior.
 

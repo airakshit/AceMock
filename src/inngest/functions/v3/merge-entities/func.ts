@@ -66,7 +66,7 @@ export interface MergeDocumentEventData {
  * resolver or context verdict computed for a different OCR result. Page-level
  * caches are versioned separately by OCR_FN_VERSION.
  */
-const MERGE_ENTITIES_FN_VERSION = 5;
+const MERGE_ENTITIES_FN_VERSION = 6;
 
 /** Standalone trigger for the merge stage. The normal path is `step.invoke` from `extractDocument`. */
 export const MERGE_ENTITIES_EVENT = "v3/document/merge-entities" as const;

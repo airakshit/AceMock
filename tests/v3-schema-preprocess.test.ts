@@ -231,14 +231,22 @@ describe("v3 schema preprocessing (ported from v2)", () => {
         bottom: { lastLabelPath: [4, "ii", null, ""], lastPieceCutOff: 1 },
       }),
     );
-    expect(parsed.top).toEqual({ cutoff: true, firstLabelPath: ["4.ii"] });
+    expect(parsed.top).toEqual({
+      cutoff: true,
+      firstLabelPath: ["4.ii"],
+      continuation: null,
+    });
     expect(parsed.bottom).toEqual({
       lastLabelPath: ["4", "ii"],
       lastPieceCutOff: true,
     });
 
     const clean = pageSchema.parse(page({}));
-    expect(clean.top).toEqual({ cutoff: false, firstLabelPath: null });
+    expect(clean.top).toEqual({
+      cutoff: false,
+      firstLabelPath: null,
+      continuation: null,
+    });
     expect(clean.bottom).toEqual({
       lastLabelPath: null,
       lastPieceCutOff: false,

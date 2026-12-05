@@ -293,10 +293,17 @@ export async function extractFiguresFromPage(
     await extractHolderFigures(entity, entity.path);
   }
 
-  // The page-TOP continuation is the page's FIRST entity. When the printer did
-  // not repeat its label it has no path, so its crops are keyed under the
-  // synthetic "@start" slot for the stitcher to re-bind after merging. A
-  // labelled continuation is an ordinary entity and was already handled above.
+  // Unlabelled page-top continuation content has no path of its own, so its
+  // crops are keyed under the synthetic "@start" slot; the stitcher re-binds
+  // them to the open item's real path after merging. A labelled continuation
+  // is an ordinary entity and was already handled above.
+  const continuation = parsedData.boundary.top.continuation;
+  if (continuation) {
+    await extractHolderFigures(continuation, [START_FRAGMENT_SLOT]);
+  }
+
+  // Legacy/degraded input: a pathless first entity is the same continuation
+  // reported the old way. Crops already taken above are skipped by bbox.
   const firstEntity = parsedData.entities?.[0];
   if (
     parsedData.boundary.top.cutoff &&

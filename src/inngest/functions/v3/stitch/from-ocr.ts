@@ -48,6 +48,10 @@ export function toPageProfileInput(
 ): PageProfileInput {
   const parsed = result.parsedData;
   const boundary = parsed?.boundary ?? result.boundary;
+  // Unlabelled page-top continuation content is a fragment, not an entity:
+  // the profile only needs to know WHICH parts it carries (a stem, a solution
+  // body, an option tail...) so page shape and counts stay correct.
+  const continuation = parsed?.boundary.top.continuation;
 
   return {
     fileId: result.fileId,
@@ -57,6 +61,9 @@ export function toPageProfileInput(
       top: {
         cutoff: boundary.top.cutoff,
         firstLabelPath: boundary.top.firstLabelPath ?? null,
+        continuation: continuation
+          ? { parts: entityParts(continuation) }
+          : null,
       },
       bottom: {
         lastLabelPath: boundary.bottom.lastLabelPath ?? null,

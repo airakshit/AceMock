@@ -212,6 +212,16 @@ time**.
   `hints`. It is corroboration only: `stitch/profile.ts` flags
   `boundary-hint-disagreement` for a structurally uncertain edge; it never
   overrides `top`/`bottom`.
+- Boundary contract: `top { cutoff, firstLabelPath, continuation }` and
+  `bottom { lastLabelPath, lastPieceCutOff }`. Unlabelled page-top content is
+  `top.continuation` — the entity shape MINUS `path` — and must never appear in
+  `entities`; a labelled continuation is an ordinary entity. The bottom edge
+  carries no content of its own.
+- Stage-1 `options` is an ordered `[{ label, text }]` list: any subset, labels
+  optional, page-split allowed (the tail arrives in the next page's
+  `top.continuation.options`). It is normalized to the A–D slots once, by
+  `optionLabelIndex` + positional fill; the stitcher places continuation
+  options into the next free slot instead of overwriting one.
 - It caches stage outputs in `extraction_steps` under the page id.
 - `merge-entities` rebuilds the full page set from `file_pages` +
   `extraction_steps`, retries pages that are not complete, then stitches,

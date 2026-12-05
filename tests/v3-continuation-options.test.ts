@@ -1,0 +1,199 @@
+import { describe, expect, it } from "vitest";
+
+import { resolveEntities } from "../src/inngest/functions/v3/merge-entities/resolve-entities";
+import { parsePartialStructuredOCR } from "../src/inngest/functions/v3/ocr-page/utils";
+
+const fileId = "q-file";
+
+interface PageOpts {
+  topCutoff?: boolean;
+  firstLabelPath?: string[] | null;
+  bottomLast?: string[] | null;
+  cutAtBottom?: boolean;
+  continuation?: unknown;
+}
+
+/** One OCR page in the super-schema shape the stitcher consumes. */
+function page(
+  pageNo: number,
+  entities: unknown[],
+  opts: PageOpts = {},
+) {
+  const boundary = {
+    top: {
+      cutoff: opts.topCutoff ?? false,
+      firstLabelPath: opts.firstLabelPath ?? null,
+      continuation: opts.continuation,
+    },
+    bottom: {
+      lastLabelPath: opts.bottomLast ?? null,
+      lastPieceCutOff: opts.cutAtBottom ?? false,
+    },
+  };
+  return {
+    pageNo,
+    pageId: `${fileId}-p${pageNo}`,
+    fileId,
+    rawText: "page",
+    status: "completed" as const,
+    survivedValidation: true,
+    isRelevant: true,
+    boundary,
+    parsedData: {
+      pageNo,
+      isRelevant: true,
+      boundary,
+      entities: entities as never,
+    },
+  };
+}
+
+function question(
+  path: string[],
+  text: string,
+  options?: Record<string, { text: string }>,
+) {
+  return {
+    path,
+    question: { text, figures: [] },
+    options,
+    issues: [],
+  };
+}
+
+function run(pages: unknown[]) {
+  return resolveEntities({
+    files: [{ fileId, fileName: "Mock_Test_Questions.pdf" }],
+    figures: [],
+    pages: pages as never,
+  });
+}
+
+describe("stitcher: top.continuation channel", () => {
+  it("appends continuation question text to the item the previous page left open", () => {
+    const result = run([
+      page(
+        1,
+        [question(["5"], "The value of")],
+        { bottomLast: ["5"], cutAtBottom: true },
+      ),
+      page(2, [question(["6"], "Next question.")], {
+        topCutoff: true,
+        continuation: { question: { text: "x is 5." }, issues: [] },
+        bottomLast: ["6"],
+      }),
+    ]);
+
+    expect(result.questions).toHaveLength(2);
+    const five = result.questions.find((q) => q.label === "5");
+    expect(five?.question).toContain("The value of");
+    expect(five?.question).toContain("x is 5.");
+  });
+
+  it("keeps a continuation out of the entity list (no phantom question)", () => {
+    const result = run([
+      page(1, [question(["7"], "A stem")], {
+        bottomLast: ["7"],
+        cutAtBottom: true,
+      }),
+      page(2, [], {
+        topCutoff: true,
+        continuation: { solution: { text: "and the rest of the working." } },
+      }),
+    ]);
+
+    expect(result.questions).toHaveLength(1);
+    expect(result.questions[0].label).toBe("7");
+    expect(result.questions[0].solution).toContain("and the rest of the working.");
+  });
+});
+
+describe("stitcher: options split across a page break", () => {
+  it("attaches the printed final option to its own slot", () => {
+    const result = run([
+      page(
+        1,
+        [
+          question(["1"], "In the circuit shown, the current is:", {
+            A: { text: "$1$" },
+            B: { text: "$2$" },
+            C: { text: "$3$" },
+          }),
+        ],
+        { bottomLast: ["1"], cutAtBottom: true },
+      ),
+      page(2, [question(["2"], "Unrelated.")], {
+        topCutoff: true,
+        continuation: { options: { D: { text: "$4$" } }, issues: [] },
+        bottomLast: ["2"],
+      }),
+    ]);
+
+    const one = result.questions.find((q) => q.label === "1");
+    expect(one?.options.map((o) => o.key)).toEqual(["A", "B", "C", "D"]);
+    expect(one?.options.find((o) => o.key === "D")?.text).toBe("$4$");
+    // The continuation did not become a question of its own.
+    expect(result.questions).toHaveLength(2);
+  });
+
+  it("places an UNLABELLED continuation option in the next free slot", () => {
+    // A page-split option with no readable marker is normalised to slot A by
+    // position; the stitcher must not overwrite the existing option A.
+    const result = run([
+      page(
+        1,
+        [
+          question(["1"], "Pick one:", {
+            A: { text: "$1$" },
+            B: { text: "$2$" },
+            C: { text: "$3$" },
+          }),
+        ],
+        { bottomLast: ["1"], cutAtBottom: true },
+      ),
+      page(2, [question(["2"], "Unrelated.")], {
+        topCutoff: true,
+        continuation: { options: { A: { text: "$4$" } }, issues: [] },
+        bottomLast: ["2"],
+      }),
+    ]);
+
+    const one = result.questions.find((q) => q.label === "1");
+    expect(one?.options.map((o) => o.key)).toEqual(["A", "B", "C", "D"]);
+    expect(one?.options.find((o) => o.key === "A")?.text).toBe("$1$");
+    expect(one?.options.find((o) => o.key === "D")?.text).toBe("$4$");
+  });
+});
+
+describe("stage 1: continuation content is accepted as a fragment", () => {
+  it("parses top.continuation options with printed labels", () => {
+    const parsed = parsePartialStructuredOCR(
+      JSON.stringify({
+        pageNo: 4,
+        isRelevant: true,
+        hasAnyFigure: false,
+        pageKind: ["questions"],
+        top: {
+          cutoff: true,
+          firstLabelPath: null,
+          continuation: {
+            passage: null,
+            question: null,
+            solution: null,
+            answerKey: null,
+            issues: [],
+            options: [{ label: "(d)", text: "fourth" }],
+          },
+        },
+        bottom: { lastLabelPath: ["9"], lastPieceCutOff: false },
+        sections: null,
+        entities: [],
+      }),
+    );
+
+    expect(parsed.survivedValidation).toBe(true);
+    expect(parsed.parsedStructuredData?.top.continuation?.options?.D?.text).toBe(
+      "fourth",
+    );
+  });
+});

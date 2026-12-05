@@ -136,14 +136,22 @@ export const superFragmentSchema = superEntitySchema.omit({ path: true });
 export type SuperFragment = z.infer<typeof superFragmentSchema>;
 
 /**
- * PAGE-TOP boundary. `cutoff` says the page opens mid-content; the content
- * itself is the page's FIRST entity (a labelled one when the printer repeated
- * the label, otherwise the first entity carries no path). `firstLabelPath` is
- * the printed label available at the top, or null when nothing is printed.
+ * PAGE-TOP boundary. `cutoff` says the page opens mid-content. A labelled
+ * continuation is an ordinary entity in `entities`; an unlabelled one is the
+ * pathless `continuation` fragment. `firstLabelPath` is the printed label
+ * available at the top, or null when nothing is printed.
  */
 export const superPageTopSchema = z.object({
   cutoff: z.boolean(),
   firstLabelPath: z.array(z.string()).nullable(),
+  /**
+   * Content continuing from the previous page when its label was NOT
+   * re-printed (question stem, solution body, the tail of an option list, an
+   * answer row, a passage). It has no path of its own — the stitcher binds it
+   * to the item the previous page left open — so it is kept out of `entities`
+   * and merged by the stitcher's explicit continuation channel.
+   */
+  continuation: superFragmentSchema.optional(),
 });
 
 /**

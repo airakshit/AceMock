@@ -62,7 +62,10 @@ export const PAGE_OCR_EVENT = "v3/page/ocr";
 //      key. Both change stage-1 output, so older page caches are invalid.
 // v11: stage 1 also emits the edge check (`edgeCheck`), which replaced the
 //      separate page-hints function and is carried on the result as `hints`.
-export const OCR_FN_VERSION = 11;
+// v12: boundary contract — unlabelled page-top content moved OUT of `entities`
+//      into the pathless `top.continuation` fragment, and `options` became an
+//      ordered `[{ label, text }]` list (labels not required, page-split).
+export const OCR_FN_VERSION = 12;
 
 export const ocrPage = inngest.createFunction(
   {

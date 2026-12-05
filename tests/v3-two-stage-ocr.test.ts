@@ -43,7 +43,7 @@ describe("v3 two-stage OCR: stage-1 parsing", () => {
         pageNo: 9,
         isRelevant: true,
         hasAnyFigure: true,
-        top: { cutoff: false, firstLabelPath: null },
+        top: { cutoff: false, firstLabelPath: null },
         bottom: { lastLabelPath: null, lastPieceCutOff: false },
         sections: null,
         entities: [null, null],
@@ -59,7 +59,7 @@ describe("v3 two-stage OCR: stage-1 parsing", () => {
         pageNo: 9,
         isRelevant: true,
         hasAnyFigure: true,
-        top: { cutoff: false, firstLabelPath: null },
+        top: { cutoff: false, firstLabelPath: null },
         bottom: { lastLabelPath: null, lastPieceCutOff: false },
         sections: null,
         entities: [
@@ -89,7 +89,7 @@ describe("v3 two-stage OCR: stage-1 parsing", () => {
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -131,12 +131,14 @@ describe("v3 two-stage OCR: stage-1 parsing", () => {
     expect(entity.answerKey).toBe("C");
   });
 
-  it("accepts an unlabeled continuation entity (path null)", () => {
+    it("moves a pathless first entity into top.continuation", () => {
+    // Contract: unlabelled page-top content is NOT an entity — its path lives
+    // on the previous page, so it can only live in `top.continuation`.
     const parsed = stage1({
       pageNo: 2,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -156,7 +158,65 @@ describe("v3 two-stage OCR: stage-1 parsing", () => {
         },
       ],
     });
-    expect(parsed.entities[0].path).toBeUndefined();
+    expect(parsed.entities).toHaveLength(0);
+    expect(parsed.top.cutoff).toBe(true);
+    expect(parsed.top.continuation?.question?.text).toBe("...continued.");
+  });
+
+  it("parses an options array with printed labels into the A-D slots", () => {
+    const parsed = stage1({
+      pageNo: 3,
+      isRelevant: true,
+      hasAnyFigure: false,
+      top: { cutoff: false, firstLabelPath: ["5"] },
+      bottom: { lastLabelPath: ["5"], lastPieceCutOff: false },
+      sections: null,
+      entities: [
+        {
+          path: ["5"],
+          question: { text: "Pick one", isStandalone: true },
+          solution: null,
+          options: [
+            { label: "(b)", text: "second" },
+            { label: null, text: "third" },
+          ],
+          answerKey: null,
+        },
+      ],
+    });
+
+    // A printed label wins its slot; unlabelled options fill from the front.
+    const options = parsed.entities[0].options!;
+    expect(options.B?.text).toBe("second");
+    expect(options.A?.text).toBe("third");
+    expect(options.C).toBeUndefined();
+    expect(options.D).toBeUndefined();
+  });
+
+  it("places a page-split option by its printed label, not by position", () => {
+    const parsed = stage1({
+      pageNo: 4,
+      isRelevant: true,
+      hasAnyFigure: false,
+      top: {
+        cutoff: true,
+        firstLabelPath: null,
+        continuation: {
+          question: null,
+          solution: null,
+          passage: null,
+          answerKey: null,
+          issues: [],
+          options: [{ label: "(d)", text: "fourth" }],
+        },
+      },
+      bottom: { lastLabelPath: ["7"], lastPieceCutOff: false },
+      sections: null,
+      entities: [],
+    });
+
+    expect(parsed.top.continuation?.options?.D?.text).toBe("fourth");
+    expect(parsed.top.continuation?.options?.A).toBeUndefined();
   });
 });
 
@@ -166,7 +226,7 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -216,7 +276,7 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -264,7 +324,7 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -291,7 +351,7 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -322,7 +382,7 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -353,7 +413,7 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -400,7 +460,7 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
       pageNo: 2,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -423,7 +483,9 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     ]);
 
     const merged = mergeStage1AndStage2(s1, s2);
-    expect(merged.entities[0].question?.figures).toEqual([unitBox]);
+    expect(merged.boundary.top.continuation?.question?.figures).toEqual([
+      unitBox,
+    ]);
   });
 
   it("tolerates a duplicated stage-2 path (stage 2 reads the page alone)", () => {
@@ -433,7 +495,7 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -472,7 +534,7 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -494,11 +556,13 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     });
 
     const merged = mergeStage1AndStage2(s1, { items: [] });
-    expect(merged.entities).toHaveLength(2);
+    // The first pathless entity becomes the page-top continuation; the second
+    // is noise that stays put (only ONE continuation can be addressed).
+    expect(merged.boundary.top.continuation?.question?.text).toBe("q1");
+    expect(merged.boundary.top.continuation?.question?.figures).toEqual([]);
+    expect(merged.entities).toHaveLength(1);
     expect(merged.entities[0].question?.figures).toEqual([]);
-    expect(merged.entities[1].question?.figures).toEqual([]);
     expect(merged.entities[0].figureNotFound).toBeUndefined();
-    expect(merged.entities[1].figureNotFound).toBeUndefined();
   });
 
   it("binds one unlabeled stage-2 item to the first pathless entity only", () => {
@@ -506,7 +570,7 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -536,10 +600,12 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     ]);
 
     const merged = mergeStage1AndStage2(s1, s2);
-    // The null item binds deterministically to the first claimant; the
-    // second must not inherit the same boxes.
-    expect(merged.entities[0].question?.figures).toEqual([unitBox]);
-    expect(merged.entities[1].question?.figures).toEqual([]);
+    // The null item binds deterministically to the continuation; the leftover
+    // pathless entity must not inherit the same boxes.
+    expect(merged.boundary.top.continuation?.question?.figures).toEqual([
+      unitBox,
+    ]);
+    expect(merged.entities[0].question?.figures).toEqual([]);
   });
 });
 
@@ -549,7 +615,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [],
@@ -573,7 +639,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -610,7 +676,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -644,7 +710,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -686,7 +752,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -742,7 +808,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -786,7 +852,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -828,7 +894,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -884,7 +950,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: null },
+      top: { cutoff: false, firstLabelPath: null },
       bottom: { lastLabelPath: null, lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -1019,7 +1085,7 @@ describe("v3 two-stage OCR: prompt contracts", () => {
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: ["1"] },
+      top: { cutoff: false, firstLabelPath: ["1"] },
       bottom: { lastLabelPath: ["1"], lastPieceCutOff: false },
       sections: null,
       entities: [
@@ -1064,7 +1130,7 @@ describe("v3 two-stage OCR: issue reconciliation", () => {
       pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: ["1"] },
+      top: { cutoff: false, firstLabelPath: ["1"] },
       bottom: { lastLabelPath: ["1"], lastPieceCutOff: false },
       sections: null,
       entities: [

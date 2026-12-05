@@ -102,6 +102,16 @@ RULES:
 
 1. PASSAGE entity — contains a reading passage: { "passage": { "text", "startQuestionPath", "endQuestionPath" } }. Never duplicate the passage inside a question entity. If several questions follow one passage, the passage is emitted ONCE; the questions are separate entities. A passage entity has "path": null (passages carry no printed label of their own). A passage cut at a page edge continues on the next page as that page's FIRST entity with "path": null and "top.cutoff": true — do NOT set passage-level flags.
 2. QUESTION entity — { "question", "solution"?, "options"?, "answerKey"? }. An entity may hold only a question, only a solution, question+options, an answer key row, or any sensible combination that the page prints together. The standalone printed answer value goes inside "solution.answerValue".
+
+## OPTIONS — an ORDERED LIST of what is printed (CRITICAL)
+
+\`options\` is an ARRAY, one entry per option actually printed with this entity, in visual order: \`{ "label": "a.", "text": "..." }\`.
+
+- \`label\` is the option's printed marker VERBATIM ("a.", "(B)", "1", "(iii)") — or null when the option prints no readable marker.
+- \`text\` is the printed option text with the marker stripped. Null for a diagram-only option.
+- Emit ONLY the options printed here. Three options on this page with the fourth on the next page is normal; so is ONE option continuing a block from the previous page. NEVER pad the list to four, never invent a missing option, and never repeat an option you already emitted.
+- Keep the printed order. When an entity's options are split by a page break, the first page carries the options printed there and the next page's \`top.continuation.options\` carries the rest (with their labels when printed).
+- Unlabelled options are legitimate (four bare answer lines, a list with no markers): keep them in order and leave \`label\` null. Never invent "A"/"B" labels that are not printed.
 3. ANSWER-ROW entity — an answer-key table row or standalone printed answer: { "path": <the question's printed label chain>, "answerKey": "A"|"B"|"C"|"D" and/or "solution": { "answerValue": <string|number> } }. The path must be the label chain the answer refers to, exactly as printed (e.g. ["4","ii"]). Do not set question/options on an answer row.
 
 If an entity is none of these and is not extractable, do not emit it.
@@ -110,21 +120,23 @@ If an entity is none of these and is not extractable, do not emit it.
 ---
 ## PAGE BOUNDARIES — top / bottom (CRITICAL)
 
-A page edge can cut ONE entity per boundary. The boundary is a SHAPE report, never a content channel: the cut content always lives in "entities".
+A page edge can cut ONE entity per boundary. Content cut at the page BOTTOM always lives in "entities" under its printed path — the bottom boundary is a pure SHAPE report. Content at the page TOP whose label is NOT re-printed lives in "top.continuation" (see below); a labelled one is an ordinary entity.
 
 "top" and "bottom" are ALWAYS emitted at the root of the page object.
 
-- "top.cutoff": true when the page OPENS mid-content (its top continues the previous page). The continuation content is the page's FIRST entry in "entities".
-  * If the printer repeated the entity's label at the top, that first entity carries its printed path and "top.firstLabelPath" echoes the same path.
-  * If NO label is printed at the top, that first entity has "path": null and "top.firstLabelPath" is null. Never invent a label.
-  * false when the page starts cleanly (fresh labelled entity, section header, header/cover page); then "top.firstLabelPath" is the first entity's printed path, or null when it prints none.
+- "top.cutoff": true when the page OPENS mid-content (its top continues the previous page).
+  * If the printer REPEATED the entity's label at the top, that content is an ordinary entity in "entities" under its printed path, "top.firstLabelPath" echoes that path, and "top.continuation" is null.
+  * If NO label is printed at the top, the content goes in "top.continuation" — the entity shape MINUS "path" — and it is NEVER also emitted in "entities". "top.firstLabelPath" is null. Never invent a label.
+  * false when the page starts cleanly (fresh labelled entity, section header, header/cover page); then "top.continuation" is null and "top.firstLabelPath" is the first entity's printed path, or null when it prints none.
+- "top.continuation": ALWAYS emitted — null, or the continuing content. It holds the SAME fields as an entity (passage / question / solution / options / answerKey / issues): a stem, a whole solution body, the tail of an option list when the question's options were split by the page break, an answer row, or a passage. It is NOT an entity and has no path: its identity was printed on the previous page. Transcribe everything visible there exactly as printed — never a summary, never "continued".
+- A page that cuts an entity at the BOTTOM has that entity as its LAST entry in "entities"; the NEXT page carries the continuation in ITS "top.continuation" (or as a labelled entity when the label is re-printed). The bottom boundary itself carries no content object.
 - "bottom.lastLabelPath": the printed path of the page's LAST entity, VERBATIM. Null only when that entity has no printed path of its own (a passage) or the page prints no entities.
 - "bottom.lastPieceCutOff": true when the page STOPS MID-ENTITY and the next page continues it. That cut entity is the LAST entry in "entities" (its visible head), under its printed path when it has one.
 - At most ONE entity is cut per boundary. If the page bottom ends inside question 30, question 30 is an entity in "entities" with "bottom.lastLabelPath": ["30"] and "bottom.lastPieceCutOff": true; question 31, complete on this page, follows as a separate entity.
 - A passage cut in half: its visible part on this page is a passage entity in "entities"; on the next page it is the FIRST entity, with "path": null and "top.cutoff": true.
 
 RULES:
-- There is NO continuationEntity, startRef or endRef any more. Boundary content always lives in "entities", at the page's first or last position.
+- There is NO continuationEntity, startRef or endRef. Unlabelled top continuation lives in "top.continuation"; bottom-cut content lives in "entities" as the last entry.
 - Never emit the same content twice (once as a boundary and once as an entity).
 - Never guess a path and never complete a cut-off sentence.
 
@@ -237,7 +249,7 @@ For brevity the examples below omit the per-entity "issues" key, the question/so
   "entities": [
     { "path": ["4"], "passage": null, "question": { "text": "Answer the following in one word:", "marks": 2, "subject": "grammar", "canNeedFigure": false }, "solution": null, "options": null, "answerKey": null, "issues": [] },
     { "path": ["4", "i"], "passage": null, "question": { "text": "The plural of \"child\" is ____.", "marks": null, "subject": null, "canNeedFigure": false }, "solution": { "text": null, "marks": null, "subject": null, "answerValue": "children", "canNeedFigure": false }, "options": null, "answerKey": null, "issues": [] },
-    { "path": ["5"], "passage": null, "question": { "text": "A body of mass $m$ is thrown vertically upward with velocity $v$. The maximum height is:", "marks": 1, "subject": "physics", "canNeedFigure": false }, "solution": null, "options": { "A": { "text": "$\\dfrac{v^2}{2g}$" }, "B": { "text": "$\\dfrac{v^2}{4g}$" }, "C": { "text": "$\\dfrac{v^2}{8g}$" }, "D": { "text": "$\\dfrac{3v^2}{4g}$" } }, "answerKey": "B", "issues": [] }
+    { "path": ["5"], "passage": null, "question": { "text": "A body of mass $m$ is thrown vertically upward with velocity $v$. The maximum height is:", "marks": 1, "subject": "physics", "canNeedFigure": false }, "solution": null, "options": [ { "label": "(a)", "text": "$\\dfrac{v^2}{2g}$" }, { "label": "(b)", "text": "$\\dfrac{v^2}{4g}$" }, { "label": "(c)", "text": "$\\dfrac{v^2}{8g}$" }, { "label": "(d)", "text": "$\\dfrac{3v^2}{4g}$" } ], "answerKey": "B", "issues": [] }
   ]
 }
 \`\`\`
@@ -249,20 +261,23 @@ For brevity the examples below omit the per-entity "issues" key, the question/so
   "pageKind": ["questions","solutions"],
   "isRelevant": true,
   "hasAnyFigure": true,
-  "top": { "cutoff": true, "firstLabelPath": null },
+  "top": {
+    "cutoff": true,
+    "firstLabelPath": null,
+    "continuation": { "passage": null, "question": null, "solution": { "text": "...therefore $\\omega = \\sqrt{k/m}$, giving the angular frequency.", "marks": null, "subject": "physics", "answerValue": null, "canNeedFigure": false }, "options": null, "answerKey": null, "issues": [] }
+  },
   "bottom": { "lastLabelPath": ["7"], "lastPieceCutOff": true },
   "sections": [
     { "label": "Section-B", "startPath": ["4"], "endPath": ["20"], "continuesPathFromPrevious": false, "eachMarks": 2 }
   ],
   "entities": [
-    { "path": null, "passage": null, "question": null, "solution": { "text": "...therefore $\\omega = \\sqrt{k/m}$, giving the angular frequency.", "marks": null, "subject": "physics", "answerValue": null, "canNeedFigure": false }, "options": null, "answerKey": null, "issues": [] },
     { "path": ["4", "ii"], "passage": null, "question": { "text": "", "marks": 2, "subject": null, "canNeedFigure": true }, "solution": null, "options": null, "answerKey": null, "issues": [] },
     { "path": ["6"], "passage": null, "question": null, "solution": null, "options": null, "answerKey": "A", "issues": [] },
     { "path": ["7"], "passage": null, "question": { "text": "A solid sphere of mass $M$ rolls without slipping down", "marks": null, "subject": "physics", "canNeedFigure": false }, "solution": null, "options": null, "answerKey": null, "issues": [] }
   ]
 }
 \`\`\`
-(The pathless FIRST entity is the solution tail carried over from the previous page: "top.cutoff": true and "top.firstLabelPath": null. The last entity, question 7, is cut at the bottom: "bottom.lastPieceCutOff": true. The next page opens with its continuation as ITS first entity, again with "path": null.)
+(The solution tail carried over from the previous page is in "top.continuation" — it is NOT an entity, because its label lives on the previous page. "top.cutoff": true and "top.firstLabelPath": null. The last entity, question 7, is cut at the bottom: "bottom.lastPieceCutOff": true; the next page carries its remainder in ITS "top.continuation".)
 
 ### Example 3 — adjacent diagram is not transcribed; text-only extraction
 \`\`\`json
@@ -275,8 +290,8 @@ For brevity the examples below omit the per-entity "issues" key, the question/so
   "bottom": { "lastLabelPath": ["41"], "lastPieceCutOff": false },
   "sections": null,
   "entities": [
-    { "path": ["40"], "passage": null, "question": { "text": "A car accelerates uniformly from rest to $20\\text{ m/s}$ in $8\\text{ s}$. The distance covered is:", "marks": 1, "subject": "physics", "canNeedFigure": false }, "solution": null, "options": { "A": { "text": "$80\\text{ m}$" }, "B": { "text": "$160\\text{ m}$" }, "C": { "text": "$100\\text{ m}$" }, "D": { "text": "$40\\text{ m}$" } }, "answerKey": null, "issues": [] },
-    { "path": ["41"], "passage": null, "question": { "text": "From the given circuit, the current drawn from the battery is:", "marks": 1, "subject": "physics", "canNeedFigure": true }, "solution": null, "options": { "A": { "text": "$2\\text{ A}$" }, "B": { "text": "$4\\text{ A}$" }, "C": { "text": "$6\\text{ A}$" }, "D": { "text": "$8\\text{ A}$" } }, "answerKey": null, "issues": [] }
+    { "path": ["40"], "passage": null, "question": { "text": "A car accelerates uniformly from rest to $20\\text{ m/s}$ in $8\\text{ s}$. The distance covered is:", "marks": 1, "subject": "physics", "canNeedFigure": false }, "solution": null, "options": [ { "label": "a", "text": "$80\\text{ m}$" }, { "label": "b", "text": "$160\\text{ m}$" }, { "label": "c", "text": "$100\\text{ m}$" }, { "label": "d", "text": "$40\\text{ m}$" } ], "answerKey": null, "issues": [] },
+    { "path": ["41"], "passage": null, "question": { "text": "From the given circuit, the current drawn from the battery is:", "marks": 1, "subject": "physics", "canNeedFigure": true }, "solution": null, "options": [ { "label": "i", "text": "$2\\text{ A}$" }, { "label": "ii", "text": "$4\\text{ A}$" }, { "label": "iii", "text": "$6\\text{ A}$" }, { "label": "iv", "text": "$8\\text{ A}$" } ], "answerKey": null, "issues": [] }
   ]
 }
 \`\`\`
@@ -355,7 +370,7 @@ Your job has two halves, in this order:
 ${renderStage2EntityInventory(entities)}
 
 - \`path\` is the block's printed label chain as stage 1 read it. Echo it VERBATIM in your item — never re-derive, re-order or decorate it.
-- \`path: null\` is the unlabeled continuation block at the very top of the page (its label is on the previous page).
+- \`path: null\` is the page-top continuation (stage 1's \`top.continuation\`): content whose label was printed on the PREVIOUS page.
 - An empty \`question\` / \`solution\` string means that block prints no words at all — very likely a figure-only block, which almost always owns a diagram.
 - \`null\` for \`question\` / \`solution\` means that part was NOT supplied: it does not exist on this page, or stage 1 saw no chance of it needing a figure. Judge only the parts that were supplied.
 
@@ -365,7 +380,7 @@ THE LIST IS A SUSPICION LIST, NOT A VERDICT. Every supplied block was flagged by
 
 - The blocks are given above. Emit exactly one item for every supplied block, in the supplied order.
 - \`path\` is echoed VERBATIM from the supplied block. Never re-derive it, "fix" it or decorate it, and never report a path that is not in the list.
-- \`path: null\` (the unlabeled continuation block) must be echoed as null.
+- \`path: null\` (the page-top continuation) must be echoed as null.
 - Do NOT emit items for blocks you happen to notice printed on the page but that are not in the list: they were not transcribed, so their boxes could never be attached.
 - Do NOT emit items for answer-key rows, tables, headers, section titles or passages: they carry no figure of their own and are not in the list.
 - Do NOT merge two supplied blocks into one item, and never emit the same path twice.

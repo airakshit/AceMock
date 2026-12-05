@@ -23,6 +23,7 @@ import {
   PageBoundary,
   StructuredPageParseResult,
   SuperEntity,
+  SuperFragment,
   superPageSchema,
 } from "./super-schema";
 import { pathKey } from "./path-utils";
@@ -181,6 +182,7 @@ function normalizePartialPage(raw: unknown): unknown {
       : {};
   if (top.cutoff === undefined) top.cutoff = false;
   if (top.firstLabelPath === undefined) top.firstLabelPath = null;
+  if (top.continuation === undefined) top.continuation = null;
   root.top = top;
 
   const rawBottom = root.bottom;
@@ -230,6 +232,30 @@ function normalizePartialPage(raw: unknown): unknown {
     root.entities = kept.map(normalizePartialEntity);
   }
 
+  // CONTRACT ENFORCEMENT: unlabelled page-top content is NOT an entity. Its
+  // path lives on the previous page, so the only place it can be represented
+  // is `top.continuation`. If a response ignores that and emits it as a
+  // pathless first entity, move it across here — downstream then has exactly
+  // one representation to reason about.
+  const entities = root.entities;
+  const topRecord = root.top as Record<string, unknown>;
+  if (
+    Array.isArray(entities) &&
+    entities.length > 0 &&
+    topRecord.continuation == null
+  ) {
+    const first = entities[0] as Record<string, unknown> | null;
+    const pathless = !!first && first.path == null;
+    // A pathless PASSAGE is legitimate (passages have no printed label).
+    const isPassage = Boolean(first?.passage);
+    if (pathless && !isPassage) {
+      const { path: _path, ...fragment } = first as Record<string, unknown>;
+      topRecord.continuation = fragment;
+      topRecord.cutoff = true;
+      entities.shift();
+    }
+  }
+
   return root;
 }
 
@@ -258,7 +284,21 @@ function normalizePartialEntity(raw: unknown): unknown {
     entity.passage = passage;
   }
 
-  if (entity.options && typeof entity.options === "object") {
+  if (Array.isArray(entity.options)) {
+    // Ordered option list — keep the order and printed labels for the schema's
+    // canonical slot assignment; only sanitize each entry's text (never turn
+    // the array into a keyed record here, or the labels are lost).
+    entity.options = (entity.options as unknown[]).map((entry) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        return entry;
+      }
+      const option = { ...(entry as Record<string, unknown>) };
+      if (typeof option.text === "string") {
+        option.text = sanitizeLatexString(option.text);
+      }
+      return option;
+    });
+  } else if (entity.options && typeof entity.options === "object") {
     const options: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(
       entity.options as Record<string, unknown>,
@@ -719,9 +759,12 @@ export function collectStage2Entities(
     }
   };
 
-  // The page-TOP continuation is simply the page's FIRST entity: labelled when
-  // the printer repeated the label, otherwise pathless. It is addressed as the
-  // single unlabeled entity (null path); no synthetic key is needed.
+  // Unlabelled page-top continuation content is addressed as the single
+  // unlabeled block (null path); every entity below it carries its own printed
+  // path. A labelled continuation is an ordinary entity and needs no special
+  // slot.
+  const continuation = stage1.top.continuation;
+  if (continuation) push(null, continuation);
   for (const entity of stage1.entities) {
     push(entity.path ?? null, entity);
   }
@@ -920,7 +963,10 @@ export function mergeStage1AndStage2(
     return item ? false : undefined;
   };
 
-  let unlabeledStage1Consumed = false;
+  // The single unlabeled stage-2 slot belongs to the page-top continuation
+  // when there is one; only otherwise may a (legacy) pathless entity claim it.
+  const stage2Continuation = stage2Map.get("[]");
+  let unlabeledStage1Consumed = stage2Continuation !== undefined;
 
   const takeStage2 = (entity: PartialEntity): Stage2Item | undefined => {
     const key = pathKey(entity.path);
@@ -1062,17 +1108,66 @@ export function mergeStage1AndStage2(
     };
   });
 
-  // The page-top continuation needs no special merge: a labelled one is an
-  // ordinary entity under its printed path, and a pathless one was bound by
-  // the null path key in `takeStage2`. The boundary is copied through as-is.
+  // The page-top continuation carries the same content fields as an entity,
+  // so it is merged with the same rules — just without a path, because its
+  // identity lives on the previous page.
+  const continuation = stage1.top.continuation;
+  let mergedContinuation: SuperFragment | undefined;
+  if (continuation) {
+    const continuationIssues = resolveIssues(
+      continuation.issues ?? [],
+      stage2Continuation,
+    );
+    const merged = {
+      passage: continuation.passage,
+      question: mergeContent(
+        continuation.question,
+        stage2Continuation,
+        "question",
+        undefined,
+        "the page-top continuation",
+      ),
+      solution: mergeContent(
+        continuation.solution,
+        stage2Continuation,
+        "solution",
+        undefined,
+        "the page-top continuation",
+      ),
+      options: mergeOptions(
+        continuation.options,
+        stage2Continuation,
+        undefined,
+        "the page-top continuation",
+      ),
+      answerKey: continuation.answerKey,
+      issues: continuationIssues,
+      figureDescription:
+        stage2Continuation?.figureDescription?.trim() || undefined,
+      figureNotFound: figureNotFoundFor(continuationIssues, stage2Continuation),
+    };
+    if (
+      merged.passage ||
+      merged.question ||
+      merged.solution ||
+      merged.options ||
+      merged.answerKey
+    ) {
+      mergedContinuation = merged;
+    }
+  }
+
+  // A labelled continuation is an ordinary entity under its printed path; a
+  // pathless one lives in `top.continuation` and is emitted there.
   return {
     pageNo: stage1.pageNo,
     isRelevant: stage1.isRelevant,
     pageKind: stage1.pageKind ?? inferPageKind(stage1.entities),
     boundary: {
       top: {
-        cutoff: stage1.top.cutoff,
+        cutoff: stage1.top.cutoff || continuation != null,
         firstLabelPath: stage1.top.firstLabelPath ?? null,
+        continuation: mergedContinuation,
       },
       bottom: {
         lastLabelPath: stage1.bottom.lastLabelPath ?? null,

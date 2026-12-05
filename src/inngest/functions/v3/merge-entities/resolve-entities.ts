@@ -519,12 +519,19 @@ export function resolveEntities(input: BuildInput): StitchResult {
     // continuation is an ordinary entity with its printed path, so only the
     // pathless case is paired positionally with the open item.
     const pageEntities = parsed.entities ?? [];
-    const topFragment =
+    // Contract: unlabelled page-top continuation content is a FRAGMENT on the
+    // boundary (`top.continuation`), never an entity — its path was printed on
+    // the previous page. A pathless first entity is the legacy spelling of the
+    // same thing (older caches) and is still accepted here.
+    const continuationFragment = parsed.boundary.top.continuation ?? null;
+    const legacyPathlessFirst =
+      !continuationFragment &&
       parsed.boundary.top.cutoff &&
       pageEntities[0] &&
       !(pageEntities[0].path?.length)
         ? pageEntities[0]
         : null;
+    const topFragment = continuationFragment ?? legacyPathlessFirst;
     // Local view in the shape this walk already used; nothing downstream of
     // the boundary read changes.
     const startState = {
@@ -762,8 +769,10 @@ export function resolveEntities(input: BuildInput): StitchResult {
 
     // ---- 2. Full entities printed on this page ----------------------------
     entities.forEach((entity, entityIndex) => {
-      // The page-top continuation was already consumed above.
-      if (topFragment && entityIndex === 0) return;
+      // A legacy pathless first entity was already consumed above as the
+      // page-top continuation. A contract-conforming continuation is not in
+      // `entities` at all, so nothing else is skipped.
+      if (legacyPathlessFirst && entityIndex === 0) return;
       if (!isVisibleEntity(entity)) return;
 
       // -- Passages ---------------------------------------------------------
@@ -935,11 +944,29 @@ export function resolveEntities(input: BuildInput): StitchResult {
       for (const box of entity.solution.figures) pushUniqueBox(item.solutionFigures, box);
     }
     if (entity.options) {
+      // A CONTINUATION block's options are printed AFTER the ones already
+      // merged into the item, so its positional letters can collide with
+      // occupied slots ("(a)" on this page while A..C are already there).
+      // Those options move to the next free slot in printed order instead of
+      // being appended to an existing option's text. A continuation that
+      // prints its own letter ("(d)") lands in that slot when it is free.
+      const taken = new Set<OptionKey>(
+        OPTION_KEYS.filter((key) => item.options[key] !== undefined),
+      );
       for (const optionKey of OPTION_KEYS) {
         const option = entity.options[optionKey];
         if (!option) continue;
-        const existing = item.options[optionKey];
-        item.options[optionKey] = {
+        let targetKey: OptionKey = optionKey;
+        if (block.isContinuation && taken.has(optionKey)) {
+          const free = OPTION_KEYS.find(
+            (key) => !taken.has(key) && entity.options?.[key] === undefined,
+          );
+          if (!free) continue;
+          targetKey = free;
+        }
+        taken.add(targetKey);
+        const existing = item.options[targetKey];
+        item.options[targetKey] = {
           text:
             option.text !== undefined
               ? existing?.text
@@ -947,8 +974,8 @@ export function resolveEntities(input: BuildInput): StitchResult {
                 : option.text
               : existing?.text,
         };
-        if (option.figure && !item.optionFigures[optionKey]) {
-          item.optionFigures[optionKey] = option.figure;
+        if (option.figure && !item.optionFigures[targetKey]) {
+          item.optionFigures[targetKey] = option.figure;
         }
       }
       item.hasOptions = true;
