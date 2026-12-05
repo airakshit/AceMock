@@ -78,6 +78,9 @@ const NAME_STOP_WORDS = new Set([
 
 const SOLUTIONISH_NAME = /(solution|hint|answer|ans|key)/i;
 
+/** Two pairing scores closer than this are a coin flip, not a decision. */
+const AMBIGUOUS_PAIR_MARGIN = 0.05;
+
 /**
  * A solutions paper often prints "21(a)": the trailing letter is the ANSWER
  * KEY, not a sub-question label. The model reads it as a path segment, so the
@@ -193,21 +196,22 @@ function collectStats(
 }
 
 /**
- * A file is a SOLUTIONS paper when its name says so, or when nothing in it
- * prints answer options while most of it prints solution prose. A questions
- * paper prints options (or bare stems) and little to no solution prose.
+ * A file is a SOLUTIONS paper when it prints NO answer options and is either
+ * named like one or mostly carries solution prose.
+ *
+ * Printing options is decisive: a paper that prints "(a) 5  (b) 7 ..." is a
+ * question paper whatever its file name says, and names are frequently wrong
+ * in the worst possible way ("Mock_Solutions_and_Questions.pdf" is a question
+ * paper). A content-first rule keeps such a paper available as a pairing
+ * target instead of silently consuming it as a solution file — which would
+ * strip every solution from the real question paper.
  */
 function isSolutionFile(stats: FileStats): boolean {
   if (stats.items === 0) return false;
-  const pathCount = Math.max(1, stats.pathKeys.size);
-  const solutionShare = stats.withSolutionText / pathCount;
-  const optionShare = stats.withOptions / pathCount;
+  if (stats.withOptions > 0) return false;
   if (stats.isSolutionishName) return true;
-  return (
-    stats.withOptions === 0 &&
-    solutionShare >= 0.5 &&
-    optionShare === 0
-  );
+  const pathCount = Math.max(1, stats.pathKeys.size);
+  return stats.withSolutionText / pathCount >= 0.5;
 }
 
 function isQuestionFile(stats: FileStats): boolean {
@@ -295,6 +299,28 @@ export function pairQuestionAndSolutionFiles(
       pathCoverage: candidate.pathCoverage,
       nameSimilarity: candidate.nameSimilarity,
     });
+  }
+
+  // Two question papers in one batch print the same labels, so path coverage
+  // cannot separate them: a near-tie means the attachment is a guess made by
+  // file order. Say so loudly — a wrong pair silently stamps one paper's
+  // answers (and re-printed stems) onto the other one.
+  const rankedBySolution = new Map<
+    string,
+    Array<FilePairing & { score: number }>
+  >();
+  for (const candidate of candidates) {
+    const ranked = rankedBySolution.get(candidate.solutionFileId);
+    if (ranked) ranked.push(candidate);
+    else rankedBySolution.set(candidate.solutionFileId, [candidate]);
+  }
+  for (const [solutionFileId, ranked] of rankedBySolution) {
+    if (ranked.length < 2) continue;
+    const [best, second] = ranked;
+    if (best.score - second.score >= AMBIGUOUS_PAIR_MARGIN) continue;
+    warnings.push(
+      `Solutions file ${solutionFileId} fits ${best.questionFileId} and ${second.questionFileId} equally well (${best.reason} vs ${second.reason}); paired with ${bySolutionFile.get(solutionFileId) ?? "none"} — verify the attachment.`,
+    );
   }
 
   for (const solution of solutionFiles) {

@@ -224,7 +224,7 @@ Not an Inngest step itself; called by `inspectFile` (step 3 above) and `prepareP
 **Nuances:** This URL is passed to Gemini as the image input in stages 1 & 2. If storage path is wrong or object missing, the signed URL may still be generated (Supabase signs lazily) but the LLM fetch/download later fails.
 
 ### Stage 1 — `llm-ocr-stage-1-text`
-**What it does:** Text/LaTeX extraction + boundary detection for the page.  
+**What it does:** Text/LaTeX extraction + boundary detection for the page. The prompt makes the model commit to `pageMeta { layout, columnCount, readingOrder }` FIRST and then extract in that order, so a two-column or tabular page is never read by guessing (see `## PAGE META` in the prompt).  
 **Flow:**
 1. Check `cachedStepsByName[OCR_STAGE_1]`. If `cachedStage1?.rawText && cachedStage1?.parsed` exist → **skip LLM**, return cached `rawText`, `survivedValidation: true`, `isRelevant`, `boundary`, `data`. Log "Stage 1 found in extraction_steps; skipping LLM call".
 2. Else call `llmService.call(structuredTextExtractionPromptV3, undefined, [signedUrl], partialOCRJsonSchema)` → `rawText`.
@@ -588,12 +588,13 @@ There is no separate hints function or `v3/page/hints` event any more. The same 
 Pure pipeline: **COLLECT → CLUSTER → RECONCILE → EMIT**.
 - **Domain segments:** contiguous numbering streams within a file; detected ordering-based (`maybeAdvanceDomain`). Content rift = multiple question sets numbered from 1 again; segments prevent cross-attachment.
 - **Cluster key:** `fileId :: domain :: sectionLabel :: pathKey`.
-- **Reconciliation:** (1) content-less/solution item folds into question item same pathKey; several candidates → LLM resolver (never silent drop). (2) lone child item folds into parent when mangled re-print (solutions "70(c)" → question 70 answer c); real sub-questions with siblings survive. (3) same-pathKey question items merge only when stems re-print (word overlap); dissimilar stems stay separate (multi-section/multi-set).
+- **File isolation (never break):** page numbers, domain segments, section labels and printed paths all restart per file, so the path tree is keyed `${fileId}|d${domainId}|${section}|${pathKey}`. A cross-file attach is legal ONLY through `pairing.ts` (solutions paper → its question paper). Two question papers that print the same labels are separate tests: no stem inheritance, no sibling counting, no answer-row binding across files. A file that prints options is a question paper whatever its filename says.
+- **Reconciliation:** (1) content-less/solution item folds into a question item with the same pathKey IN THE SAME FILE; several candidates → LLM resolver (never silent drop). (2) lone child item folds into parent when mangled re-print (solutions "70(c)" → question 70 answer c); real sub-questions with siblings survive. (3) same-pathKey question items merge only when stems re-print (word overlap); dissimilar stems stay separate (multi-section/multi-set).
 - **Path tree:** per-section parent/child/sibling via path chain; phantom nodes for unprinted ancestors.
 - Output: `StitchResult { questions[], unresolved[], warnings[], figureScopes? }`.
 
 ### 5.5 Resolver — `src/inngest/functions/v3/merge-entities/resolver.ts`
-LLM call over `UnresolvedEntity[]` with neighboring context + raw page OCR text. Output: `resolve`/`discard` per entity with full question content. Resolver never edits successfully stitched questions — only leftovers. Resolver-recovered questions: `pathKey: "resolved:${id}"`, `needsReview: true`, no figure data.
+LLM call over `UnresolvedEntity[]` with neighboring context + raw page OCR text, keyed `rawTextKey(fileId, pageNo)` — page numbers restart per file, so the page text must be looked up per file or the resolver transcribes another paper's page. Output: `resolve`/`discard` per entity with full question content. Resolver never edits successfully stitched questions — only leftovers. Resolver-recovered questions: `pathKey: "resolved:${id}"`, `needsReview: true`, no figure data.
 
 ### 5.6 Context pass — `src/inngest/functions/v3/merge-entities/context-pass.ts`
 Post-stitch review of questions with issues (`missing_figure`, `incomplete_text`). Sends text only: question, issues, parent stem, stage-2 figure descriptions, neighbors. Model outputs `requiresParentFigure`, `textStatus` (resolved/unresolved/not_applicable), `resolvedText`, `notes`. `applyContextPass` mutates questions: inherits parent figures, rewrites resolved text, marks unresolved as needsReview, refreshes readiness.
@@ -616,7 +617,8 @@ Single source of truth for `is_ready` / `not_ready_reason`.
 Merged two-stage output. Entities: `path`, `passage`, `question` (text/figures/marks/subject/answerValue), `solution`, `options` (A-D each text+figure), `answerKey`, `issues` (missing_figure/incomplete_text), `figureDescription`, `figureNotFound`. Boundary: `top {cutoff, firstLabelPath, continuation}`, `bottom {lastLabelPath, lastPieceCutOff}`. `top.continuation` is the pathless fragment holding unlabelled page-top content (it is NOT an entity); the bottom edge carries flags only. Boxes normalized 0-1 fractions.
 
 ### 5.10 Stage schemas — `src/inngest/functions/v3/ocr-page/partial-schemas.ts`
-- Stage 1 `pageSchema`: `pageNo`, `isRelevant`, `pageKind`, `hasAnyFigure`, `top {cutoff, firstLabelPath, continuation}`, `bottom`, `sections`, `entities[]` (each: path, passage/question/solution/options/answerKey, `canNeedFigure`, `issues`). `.strict()`.
+- `pageMeta` is the FIRST field stage 1 fills (`layout` single/two/multi-column/table/mixed, `columnCount` 1-4, `readingOrder` regions in read order). It is required in the JSON schema, tolerated (defaults to single-column) by Zod, and carried through the merge into the page result.
+- Stage 1 `pageSchema`: `pageMeta`, `pageNo`, `isRelevant`, `pageKind`, `hasAnyFigure`, `top {cutoff, firstLabelPath, continuation}`, `bottom`, `sections`, `entities[]` (each: path, passage/question/solution/options/answerKey, `canNeedFigure`, `issues`). `.strict()`.
 - `options` is an ordered `[{ label, text }]` list on input (labels optional, any subset, page-split allowed); `normalizeOptionsInput` turns it into the A-D slots (printed label wins its slot, unlabelled entries fill from the front). A pathless first entity is moved into `top.continuation` by `normalizePartialPage`, so `entities` only ever holds labelled content.
 - Stage 2 `stage2RootSchema`: `items[]` each: `path`, `questionFigures[]`, `solutionFigures[]`, `optionFigures {A-D}`, `needsFigure`, `noMatchingFigure`, `figureDescription`.
 - JSON schemas (`partialOCRJsonSchema`, `stage2BoundingBoxRootJsonSchema`) for structured output with detailed descriptions driving LLM behavior.

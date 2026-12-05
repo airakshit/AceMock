@@ -1156,6 +1156,20 @@ export function resolveEntities(input: BuildInput): StitchResult {
    * callers that actually guess.
    */
   function foldItem(target: Item, source: Item, trace?: string): void {
+    // INVARIANT: a fold never crosses a file boundary, except inside a PAIRED
+    // solutions paper -> question paper. Files restart their numbering, so
+    // "question 4" of two papers are unrelated: folding them would move one
+    // paper's text, options or answer into the other. Refusing is always safer
+    // than contaminating; it leaves the source as its own (flagged) row.
+    if (
+      target.fileId !== source.fileId &&
+      pairing.bySolutionFile.get(source.fileId) !== target.fileId
+    ) {
+      warnings.push(
+        `Refused cross-file fold ${source.key} -> ${target.key}: the files are not a paired question/solutions paper.`,
+      );
+      return;
+    }
     if (trace) target.folds.push(trace);
     if (!target.ownText.length && source.ownText.length) {
       target.ownText.push(...source.ownText);
@@ -1232,19 +1246,22 @@ export function resolveEntities(input: BuildInput): StitchResult {
   for (const item of [...items]) {
     if (!items.includes(item)) continue;
     if (hasQuestionContent(item) || !item.path.length) continue;
-    const sameFile = items.filter(
-      (r) => r !== item && hasQuestionContent(r) && r.pathKey === item.pathKey,
+    // A content-less block may only complete a question printed in ITS OWN
+    // file. Another file is a different paper: adopting its stem would
+    // fabricate a question that paper never asked. Cross-file attachment is
+    // the pairing pass's job, and that pass ran first.
+    const sameFileInOwnFile = items.filter(
+      (r) =>
+        r !== item &&
+        r.fileId === item.fileId &&
+        hasQuestionContent(r) &&
+        r.pathKey === item.pathKey,
     );
-    const sameFileInOwnFile = sameFile.filter((r) => r.fileId === item.fileId);
     const sameDomainInOwnFile = sameFileInOwnFile.filter(
       (r) => r.domainId === item.domainId,
     );
     const candidates =
-      sameDomainInOwnFile.length > 0
-        ? sameDomainInOwnFile
-        : sameFileInOwnFile.length > 0
-          ? sameFileInOwnFile
-          : sameFile;
+      sameDomainInOwnFile.length > 0 ? sameDomainInOwnFile : sameFileInOwnFile;
     if (candidates.length === 1) {
       foldItem(candidates[0], item);
     } else if (candidates.length > 1) {
@@ -1272,28 +1289,39 @@ export function resolveEntities(input: BuildInput): StitchResult {
     if (item.path.length < 2) continue;
     const parentKey = parentKeyOf(item);
     if (!parentKey || parentKey === "[]") continue;
-    // A real sub-question always has siblings at its own level.
+    // A real sub-question always has siblings at its own level. Siblinghood
+    // is a property of ONE paper: another file's 4(ii) says nothing about
+    // this file's 4(i), and counting it would keep a mangled re-print apart.
     const hasSiblings = items.some(
-      (r) => r !== item && parentKeyOf(r) === parentKey,
+      (r) =>
+        r !== item &&
+        r.fileId === item.fileId &&
+        parentKeyOf(r) === parentKey,
     );
     if (hasSiblings) continue;
     const parentCandidates = items.filter(
       (r) => r !== item && hasQuestionContent(r) && r.pathKey === parentKey,
     );
     // Prefer parents in the same file and domain segment: with content
-    // rifts, the same parent path exists once per stream.
+    // rifts, the same parent path exists once per stream. A cross-file parent
+    // is only ever valid inside a PAIRED solutions file -> question paper;
+    // two unrelated papers re-printing the same labels are different tests.
+    const pairedQuestionFile = pairing.bySolutionFile.get(item.fileId) ?? null;
     const sameFileParents = parentCandidates.filter(
       (r) => r.fileId === item.fileId,
     );
     const sameDomainParents = sameFileParents.filter(
       (r) => r.domainId === item.domainId,
     );
+    const pairedParents = pairedQuestionFile
+      ? parentCandidates.filter((r) => r.fileId === pairedQuestionFile)
+      : [];
     const parents =
       sameDomainParents.length > 0
         ? sameDomainParents
         : sameFileParents.length > 0
           ? sameFileParents
-          : parentCandidates;
+          : pairedParents;
     if (parents.length !== 1) continue;
     const parent = parents[0];
     const crossFileSolution =
@@ -1353,8 +1381,17 @@ export function resolveEntities(input: BuildInput): StitchResult {
   const sectionRoots = new Map<string, PathNode>();
   const nodesByClusterKey = new Map<string, PathNode>();
 
-  function rootForSection(domainId: number, section: string): PathNode {
-    const rootKey = `d${domainId}:${section}`;
+  // Tree scope MUST include the FILE. Domain ids restart at 0 for every file,
+  // and two papers routinely print the same labels ("1".."100"), so a tree
+  // keyed by domain alone merges both papers into one hierarchy: a stem from
+  // paper B becomes the parent context of a sub-question in paper A, and a
+  // paper's own orphan sub-part can inherit an unrelated file's text.
+  function rootForSection(
+    fileId: string,
+    domainId: number,
+    section: string,
+  ): PathNode {
+    const rootKey = `${fileId}#d${domainId}:${section}`;
     let root = sectionRoots.get(rootKey);
     if (!root) {
       root = {
@@ -1370,11 +1407,16 @@ export function resolveEntities(input: BuildInput): StitchResult {
     return root;
   }
 
-  function ensureNode(domainId: number, section: string, segments: string[]): PathNode {
-    let node = rootForSection(domainId, section);
+  function ensureNode(
+    fileId: string,
+    domainId: number,
+    section: string,
+    segments: string[],
+  ): PathNode {
+    let node = rootForSection(fileId, domainId, section);
     for (let depth = 1; depth <= segments.length; depth++) {
       const partial = segments.slice(0, depth);
-      const nodeKey = `d${domainId}|${section}|${pathKey(partial)}`;
+      const nodeKey = `${fileId}|d${domainId}|${section}|${pathKey(partial)}`;
       let next = nodesByClusterKey.get(nodeKey);
       if (!next) {
         next = {
@@ -1394,7 +1436,12 @@ export function resolveEntities(input: BuildInput): StitchResult {
   }
 
   for (const item of items) {
-    ensureNode(item.domainId, item.sectionLabel, segmentsFromKey(item.pathKey)).item = item;
+    ensureNode(
+      item.fileId,
+      item.domainId,
+      item.sectionLabel,
+      segmentsFromKey(item.pathKey),
+    ).item = item;
   }
 
   // Document-ordered direct children per parent node.
@@ -1410,7 +1457,9 @@ export function resolveEntities(input: BuildInput): StitchResult {
   /** The path-tree node an item is attached under (domain- and section-scoped). */
   function nodeForItem(item: Item): PathNode | null {
     return (
-      nodesByClusterKey.get(`d${item.domainId}|${item.sectionLabel}|${item.pathKey}`) ?? null
+      nodesByClusterKey.get(
+        `${item.fileId}|d${item.domainId}|${item.sectionLabel}|${item.pathKey}`,
+      ) ?? null
     );
   }
 
@@ -1997,11 +2046,10 @@ export function resolveEntities(input: BuildInput): StitchResult {
         );
         return null;
       }
-      // A companion file never binds into a DIFFERENT paper: its answer keys
-      // are the paired paper's, and only that paper's.
-      if (pairedRow) return null;
-      const crossFile = resolvedQuestions.filter((q) => q.pathKey === key);
-      return crossFile.length === 1 ? crossFile[0] : null;
+      // No question IN THIS PAPER prints that path. Binding into another file
+      // would stamp one paper's key onto a different test's question, so the
+      // row stays unresolved (the resolver may still place it).
+      return null;
     }
 
     // Unlabeled answer row: bind only when exactly one candidate question in

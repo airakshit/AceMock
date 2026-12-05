@@ -212,6 +212,12 @@ time**.
   `hints`. It is corroboration only: `stitch/profile.ts` flags
   `boundary-hint-disagreement` for a structurally uncertain edge; it never
   overrides `top`/`bottom`.
+- Stage-1 `pageMeta { layout, columnCount, readingOrder }` is filled FIRST,
+  before any transcription: the model commits to the page's layout and to the
+  order its regions are read, and `entities` must follow that order (columns
+  end-to-end, tables row by row). It is required in the JSON schema and carried
+  through the merge into the page result; Zod stays tolerant (missing/garbage
+  degrades to single-column / 1 / `[]`) so a non-compliant page still parses.
 - Boundary contract: `top { cutoff, firstLabelPath, continuation }` and
   `bottom { lastLabelPath, lastPieceCutOff }`. Unlabelled page-top content is
   `top.continuation` — the entity shape MINUS `path` — and must never appear in
@@ -222,6 +228,14 @@ time**.
   `top.continuation.options`). It is normalized to the A–D slots once, by
   `optionLabelIndex` + positional fill; the stitcher places continuation
   options into the next free slot instead of overwriting one.
+- **File identity is part of every stitching key.** Files restart their own
+  page numbers, domain segments, sections and printed labels, so the path tree
+  and every fold key must include `fileId` (or be reached through the pairing
+  map). A cross-file attach is only legal inside a paired solutions paper →
+  question paper. Two question papers that print the same labels are separate
+  tests: never merge them, never inherit one's stem into the other, never bind
+  one's answer row to the other's question. A file that prints options is a
+  question paper whatever its name says.
 - It caches stage outputs in `extraction_steps` under the page id.
 - `merge-entities` rebuilds the full page set from `file_pages` +
   `extraction_steps`, retries pages that are not complete, then stitches,

@@ -1160,6 +1160,10 @@ export function mergeStage1AndStage2(
   // A labelled continuation is an ordinary entity under its printed path; a
   // pathless one lives in `top.continuation` and is emitted there.
   return {
+    // Stage 1's layout/reading-order decision travels with the page: the
+    // merged entity list is already in that order, and this is the record of
+    // which order was chosen.
+    pageMeta: stage1.pageMeta,
     pageNo: stage1.pageNo,
     isRelevant: stage1.isRelevant,
     pageKind: stage1.pageKind ?? inferPageKind(stage1.entities),

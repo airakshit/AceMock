@@ -155,10 +155,20 @@ export const resolverJsonSchema: StructuredJsonOptions = {
 // Prompt
 // ---------------------------------------------------------------------------
 
+/**
+ * Key for one page's raw text. It MUST include the file: page numbers restart
+ * per file, so a pageNo-only map hands the resolver page 3 of the WRONG paper
+ * (and the resolver is asked to "transcribe the question in full" — which is
+ * exactly how one file's wording ends up on another file's question).
+ */
+export function rawTextKey(fileId: string, pageNo: number): string {
+  return `${fileId}#${pageNo}`;
+}
+
 export interface ResolutionContext {
   unresolved: UnresolvedEntity[];
-  /** Raw OCR text of the pages around each unresolved entity. */
-  pageRawTexts: Map<number, string | null>;
+  /** Raw OCR text of the page each unresolved entity was printed on, keyed by `rawTextKey`. */
+  pageRawTexts: Map<string, string | null>;
   /** Preview of resolved questions adjacent to the fragment (read order). */
   neighbors: Map<string, { previousLabel?: string; previousText?: string; nextLabel?: string; nextText?: string }>;
 }
@@ -207,7 +217,9 @@ export function buildResolutionPrompt(context: ResolutionContext): string {
         neighbor?.nextText
           ? `   next resolved question (${neighbor.nextLabel ?? "?"}): "${truncate(neighbor.nextText, 300)}"`
           : null,
-        `   raw OCR of page ${entry.pageNo}: "${truncate(context.pageRawTexts.get(entry.pageNo) ?? null)}"`,
+        `   raw OCR of page ${entry.pageNo} (file "${entry.fileId}"): "${truncate(
+          context.pageRawTexts.get(rawTextKey(entry.fileId, entry.pageNo)) ?? null,
+        )}"`,
       ]
         .filter(Boolean)
         .join("\n");
@@ -219,6 +231,7 @@ export function buildResolutionPrompt(context: ResolutionContext): string {
 Your job: decide for EACH entity whether it contains a real question worth keeping, and if so output the COMPLETE question content (merging split fragments across the supplied context). Precision over coverage:
 - If the material is a headline, instruction, continuation tail without any actual question, duplicated junk, or unreadable, choose "discard".
 - If it is a real question (even partially incomplete), choose "resolve" and transcribe the question IN FULL, inferring any numbering continuation from the neighboring questions listed for context. Fix obvious split-sentence continuations by joining the fragment to its parent question text where context makes the join unambiguous.
+- Use ONLY the entity's own page text and its neighbouring questions. Each item names the file it was printed in; a document can hold several papers that re-print the same question numbers, so wording from another file is never this entity's text.
 - Do NOT invent options, answers, solutions, marks or subject that are not visible or inferable from context — leave those keys null.
 - Keep math in KaTeX ($...$ / $$...$$, \\\\ce{} for chemistry), every backslash doubled in JSON. Transcribe verbatim otherwise.
 - Match the numbering style of neighboring questions for text like "(ii)".
@@ -249,7 +262,7 @@ export async function resolveUnresolvedEntities(
   llmService: GeminiLLMService,
   unresolved: UnresolvedEntity[],
   context: {
-    pageRawTexts: Map<number, string | null>;
+    pageRawTexts: Map<string, string | null>;
     neighbors: Map<
       string,
       {

@@ -79,9 +79,22 @@ export function mergeOcrResults(
 
   // Crops were keyed at extraction time, BEFORE this rename. A solution figure
   // printed next to "21(a)" must move to path ["21"] with its caption, or it
-  // can never bind to question 21.
+  // can never bind to question 21. The rewrite is scoped by the file that
+  // actually printed the demoted path: the plan is document-wide, but a crop
+  // belongs to one file and must never follow another paper's rename.
+  const renamedKeysByFile = new Map<string, Set<string>>();
+  for (const page of normalized) {
+    for (const entity of page.parsedData?.entities ?? []) {
+      const key = pathKey(entity.path);
+      if (!plan.renames.has(key)) continue;
+      const keys = renamedKeysByFile.get(page.fileId) ?? new Set<string>();
+      keys.add(key);
+      renamedKeysByFile.set(page.fileId, keys);
+    }
+  }
   if (figures && plan.renames.size > 0) {
     for (const fig of figures) {
+      if (!renamedKeysByFile.get(fig.fileId)?.has(fig.pathKey)) continue;
       const renamed = plan.renames.get(fig.pathKey);
       if (!renamed) continue;
       fig.pathKey = pathKey(renamed);

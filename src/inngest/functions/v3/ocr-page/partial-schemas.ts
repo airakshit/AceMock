@@ -495,8 +495,112 @@ export const pageEdgeCheckSchema = z
   .nullish()
   .transform((value) => value ?? undefined);
 
+// ---------------------------------------------------------------------------
+// PAGE META — layout + reading order, decided BEFORE any extraction
+// ---------------------------------------------------------------------------
+
+/**
+ * The physical shapes a page can print. Kept coarse on purpose: the model only
+ * has to commit to how the page is meant to be READ, not to describe it.
+ */
+export const PAGE_LAYOUTS = [
+  "single-column",
+  "two-column",
+  "multi-column",
+  "table",
+  "mixed",
+] as const;
+
+export type PageLayout = (typeof PAGE_LAYOUTS)[number];
+
+/** Common non-canonical spellings a model produces for a layout. */
+const LAYOUT_ALIASES: Record<string, PageLayout> = {
+  single: "single-column",
+  "single column": "single-column",
+  "one column": "single-column",
+  "1 column": "single-column",
+  "two column": "two-column",
+  "2 column": "two-column",
+  "2-column": "two-column",
+  double: "two-column",
+  "two column layout": "two-column",
+  "three column": "multi-column",
+  "3 column": "multi-column",
+  "3-column": "multi-column",
+  "four column": "multi-column",
+  "multi column": "multi-column",
+  grid: "table",
+  "answer key": "table",
+  "answer-key": "table",
+  "one column with a table": "mixed",
+};
+
+/** Never fatal: an unrecognizable layout degrades to the commonest one. */
+function normalizeLayout(value: unknown): PageLayout {
+  if (typeof value !== "string") return "single-column";
+  const key = value.trim().toLowerCase().replace(/[_-]+/g, " ");
+  const dashed = key.replace(/\s+/g, "-");
+  if ((PAGE_LAYOUTS as readonly string[]).includes(dashed)) {
+    return dashed as PageLayout;
+  }
+  return LAYOUT_ALIASES[key] ?? LAYOUT_ALIASES[dashed] ?? "single-column";
+}
+
+const columnCountSchema = z.preprocess(
+  (value) => {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return Math.trunc(value);
+    }
+    if (typeof value === "string" && value.trim() !== "") {
+      const parsed = Number(value.trim());
+      if (Number.isFinite(parsed)) return Math.trunc(parsed);
+    }
+    return value;
+  },
+  z.number().int().min(1).max(4).catch(1),
+);
+
+const readingOrderSchema = z.preprocess(
+  (value) => {
+    if (value == null) return [];
+    const list = Array.isArray(value) ? value : [value];
+    return list
+      .filter((entry): entry is string => typeof entry === "string")
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .slice(0, 12);
+  },
+  z.array(z.string()),
+);
+
+/**
+ * PAGE META — the model's layout decision, emitted FIRST.
+ *
+ * Stage 1 used to read a page straight into entities, which made reading order
+ * an implicit guess: a two-column page invites interleaving the columns line by
+ * line, and a table invites reading across rows that belong to different
+ * questions. Committing to the layout and to an explicit `readingOrder` before
+ * transcribing makes that order a stated decision the extraction must follow
+ * (and a value downstream can log and diff) instead of a hidden assumption.
+ *
+ * Tolerant by design: a missing/null/garbage value degrades to the default
+ * single-column, no-regions reading so a non-compliant page is still parsed.
+ */
+export const pageMetaSchema = z.preprocess(
+  (value) =>
+    value && typeof value === "object" && !Array.isArray(value) ? value : {},
+  z.object({
+    layout: z.preprocess(normalizeLayout, z.enum(PAGE_LAYOUTS)),
+    columnCount: columnCountSchema,
+    /** Regions/bands of the page in the exact order they must be read. */
+    readingOrder: readingOrderSchema,
+  }),
+);
+
 export const pageSchema = z
   .object({
+    // The layout + reading order, decided before any extraction.
+    pageMeta: pageMetaSchema,
     // page no printed on the page.
     pageNo: numberSchema,
     isRelevant: booleanSchema,
@@ -650,6 +754,7 @@ export type PartialFragment = z.infer<typeof fragmentSchema>;
 export type PartialEntity = z.infer<typeof entitySchema>;
 export type PartialPageSection = z.infer<typeof pageSectionsSchema>;
 export type PartialPageEdgeCheck = z.infer<typeof pageEdgeCheckSchema>;
+export type PartialPageMeta = z.infer<typeof pageMetaSchema>;
 export type PartialPageParseResult = z.infer<typeof pageSchema>;
 
 export type Stage2BoundingBox = z.infer<typeof stage2BoundingBoxSchema>;
@@ -857,6 +962,34 @@ const pageSectionsJsonSchema = {
 const partialOCRRawJsonSchema = {
   type: "object",
   properties: {
+    pageMeta: {
+      type: "object",
+      properties: {
+        layout: {
+          type: "string",
+          enum: [...PAGE_LAYOUTS],
+          description:
+            'The page\'s printed layout, decided from the PAGE IMAGE BEFORE reading a single word: "single-column" (one continuous column), "two-column" (two columns split by a gutter), "multi-column" (three or more columns), "table" (the body is tabular — an answer-key grid, a marks table), "mixed" (columns plus a full-width band or an embedded table).',
+        },
+        columnCount: {
+          type: "integer",
+          minimum: 1,
+          maximum: 4,
+          description:
+            "How many text columns the page body is divided into. 1 for a single continuous column and for a pure table.",
+        },
+        readingOrder: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            'The regions/bands of this page IN THE EXACT ORDER you will read them, e.g. ["top header", "left column", "right column", "answer-key table"] (1-8 short entries). Decide this from the layout, then read and emit entities in exactly this order — a column is read top-to-bottom to its end BEFORE the next column starts, and a table row by row.',
+        },
+      },
+      required: ["layout", "columnCount", "readingOrder"],
+      additionalProperties: false,
+      description:
+        "ALWAYS the FIRST field you fill. Before transcribing anything, look at the page as a layout and commit to how it is read: its column structure and the order of its regions. Every entity you emit afterwards must follow this order, so multi-column and tabular pages can never be interleaved. Emit this object on EVERY page, including blank/other pages (single-column, 1, [] when the page has no content).",
+    },
     pageNo: {
       ...nullableInteger,
       description: "Page number printed on the page, or null when not present.",
@@ -961,6 +1094,7 @@ const partialOCRRawJsonSchema = {
     },
   },
   required: [
+    "pageMeta",
     "pageNo",
     "isRelevant",
     "hasAnyFigure",

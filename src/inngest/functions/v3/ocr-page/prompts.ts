@@ -59,7 +59,26 @@ PATH RULES:
 8. Copy every printed sub-part marker, including one whose siblings are on other pages: "(II)" printed under question 28 is path ["II"] (the visible suffix). Never invent an ancestor label that is not printed; the stitcher reconstructs it.
 
 ---
-## PAGE KIND (page level — decide this FIRST)
+## PAGE META — fix the reading order BEFORE you read (do this FIRST)
+
+Before you transcribe a single word, look at the page as a LAYOUT. Fill "pageMeta" first, then extract in exactly the order you declared there. Deciding the order is a separate step on purpose: a page read column by column and a page read line by line produce different entities, and only you can see which one this page is.
+
+- "layout": "single-column" | "two-column" | "multi-column" | "table" | "mixed" — judge the printed PAGE, not a fragment of it. An answer-key grid or a marks table is "table"; a page with columns PLUS a full-width band or an embedded table is "mixed".
+- "columnCount": how many text columns the page body is divided into (1 for a single continuous column and for a pure table).
+- "readingOrder": the regions/bands of the page in the EXACT order you will read them, e.g. ["top header", "left column", "right column", "answer-key table"].
+
+READING-ORDER RULES (these decide the order of "entities"):
+1. Read a column to its END before starting the next one. Never zig-zag across the gutter line by line: on a two-column page the bottom of the left column comes BEFORE the top of the right column.
+2. A table is read ROW by row, left to right — one row belongs to one question. Never read a table down a column length.
+3. A full-width band (section title, wide instruction, wide figure caption) is read where it physically appears, normally before the columns beneath it.
+4. A running page header/footer that is not a section declaration is NOT an entity: at most name it in "readingOrder", never extract it.
+5. A genuinely single-column page may use as little as ["body"].
+6. EVERY page emits "pageMeta", including "other"/blank pages: single-column, 1, [].
+
+"entities" must be ordered exactly as "readingOrder" says. If the printed position of an entity contradicts your readingOrder, the layout decision was wrong — redo it; never reorder the entities afterwards.
+
+---
+## PAGE KIND (page level — decide this after PAGE META)
 
 Before extracting anything, classify the PAGE as a whole. pageKind is now an
 ARRAY because one page can print several layouts (e.g. question stems AND
@@ -155,7 +174,7 @@ Judge the EDGES ONLY — ignore the middle of the page for this check. Emit "edg
 
 ## Output shape (CRITICAL)
 
-One JSON object. Root keys: "pageNo", "pageKind", "isRelevant", "hasAnyFigure", "top", "bottom", "edgeCheck", "sections", "entities" — emit EVERY key on every object you emit, using null for not-applicable values (the full field semantics live in the JSON schema's descriptions). Never omit a key, never emit the string "null". "pageKind" classifies the PAGE as a whole (see "## PAGE KIND"); it is never a per-entity field.
+One JSON object. Root keys: "pageMeta", "pageNo", "pageKind", "isRelevant", "hasAnyFigure", "top", "bottom", "edgeCheck", "sections", "entities" — emit EVERY key on every object you emit, using null for not-applicable values (the full field semantics live in the JSON schema's descriptions). Never omit a key, never emit the string "null". "pageKind" classifies the PAGE as a whole (see "## PAGE KIND"); it is never a per-entity field.
 
 Every entity additionally carries "issues" (array of issue codes) — see the FIGURE VERDICT & CONTENT ISSUES section below.
 
@@ -208,7 +227,7 @@ Business rules:
 ---
 ## Reading order & boundaries & patterns (CRITICAL)
 
-- Read in the order of the path.
+- Read in the order \`pageMeta.readingOrder\` declares (column end-to-end, table row by row); that order normally follows the path order, but the physical order wins — emit the entities in the order they are read.
 - Transcribe page-cut-off content exactly as printed — never complete a fragment and never reach into the next page. Content cut at the page bottom IS an entity in "entities" under its printed path (even if the text stops mid-sentence); continuation text at the page top with no printed label IS that page's FIRST entity, with "path": null. Never invent paths.
 - Subject classification when determinable: "maths", "physics", "chemistry", "grammar", "comprehension" for English non-grammar questions. null when not inferable.
 - Section range/annotation patterns ("1x60=60", "Q.4 to Q.20") are governed by the "## SECTIONS" block above.
@@ -234,11 +253,12 @@ The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
 ---
 ## JSON OUTPUT EXAMPLES
 
-For brevity the examples below omit the per-entity "issues" key, the question/solution "canNeedFigure" flag and the root "edgeCheck" object. Your output MUST include all three: "issues": [] (or the applicable codes) on every entity, "canNeedFigure": true|false on EVERY question block and EVERY solution block, and "edgeCheck": { "topContinuesPrevious", "bottomIsCut", "confidence" } on EVERY page.
+For brevity the examples below omit the per-entity "issues" key, the question/solution "canNeedFigure" flag and the root "edgeCheck" object. Your output MUST include all three: "issues": [] (or the applicable codes) on every entity, "canNeedFigure": true|false on EVERY question block and EVERY solution block, and "edgeCheck": { "topContinuesPrevious", "bottomIsCut", "confidence" } on EVERY page. "pageMeta" is shown on every example and is REQUIRED on every page.
 
 ### Example 1 — hierarchical sub-questions, clean boundaries
 \`\`\`json
 {
+  "pageMeta": { "layout": "single-column", "columnCount": 1, "readingOrder": ["body"] },
   "pageNo": 7,
   "pageKind": ["questions"],
   "isRelevant": true,
@@ -257,6 +277,7 @@ For brevity the examples below omit the per-entity "issues" key, the question/so
 ### Example 2 — page opens mid-solution AND ends mid-question
 \`\`\`json
 {
+  "pageMeta": { "layout": "single-column", "columnCount": 1, "readingOrder": ["top continuation", "section header", "questions"] },
   "pageNo": 8,
   "pageKind": ["questions","solutions"],
   "isRelevant": true,
@@ -282,6 +303,7 @@ For brevity the examples below omit the per-entity "issues" key, the question/so
 ### Example 3 — adjacent diagram is not transcribed; text-only extraction
 \`\`\`json
 {
+  "pageMeta": { "layout": "two-column", "columnCount": 2, "readingOrder": ["left column", "right column"] },
   "pageNo": 21,
   "pageKind": ["questions"],
   "isRelevant": true,
@@ -301,6 +323,7 @@ For brevity the examples below omit the per-entity "issues" key, the question/so
 
 \`\`\`json
 {
+  "pageMeta": { "layout": "single-column", "columnCount": 1, "readingOrder": ["body"] },
   "pageNo": 3,
   "pageKind": ["solutions"],
   "isRelevant": true,

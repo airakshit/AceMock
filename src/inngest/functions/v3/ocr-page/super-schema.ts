@@ -11,9 +11,27 @@
  * rescale happens exactly once, in the stage-1/stage-2 merge.
  */
 import { z } from "zod";
-import { PAGE_KINDS, entityIssueSchema } from "./partial-schemas";
+import {
+  PAGE_KINDS,
+  PAGE_LAYOUTS,
+  entityIssueSchema,
+} from "./partial-schemas";
 
-export type { EntityIssue, PageKind } from "./partial-schemas";
+export type { EntityIssue, PageKind, PageLayout } from "./partial-schemas";
+
+/**
+ * Stage 1's layout decision, carried through the merge unchanged. It is the
+ * record of the reading order the page was transcribed in: content downstream
+ * never re-orders entities, so this is what explains their order.
+ */
+export const superPageMetaSchema = z.object({
+  layout: z.enum(PAGE_LAYOUTS),
+  columnCount: z.number().int(),
+  /** Regions/bands of the page in the order they were read. */
+  readingOrder: z.array(z.string()),
+});
+
+export type SuperPageMeta = z.infer<typeof superPageMetaSchema>;
 
 export const boundingBoxSchema = z.object({
   xMin: z.number(),
@@ -196,6 +214,8 @@ const superPageSectionsSchema = z.object({
 });
 
 export const superPageSchema = z.object({
+  /** Layout + reading order, decided by stage 1 before extraction. */
+  pageMeta: superPageMetaSchema.optional(),
   pageNo: z.number().optional(),
   isRelevant: z.boolean(),
   /**

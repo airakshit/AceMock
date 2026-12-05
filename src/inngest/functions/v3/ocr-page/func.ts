@@ -65,7 +65,7 @@ export const PAGE_OCR_EVENT = "v3/page/ocr";
 // v12: boundary contract — unlabelled page-top content moved OUT of `entities`
 //      into the pathless `top.continuation` fragment, and `options` became an
 //      ordered `[{ label, text }]` list (labels not required, page-split).
-export const OCR_FN_VERSION = 12;
+export const OCR_FN_VERSION = 13;
 
 export const ocrPage = inngest.createFunction(
   {

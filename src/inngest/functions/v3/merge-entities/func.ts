@@ -37,7 +37,7 @@ import {
   figureScope,
   mapExtractedFiguresToQuestions,
 } from "./figures";
-import { resolveUnresolvedEntities } from "./resolver";
+import { rawTextKey, resolveUnresolvedEntities } from "./resolver";
 import {
   applyContextPass,
   collectParentFigureCandidates,
@@ -66,7 +66,7 @@ export interface MergeDocumentEventData {
  * resolver or context verdict computed for a different OCR result. Page-level
  * caches are versioned separately by OCR_FN_VERSION.
  */
-const MERGE_ENTITIES_FN_VERSION = 6;
+const MERGE_ENTITIES_FN_VERSION = 7;
 
 /** Standalone trigger for the merge stage. The normal path is `step.invoke` from `extractDocument`. */
 export const MERGE_ENTITIES_EVENT = "v3/document/merge-entities" as const;
@@ -554,9 +554,11 @@ export const mergeEntities = inngest.createFunction(
           GeminiModels.GEMINI_3_5_FLASH_LITE,
         );
 
-        const pageRawTexts = new Map<number, string | null>();
+        // Keyed by file AND page: page numbers restart per file, so a
+        // pageNo-only map would feed the resolver the other paper's page.
+        const pageRawTexts = new Map<string, string | null>();
         for (const page of allOcrResults) {
-          pageRawTexts.set(page.pageNo, page.rawText);
+          pageRawTexts.set(rawTextKey(page.fileId, page.pageNo), page.rawText);
         }
 
         // Neighboring resolved questions in read order for each unresolved id.
