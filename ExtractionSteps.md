@@ -17,8 +17,7 @@ All v3 functions are registered in `src/app/api/inngest/route.ts` and built on t
 | `extractDocument` | `src/inngest/functions/v3/extract-document/func.ts` | `v3/document/extract` | `extract-functions` | **Parent / entry point.** Loads the document, inspects each file (`file-type` + PDFium page count, no render), reconciles `file_pages`, fans out `processPage` per page, then invokes question extraction. |
 | `preprocessPageV3` | `src/inngest/functions/v3/preprocess-page/func.ts` | `v3/page/preprocess` | `preprocess-page-v3` | Prepares **one** page into a lossless PNG (300 DPI PDF render or 3000 px image), uploads it, caches metadata. |
 | `processPageV3` | `src/inngest/functions/v3/process-page/func.ts` | `v3/page/process` | `process-page-v3` | Per-page wrapper: `step.invoke(preprocessPage)` → `step.invoke(ocrPage)` and returns a compact summary. |
-| `ocrPageV3` | `src/inngest/functions/v3/ocr-page/func.ts` | `v3/page/ocr` | `ocr-page-v3` | Two-stage OCR of a single page image: Stage 1 text/LaTeX + boundary, Stage 2 figure bounding boxes + merge. |
-| `pageHintsV3` | `src/inngest/functions/v3/ocr-page/hints.ts` | `v3/page/hints` | `ocr-page-hints-v3` | Independent image-only boundary corroboration (top cut / bottom cut). Optional; never fails the doc. |
+| `ocrPageV3` | `src/inngest/functions/v3/ocr-page/func.ts` | `v3/page/ocr` | `ocr-page-v3` | Two-stage OCR of a single page image: Stage 1 text/LaTeX + boundary + edge check (`edgeCheck`), Stage 2 figure bounding boxes + merge. |
 | `mergeEntitiesV3` | `src/inngest/functions/v3/merge-entities/func.ts` | `v3/document/merge-entities` | `merge-entities-from-document-v3` | Reads all pages, fetches cached OCR results, merges/stitches across pages, resolves entities via LLM, context-pass review, figure mapping, persists questions. |
 
 ### 0.2 Event chain (happy path)
@@ -37,7 +36,7 @@ step.invoke(process-page-${pageId})  -- one child run per page (fan-out/fan-in)
     │     (one page → 300 DPI PNG / 3000 px image → upload → cache metadata)
     │
     └─ step.invoke(ocr-page-${pageId})
-          (two-stage Gemini OCR; page-hints invoked for uncertain boundaries)
+          (two-stage Gemini OCR; stage 1 also emits the page edge check)
     ▼
 step.invoke("merge-entities")  -->  mergeEntitiesV3
     │  (reuses completed pages; retries failed ones)
@@ -59,7 +58,6 @@ no file inspection, page preparation, or OCR fan-out.
 | `preprocessPageV3` | limit 4 | 2 | One page per run. Tune this (not the parent) for render CPU/memory. |
 | `processPageV3` | limit 6 | 1 | Per-page preprocess + OCR wrapper; parents never hold page bytes. |
 | `ocrPageV3` | limit 3 | `TOTAL_RETRIES = 2` | `attempt` param exposed; retries on `OcrEmptyResponseError`, `OcrValidationError` (when `attempt < TOTAL_RETRIES`), `RateLimitError` → `RetryAfterError`. `NonRetriableError` kills the page immediately. |
-| `pageHintsV3` | limit 3 | retries 1 | Never throws; returns `{ hints: null }` on any failure. |
 | `mergeEntitiesV3` | default | default | Invoked by `extractDocument` via `step.invoke`. Also has a standalone `v3/document/merge-entities` trigger for manual merge-stage runs. `onFailure` marks document `failed`. LLM sub-passes (resolver, context-pass) catch their own errors and continue. |
 
 ### 0.4 Step caching / `extraction_steps` table
@@ -318,20 +316,22 @@ shouldRunStage2 = hasContentToAnalyse (entities.length > 0)
 
 ---
 
-## 3. Function: pageHintsV3
+## 3. Stage-1 page edge check (replaces the former `pageHintsV3` function)
 
-**File:** `src/inngest/functions/v3/ocr-page/hints.ts`  
-**Event:** `v3/page/hints` (`PAGE_HINTS_EVENT`)  
-**Concurrency:** 3 | **Retries:** 1  
-**Enabled by default;** `PAGE_HINTS_ENABLED=false` short-circuits to `{ hints: null }` without network.
+There is no separate hints function or `v3/page/hints` event any more. The same stage-1 call that transcribes the page (`llm-ocr-stage-1-text`) also answers two edge-only questions in the root `edgeCheck` object of `partialOCRJsonSchema`:
 
-### Step — `get-page-access-url` + `read-page-boundary-hints`
-**What it does:** Gets signed URL, then `llmService.call(PAGE_HINTS_PROMPT, undefined, [signedUrl], pageHintsJsonSchema)` → asks Gemini two questions: `topContinuesPrevious` (bool), `bottomIsCut` (bool), `confidence` (low|medium|high).  
+- `edgeCheck.topContinuesPrevious` (bool) - the page top continues content begun on the previous page.
+- `edgeCheck.bottomIsCut` (bool) - the page bottom stops mid-item.
+- `edgeCheck.confidence` (`low` | `medium` | `high`) - confidence in BOTH answers, defaulting to `low`.
+
+**Prompt:** the `## PAGE EDGE CHECK` block of `structuredTextExtractionPromptV3` (`ocr-page/prompts.ts`) - judge the EDGES only, do not copy `top.cutoff` / `bottom.lastPieceCutOff` mechanically, and never let the check change them.
+
+**Carrying it downstream:** `ocr-page/func.ts` projects it with `hintsFromPartial()` (`ocr-page/utils.ts`) onto `OcrPageResult.hints`. The stage-1 cache (`parsed`) keeps the raw `edgeCheck`, so a page rebuilt from DB in `merge-entities` carries the same hints as a freshly OCR'd one.
+
 **Nuances:**
-- Purely corroborative: hints **never override** the OCR boundary. Disagreement is flagged for review only.
-- Any error (disabled, empty response, unparseable JSON, storage failure, LLM error) → caught, logged, returns `{ pageId, hints: null }`. The document pipeline must never fail because of hints.
-- Tolerant parse: strips `<think>` tags, extracts JSON payload, validates with `pageHintsSchema`.
-- `confidence` defaults to `"low"` via Zod `.catch("low")`.
+- Purely corroborative: hints **never override** the OCR boundary. `stitch/profile.ts` compares them only on an edge the page itself reports as structurally uncertain (cut with no printed label) and pushes `boundary-hint-disagreement` on a mismatch.
+- Optional output: a missing/garbage `edgeCheck` yields `hints: null`, never a page or document failure (schema defaults; `confidence` falls back to `"low"`).
+- Because it rides stage 1 it costs no extra image upload or LLM call, and it is invalidated with the page cache by `OCR_FN_VERSION` (currently 11).
 
 ---
 
@@ -406,23 +406,20 @@ shouldRunStage2 = hasContentToAnalyse (entities.length > 0)
 - `OcrPageFailedError` is thrown (not caught) → triggers `mergeEntitiesV3.onFailure` → document marked `failed`.
 - One bad page fails the whole document: no partial question extraction.
 
-### Phase E — Page hints + stitch complexity probe
+### Phase E — Stitch complexity probe
 
-#### Hints (inline fan-out)
-- `hintTargets` = relevant pages where boundary is uncertain:
-  - `boundary.top.cutoff && !boundary.top.firstLabelPath?.length` (top continues, no label printed), OR
-  - `boundary.bottom.lastPieceCutOff && !boundary.bottom.lastLabelPath?.length` (bottom cut, no last label).
-- For each → `step.invoke('page-hints-${pageId}', { function: pageHints, data: {...} })`.
-- Results into `hintsByPage` map (pageId → PageHints|null).
+#### Hints (already on the OCR results)
+- No hint fan-out happens here: every `OcrPageResult` carries `hints` from stage 1 (fresh results directly, cached pages via `hintsFromPartial(stage1Out.parsed)`).
+- The per-page `{ pageId, hints }` list is recorded in the `stitch-probe` step output.
 
 #### Step `build-stitch-probe`
 **What it does:**
-1. `buildPageProfiles({ files, pages: allOcrResults.map(toPageProfileInput({hints})) })` → per-file page profiles.
+1. `buildPageProfiles({ files, pages: allOcrResults.map(toPageProfileInput) })` → per-file page profiles (`toPageProfileInput` reads each page's own `hints`).
 2. `buildStreamInputs(profiles)` → streams.
 3. `probeComplexity({ files, pages: profiles.map(toProbePage) })` → `ComplexityProbe` (files, streams, cutBoundaries, reprintCollisions, labelRegressions, answerSources, unresolvedPairEdges).
 4. `issueCandidates` = sum of `profile.issues.length`.
 5. `plan = buildStitchPlan(probe, { issueCandidates })` → `StitchPlan` (tier 0-3, stages, conditionalStages, reasons).
-6. `upsertExtractionStep(STITCH_PROBE, fnVersion: 3, stepInput: {pageCount, files}, stepOutput: {probe, plan, streams, hints})`. Persist failure is warn-only.
+6. `upsertExtractionStep(STITCH_PROBE, fnVersion: MERGE_ENTITIES_FN_VERSION, stepInput: {pageCount, files}, stepOutput: {probe, plan, streams, hints})`. Persist failure is warn-only.
 7. Returns `{ probe, plan }`.
 
 **Nuances / debugging:**
@@ -676,7 +673,7 @@ All cache reads are **warn-only on write failure** — a failed `upsertExtractio
 - **preprocessPageV3:** concurrency limit 4; one page per run. Version-gated cache skips download/render when `fnVersion` + `pipelineVersion` match and the PNG still exists.
 - **processPageV3:** concurrency limit 6; wraps preprocess + OCR per page.
 - **ocrPageV3:** concurrency limit 3 (global). `step.invoke` from mergeEntitiesV3 waits for completion — fan-out bounded by 3, fan-in barrier.
-- **pageHintsV3:** concurrency limit 3, retries 1, never fatal.
+- **Page edge check:** no separate function — stage 1 emits `edgeCheck` inline, so it costs no extra run and cannot fail a page.
 - **Idempotency:** `file_pages` rows are reconciled (existing ids reused; duplicates/stale rows deleted), not recreated. `preprocess-page` skips when cached at the current versions. mergeEntitiesV3 skips already-completed pages (`ocrStatus=completed`, non-empty ocrText, survivedValidation !== false) and resumes from `merging_questions` when appropriate. Re-running after partial failure only re-OCRs incomplete pages. `upsertExtractionStep` is keyed by (document/file/page, stepName) — re-runs overwrite.
 
 ---

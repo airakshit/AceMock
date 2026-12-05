@@ -10,10 +10,7 @@ import { extractQuestions as extractQuestionsV2 } from "@/inngest/functions/v2/e
 import { ocrPage as ocrPageV2 } from "@/inngest/functions/v2/ocr-page";
 import { processDocument as processDocumentV2 } from "@/inngest/functions/v2/process-document";
 import { mergeEntities as mergeEntitiesV3 } from "@/inngest/functions/v3/merge-entities";
-import {
-  ocrPage as ocrPageV3,
-  pageHints as pageHintsV3,
-} from "@/inngest/functions/v3/ocr-page";
+import { ocrPage as ocrPageV3 } from "@/inngest/functions/v3/ocr-page";
 import { extractDocument } from "@/inngest/functions/v3/extract-document";
 import { preprocessPage as preprocessPageV3 } from "@/inngest/functions/v3/preprocess-page";
 import { processPage as processPageV3 } from "@/inngest/functions/v3/process-page";
@@ -39,6 +36,5 @@ export const { GET, POST, PUT } = serve({
     processPageV3,
     mergeEntitiesV3,
     ocrPageV3,
-    pageHintsV3,
   ],
 });

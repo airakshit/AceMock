@@ -1,5 +1,41 @@
 ## V3 Q28 sub-part stitching + parent-figure inheritance — implementation status
 
+### Current pipeline flow (per-page architecture)
+
+The work described below is split across three stages; the old monolithic
+`v3/extract-questions` function no longer exists. `extractDocument` is the only
+entry point, and question extraction is now the document-level `mergeEntities`
+stage, fed by the per-page `processPage` workers.
+
+```mermaid
+flowchart TD
+  UI[documentsService.processDocument] -->|v3/document/extract| ED[extract-document]
+  ED --> INSPECT[inspectFile<br/>sniff MIME + count PDF pages, no render]
+  ED -->|reconcile file_pages| DB[(Postgres)]
+  ED -->|one child run per page| PP[process-page]
+  PP --> PRE[preprocess-page<br/>prepare ONE page -> PNG + cache]
+  PP --> OCR[ocr-page<br/>stage 1 text + edge check, stage 2 figures]
+  OCR --> DB
+  ED -->|all pages settled| ME[merge-entities]
+  ME --> STITCH[merge-ocr-results + stitch<br/>path identity, answer rows, figures]
+  ME --> RES[resolver + context pass]
+  ME --> SAVE[figure mapping + persist questions]
+  STITCH --> SAVE
+  RES --> SAVE
+  SAVE --> DB
+```
+
+Where the modules in this document live now:
+
+- `v3/merge-entities/resolve-entities.ts`, `context-pass.ts`, `readiness.ts`,
+  `figures.ts` — plain modules executed inside the `mergeEntities` Inngest
+  function (`v3/merge-entities/func.ts`); they are not separate functions.
+- `v3/ocr-page/path-utils.ts`, `prompts.ts`, `page-kind.ts` — unchanged
+  locations, still part of per-page OCR.
+- `v3/stitch/pairing.ts` — unchanged location, consumed by the merge stage.
+- Document-level cache invalidation now uses `MERGE_ENTITIES_FN_VERSION`
+  (currently `5`) instead of the retired `EXTRACT_QUESTIONS_FN_VERSION`.
+
 ### Scope (Phases 0–4 complete)
 
 Q28 sub-parts now stitch correctly, answer keys bind, figures follow inherited paths, and sub-questions that depend on a parent/sibling figure get that figure linked via the context pass.
@@ -15,28 +51,28 @@ Q28 sub-parts now stitch correctly, answer keys bind, figures follow inherited p
 - New PATH rules: keep same-line serial + sub-part labels, copy visible suffixes, never invent ancestors.
 - New answer-key rule: never infer/pattern-fill an unprinted answer key.
 - `OCR_FN_VERSION` 9 → 10 (invalidates old page caches; page 2 `["28"]` must become `["28","I"]` on re-OCR).
-- `EXTRACT_QUESTIONS_FN_VERSION` 3 → 4 → 5 (invalidates stale resolver/context verdicts).
+- `MERGE_ENTITIES_FN_VERSION` 3 → 4 → 5 (invalidates stale resolver/context verdicts; the constant replaced `EXTRACT_QUESTIONS_FN_VERSION` when extraction moved into `merge-entities`).
 
 **Strict answer-row matching — `pairing.ts`**
 - `stripAnswerKeySuffix` / `answerKeyFromPathSuffix` accept exactly `<arabic serial><letter>` only. `["28","vii","a"]` can no longer strip to `["28","vii"]`.
 
-**Readiness / failure-reason consistency — `readiness.ts`, `resolve-entities.ts`**
+**Readiness / failure-reason consistency — `merge-entities/readiness.ts`, `merge-entities/resolve-entities.ts`**
 - Fixed `solutionAnswerValue: null` being converted to the string `"null"` (suppressed both `missing solution` and `missing answer key`). Now `null`/`undefined` stays `null` everywhere it's read.
 - `missing solution` is now pushed whenever solution text is missing, regardless of whether an answer key was printed. Previously it was suppressed when a key existed, so answer-key-only questions with no worked solution were incorrectly marked ready.
 - Answer-row amendment now recalculates BOTH `missing solution` and `missing answer key` from the current (possibly amended) state instead of blindly stripping both and only re-adding `missing answer key`. Missing question / missing option are carried forward unchanged.
 - Exported `isMissingText` for reuse.
 
-**Figure rebinding + conflict guards — `resolve-entities.ts`**
+**Figure rebinding + conflict guards — `merge-entities/resolve-entities.ts`**
 - Tail → full-path crop rebind for derived/inherited paths (guard: never steal a raw key owned by another surviving item).
 - Answer-key/value conflict guards: first key/value wins; adds `answer-key-conflict` / `answer-value-conflict` review reasons.
 
-**Parent/sibling figure inheritance — `context-pass.ts`, `func.ts`**
+**Parent/sibling figure inheritance — `merge-entities/context-pass.ts`, `merge-entities/func.ts`**
 - `collectParentFigureCandidates()`: deterministic candidate list — nearest ancestor item first, then higher ancestors, then sibling providers (first sub-part, previous sibling, next sibling) only when no ancestor holds the figure.
 - Context-pass verdict now includes `figurePathKey`; the LLM picks among candidates only when >1 exist. One candidate → resolved without an LLM call (never trusts a pathKey that isn't a candidate).
 - `applyContextPass` rebinds `questionFigures` + `inheritedFigurePathKey`, clears `missing_figure`, refreshes readiness.
 - `mapExtractedFiguresToQuestions` reuses inherited crops at figure-mapping time (stays inside the question's own paper scope).
 
-**Map-figures metric — `func.ts`**
+**Map-figures metric — `merge-entities/func.ts`**
 - `questionsWithFigures` now counts unique questions with figures, not map entries. Each question can occupy up to two map slots (recordKey + pathKey alias), so `figurePaths.size` overcounted (6 questions → 12 entries). Now each question counts once; a shared/inherited figure counts once per receiving question.
 
 **Stage 1 pageKind — array type (`partial-schemas.ts`, `super-schema.ts`, `page-kind.ts`, `prompts.ts`, `utils.ts`)**
@@ -92,10 +128,10 @@ A real re-OCR is still required for page 2: the `(I)` label was lost in cached s
 - `src/inngest/functions/v3/ocr-page/page-kind.ts`
 - `src/inngest/functions/v3/ocr-page/utils.ts`
 - `src/inngest/functions/v3/stitch/pairing.ts`
-- `src/inngest/functions/v3/extract-questions/resolve-entities.ts`
-- `src/inngest/functions/v3/extract-questions/context-pass.ts`
-- `src/inngest/functions/v3/extract-questions/func.ts`
-- `src/inngest/functions/v3/extract-questions/readiness.ts`
+- `src/inngest/functions/v3/merge-entities/resolve-entities.ts`
+- `src/inngest/functions/v3/merge-entities/context-pass.ts`
+- `src/inngest/functions/v3/merge-entities/func.ts`
+- `src/inngest/functions/v3/merge-entities/readiness.ts`
 - `tests/v3-subpart-stitching.test.ts`
 - `tests/v3-path-utils.test.ts`
 - `tests/v3-answer-key-paths.test.ts`

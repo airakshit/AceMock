@@ -129,10 +129,21 @@ RULES:
 - Never guess a path and never complete a cut-off sentence.
 
 ---
+## PAGE EDGE CHECK — "edgeCheck" (separate from the boundary report)
+
+Independently of "top"/"bottom", answer two questions about the page EDGES only. This is a second, explicit reading of the same edges: downstream it is compared with your boundary report, and a contradiction between the two flags the page for review. Answer it on its own evidence — never copy "top.cutoff"/"bottom.lastPieceCutOff" mechanically — and never let it change them.
+
+- "edgeCheck.topContinuesPrevious": true when the content at the very TOP continues something begun on the previous page — an opening sentence that starts mid-thought, a list/table/diagram that is clearly the tail of one begun earlier, or a solution body whose question is not on this page. false when the page opens with a fresh labelled item, a section header, a page header, or otherwise starts cleanly.
+- "edgeCheck.bottomIsCut": true when the content stops mid-item at the BOTTOM edge — a sentence breaks off, an equation or option list is unfinished, or the last question visibly continues. false when the last item on the page looks complete, even when the page is full.
+- "edgeCheck.confidence": "low" | "medium" | "high" — your confidence in BOTH edge answers together. A missing closing punctuation mark is weak evidence; use "low" when the edge content is ambiguous, and never judge from page numbers or headers alone.
+
+Judge the EDGES ONLY — ignore the middle of the page for this check. Emit "edgeCheck" on every page; for a page with no content emit both false with confidence "low".
+
+---
 
 ## Output shape (CRITICAL)
 
-One JSON object. Root keys: "pageNo", "pageKind", "isRelevant", "hasAnyFigure", "top", "bottom", "sections", "entities" — emit EVERY key on every object you emit, using null for not-applicable values (the full field semantics live in the JSON schema's descriptions). Never omit a key, never emit the string "null". "pageKind" classifies the PAGE as a whole (see "## PAGE KIND"); it is never a per-entity field.
+One JSON object. Root keys: "pageNo", "pageKind", "isRelevant", "hasAnyFigure", "top", "bottom", "edgeCheck", "sections", "entities" — emit EVERY key on every object you emit, using null for not-applicable values (the full field semantics live in the JSON schema's descriptions). Never omit a key, never emit the string "null". "pageKind" classifies the PAGE as a whole (see "## PAGE KIND"); it is never a per-entity field.
 
 Every entity additionally carries "issues" (array of issue codes) — see the FIGURE VERDICT & CONTENT ISSUES section below.
 
@@ -211,7 +222,7 @@ The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
 ---
 ## JSON OUTPUT EXAMPLES
 
-For brevity the examples below omit the per-entity "issues" key and the question/solution "canNeedFigure" flag. Your output MUST include both: "issues": [] (or the applicable codes) on every entity, and "canNeedFigure": true|false on EVERY question block and EVERY solution block.
+For brevity the examples below omit the per-entity "issues" key, the question/solution "canNeedFigure" flag and the root "edgeCheck" object. Your output MUST include all three: "issues": [] (or the applicable codes) on every entity, "canNeedFigure": true|false on EVERY question block and EVERY solution block, and "edgeCheck": { "topContinuesPrevious", "bottomIsCut", "confidence" } on EVERY page.
 
 ### Example 1 — hierarchical sub-questions, clean boundaries
 \`\`\`json

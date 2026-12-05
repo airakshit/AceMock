@@ -352,6 +352,36 @@ export const pageBottomSchema = z.object({
   lastPieceCutOff: booleanSchema.nullish().transform((value) => value ?? false),
 });
 
+/**
+ * PAGE EDGE CHECK — an explicit, edge-ONLY reading emitted by the same stage-1
+ * call that transcribes the page (it used to be a separate image-only "page
+ * hints" function).
+ *
+ * It deliberately re-states `top.cutoff` / `bottom.lastPieceCutOff` as its own
+ * two answers, because the stitcher compares the two reports: a page whose
+ * transcription says "continues the previous page" while its edge check says
+ * otherwise gets a `boundary-hint-disagreement` issue. Hints CORROBORATE —
+ * they never override the boundary (see stitch/profile.ts).
+ */
+export const HINT_CONFIDENCE = ["low", "medium", "high"] as const;
+
+/** Case-tolerant, and never fatal: garbage/absent confidence degrades to "low". */
+export const hintConfidenceSchema = z.preprocess(
+  (value) => (typeof value === "string" ? value.trim().toLowerCase() : value),
+  z.enum(HINT_CONFIDENCE).optional().catch("low"),
+);
+
+export const pageEdgeCheckSchema = z
+  .object({
+    topContinuesPrevious: booleanSchema
+      .nullish()
+      .transform((value) => value ?? false),
+    bottomIsCut: booleanSchema.nullish().transform((value) => value ?? false),
+    confidence: hintConfidenceSchema,
+  })
+  .nullish()
+  .transform((value) => value ?? undefined);
+
 export const pageSchema = z
   .object({
     // page no printed on the page.
@@ -368,6 +398,8 @@ export const pageSchema = z
     bottom: pageBottomSchema.nullish().transform(
       (value) => value ?? { lastLabelPath: null, lastPieceCutOff: false },
     ),
+    /** Edge-only re-read emitted beside the transcription (optional). */
+    edgeCheck: pageEdgeCheckSchema,
     sections: z
       .array(pageSectionsSchema)
       .nullish()
@@ -503,6 +535,7 @@ export type PartialOptions = z.infer<typeof optionsSchema>;
 export type PartialFragment = z.infer<typeof fragmentSchema>;
 export type PartialEntity = z.infer<typeof entitySchema>;
 export type PartialPageSection = z.infer<typeof pageSectionsSchema>;
+export type PartialPageEdgeCheck = z.infer<typeof pageEdgeCheckSchema>;
 export type PartialPageParseResult = z.infer<typeof pageSchema>;
 
 export type Stage2BoundingBox = z.infer<typeof stage2BoundingBoxSchema>;
@@ -747,6 +780,29 @@ const partialOCRRawJsonSchema = {
       required: ["lastLabelPath", "lastPieceCutOff"],
       additionalProperties: false,
     },
+    edgeCheck: {
+      type: ["object", "null"],
+      properties: {
+        topContinuesPrevious: {
+          type: "boolean",
+          description:
+            "Edge-only re-read: true when the content at the very TOP of the page continues something begun on the previous page (an opening sentence that starts mid-thought, a list/table/diagram that is clearly the tail of one begun earlier, a solution body whose question is not on this page). False when the page opens with a fresh labelled item, a section header, a page header, or otherwise starts cleanly.",
+        },
+        bottomIsCut: {
+          type: "boolean",
+          description:
+            "Edge-only re-read: true when the page's content stops mid-item at the BOTTOM edge (a sentence breaks off, an equation/option list is unfinished, the last question visibly continues). False when the last item on the page looks complete, even if the page is full.",
+        },
+        confidence: {
+          type: ["string", "null"],
+          enum: [...HINT_CONFIDENCE, "null"],
+          description:
+            'Your confidence in BOTH edge answers together: "low" | "medium" | "high". Use "low" when the edge content is ambiguous — a missing closing punctuation mark is weak evidence. Never judge from page numbers or headers alone.',
+        },
+      },
+      required: ["topContinuesPrevious", "bottomIsCut", "confidence"],
+      additionalProperties: false,
+    },
     pageKind: {
       type: ["array", "null"],
       items: {
@@ -776,6 +832,7 @@ const partialOCRRawJsonSchema = {
     "pageKind",
     "top",
     "bottom",
+    "edgeCheck",
     "sections",
     "entities",
   ],

@@ -22,8 +22,10 @@ import {
   OcrPageFailedError,
   OCR_FN_VERSION,
   OCR_PAGE_STEP_NAMES,
+  hintsFromPartial,
 } from "../ocr-page";
 import type { ExtractedFigure } from "../ocr-page/types";
+import type { PartialPageParseResult } from "../ocr-page/partial-schemas";
 import {
   EMPTY_PAGE_BOUNDARY,
   type StructuredPageParseResult,
@@ -44,8 +46,6 @@ import {
   type ContextPassOutcome,
 } from "./context-pass";
 import { createOcrLogger } from "@/lib/logger";
-import { pageHints } from "../ocr-page/hints";
-import type { PageHints } from "../ocr-page/types";
 import {
   buildPageProfiles,
   buildStitchPlan,
@@ -304,7 +304,7 @@ export const mergeEntities = inngest.createFunction(
 
       const pageSteps = pageStepsByPageId.get(page.pageId);
       const stage1Out = pageSteps?.[OCR_PAGE_STEP_NAMES.OCR_STAGE_1] as
-        | { rawText?: string }
+        | { rawText?: string; parsed?: PartialPageParseResult }
         | undefined;
       const mergeOut = pageSteps?.[OCR_PAGE_STEP_NAMES.OCR_MERGE] as
         | { mergedData?: StructuredPageParseResult }
@@ -328,6 +328,9 @@ export const mergeEntities = inngest.createFunction(
           page.survivedValidation ?? (cachedMerged != null),
         isRelevant: page.isRelevant,
         boundary: cachedMerged?.boundary ?? EMPTY_PAGE_BOUNDARY,
+        // Stage 1's edge check is cached inside its parsed output, so a page
+        // rebuilt from DB keeps the same corroboration a fresh run has.
+        hints: hintsFromPartial(stage1Out?.parsed),
         parsedData: cachedMerged,
         extractedFigures: cachedFigures,
       };
@@ -412,59 +415,20 @@ export const mergeEntities = inngest.createFunction(
     }
 
     // -----------------------------------------------------------------------
-    // PAGE HINTS + STITCH COMPLEXITY PROBE
-    // Hints independently corroborate the page boundaries (image-only, and
-    // only asked when the OCR boundary is uncertain). The probe then measures
-    // how hard this document is and selects the stitch tier. Both are stored
-    // on the run artifact; neither changes OCR output.
+    // STITCH COMPLEXITY PROBE
+    // Page edge checks (`hints`) are produced by stage 1 with the transcription
+    // and carried on every OCR result, so no extra LLM call is needed here.
+    // The probe measures how hard this document is and selects the stitch
+    // tier. Both are stored on the run artifact; neither changes OCR output.
     // -----------------------------------------------------------------------
-    const hintTargets = allOcrResults.filter((page) => {
-      if (!page.isRelevant) return false;
-      const boundary = page.parsedData?.boundary;
-      if (!boundary) return false;
-      const topUncertain =
-        boundary.top.cutoff && !boundary.top.firstLabelPath?.length;
-      const bottomUncertain =
-        boundary.bottom.lastPieceCutOff &&
-        !boundary.bottom.lastLabelPath?.length;
-      return topUncertain || bottomUncertain;
-    });
-
-    const hintsByPage = new Map<string, PageHints | null>();
-    if (hintTargets.length > 0) {
-      const hintResults = (await Promise.all(
-        hintTargets.map((page) => {
-          const source = allDocPages.find(
-            (item) => item.pageId === page.pageId,
-          );
-          return step.invoke(`page-hints-${page.pageId}`, {
-            function: pageHints,
-            data: {
-              userId,
-              documentId,
-              fileId: page.fileId,
-              pageId: page.pageId,
-              pageNo: page.pageNo,
-              storagePath: source?.storagePath ?? "",
-            },
-          });
-        }),
-      )) as Array<{ hints: PageHints | null }>;
-
-      hintResults.forEach((result, index) => {
-        hintsByPage.set(hintTargets[index].pageId, result?.hints ?? null);
-      });
-    }
 
     const stitchProbe = await step.run("build-stitch-probe", async () => {
       const files = docData.files.map((file) => file.fileId);
       const profiles = buildPageProfiles({
         files,
-        pages: allOcrResults.map((page) =>
-          toPageProfileInput(page, {
-            hints: hintsByPage.get(page.pageId) ?? null,
-          }),
-        ),
+        // `toPageProfileInput` reads the page's own `hints` when no override
+        // is supplied, so the stage-1 edge check flows through unchanged.
+        pages: allOcrResults.map((page) => toPageProfileInput(page)),
       });
       const streams = buildStreamInputs(profiles);
       const probe = probeComplexity({
@@ -492,10 +456,9 @@ export const mergeEntities = inngest.createFunction(
               pageNos: stream.pages.map((page) => page.pageNo),
               cutBoundaries: stream.cutBoundaries,
             })),
-            hints: [...hintsByPage.entries()].map(([pageId, hints]) => ({
-              pageId,
-              hints,
-            })),
+            hints: allOcrResults
+              .filter((page) => page.hints)
+              .map((page) => ({ pageId: page.pageId, hints: page.hints })),
           },
         });
       } catch (err) {
@@ -898,7 +861,7 @@ export const mergeEntities = inngest.createFunction(
         {
           documentId,
           totalFigures: allExtractedFigures.length,
-          questionsWithFigures: figurePaths.size,
+          questionsWithFigures,
         },
         "Figure paths mapped to resolved questions.",
       );

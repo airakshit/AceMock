@@ -227,10 +227,15 @@ export function buildPageProfile(page: PageProfileInput): PageProfile {
   if (closesCut && !lastLabelPath) issues.push("cut-without-last-label");
   if (hasUnlabeledQuestion) issues.push("unlabeled-question-entity");
   // Hints corroborate, they never override: a disagreement is review evidence.
+  // Only edges this page reports as structurally uncertain (cut, but with no
+  // printed label) are compared — those are the joins the stitcher can get
+  // wrong, and the ones where a contradicting reading is actually actionable.
+  const topUncertain = opensCut && !firstLabelPath;
+  const bottomUncertain = closesCut && !lastLabelPath;
   if (
     hints &&
-    (hints.topContinuesPrevious !== opensCut ||
-      hints.bottomIsCut !== closesCut)
+    ((topUncertain && hints.topContinuesPrevious !== opensCut) ||
+      (bottomUncertain && hints.bottomIsCut !== closesCut))
   ) {
     issues.push("boundary-hint-disagreement");
   }

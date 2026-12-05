@@ -208,6 +208,10 @@ time**.
 
 - `ocr-page` writes cleaned `ocrText`, `ocrStatus`, `survivedValidation`,
   `isRelevant`, `fnVersion` to `file_pages`.
+- Stage 1 also emits an edge-only `edgeCheck`, carried on the page result as
+  `hints`. It is corroboration only: `stitch/profile.ts` flags
+  `boundary-hint-disagreement` for a structurally uncertain edge; it never
+  overrides `top`/`bottom`.
 - It caches stage outputs in `extraction_steps` under the page id.
 - `merge-entities` rebuilds the full page set from `file_pages` +
   `extraction_steps`, retries pages that are not complete, then stitches,

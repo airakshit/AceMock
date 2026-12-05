@@ -9,9 +9,10 @@ export type { ExtractedFigure } from "./extract-figures";
 export { EMPTY_PAGE_BOUNDARY };
 
 /**
- * An independent, image-only reading of the page's edge shape. Produced by
- * the page-hints function; `null` whenever hints were disabled or the call
- * failed. Hints CORROBORATE the OCR boundary — they never override it.
+ * An explicit, edge-only reading of the page's shape, emitted by the same
+ * stage-1 OCR call as the transcription (`edgeCheck` in ./partial-schemas);
+ * `null` when the model omitted it. Hints CORROBORATE the OCR boundary — they
+ * never override it.
  */
 export interface PageHints {
   /** Page TOP continues content from the previous page. */

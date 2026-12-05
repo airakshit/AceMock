@@ -6,11 +6,12 @@ import {
 } from "./prompts";
 import { documentRepository } from "@/features/documents/repositories/documents.repository";
 import { db } from "@/db";
-import { OcrPageResult } from "./types";
+import { OcrPageResult, PageHints } from "./types";
 import { OCR_PAGE_STEP_NAMES } from "./steps";
 import { GeminiLLMService, GeminiModels } from "@/services/llm/gemini.service";
 import {
   boundaryFromPartial,
+  hintsFromPartial,
   collectStage2Entities,
   mergeStage1AndStage2,
   parsePartialStructuredOCR,
@@ -59,7 +60,9 @@ export const PAGE_OCR_EVENT = "v3/page/ocr";
 // v10: PATH rules keep a sub-part marker printed on the serial's own line
 //      ("28. (I) ..." -> ["28","I"]) and forbid inferring an unprinted answer
 //      key. Both change stage-1 output, so older page caches are invalid.
-export const OCR_FN_VERSION = 10;
+// v11: stage 1 also emits the edge check (`edgeCheck`), which replaced the
+//      separate page-hints function and is carried on the result as `hints`.
+export const OCR_FN_VERSION = 11;
 
 export const ocrPage = inngest.createFunction(
   {
@@ -159,6 +162,7 @@ export const ocrPage = inngest.createFunction(
         survivedValidation: boolean;
         isRelevant: boolean;
         boundary: LoosePageBoundary;
+        hints: PageHints | null;
         data?: PartialPageParseResult;
       }> => {
         const cachedStage1 = cachedStepsByName[OCR_PAGE_STEP_NAMES.OCR_STAGE_1]?.stepOutput as
@@ -174,6 +178,7 @@ export const ocrPage = inngest.createFunction(
             survivedValidation: true,
             isRelevant: parsed.isRelevant ?? true,
             boundary: boundaryFromPartial(parsed),
+            hints: hintsFromPartial(parsed),
             data: parsed,
           };
         }
@@ -303,6 +308,7 @@ export const ocrPage = inngest.createFunction(
           survivedValidation,
           isRelevant: parsed?.isRelevant ?? true,
           boundary: boundaryFromPartial(parsed),
+          hints: hintsFromPartial(parsed),
           data: parsed,
         };
       },
@@ -649,6 +655,7 @@ export const ocrPage = inngest.createFunction(
       survivedValidation: extraction.survivedValidation,
       isRelevant: extraction.isRelevant,
       figuresExtracted: extractedFigures.length,
+      edgeCheck: stage1.hints,
     });
 
     return {
@@ -660,6 +667,9 @@ export const ocrPage = inngest.createFunction(
       status: extraction.ocrStatus,
       isRelevant: extraction.isRelevant,
       boundary: extraction.boundary,
+      // Edge-only reading from stage 1. It corroborates the boundary (see
+      // stitch/profile.ts); it never overrides it.
+      hints: stage1.hints,
       parsedData: extraction.parsedData,
       extractedFigures,
     };

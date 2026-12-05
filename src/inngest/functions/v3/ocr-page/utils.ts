@@ -1089,6 +1089,28 @@ export function mergeStage1AndStage2(
  * best-effort parse yields the empty boundary (nothing is cut, nothing is
  * labelled) rather than inventing an edge.
  */
+/**
+ * Projects stage-1's edge check onto the hint shape the stitcher consumes
+ * (`PageHints` in ./types). The check is optional output, so an older parse or
+ * a model slip yields null rather than failing the page — hints only ever
+ * corroborate, and a missing hint is simply no corroboration.
+ */
+export function hintsFromPartial(
+  parsed: PartialPageParseResult | null | undefined,
+): {
+  topContinuesPrevious: boolean;
+  bottomIsCut: boolean;
+  confidence: "low" | "medium" | "high";
+} | null {
+  const edgeCheck = parsed?.edgeCheck;
+  if (!edgeCheck) return null;
+  return {
+    topContinuesPrevious: edgeCheck.topContinuesPrevious,
+    bottomIsCut: edgeCheck.bottomIsCut,
+    confidence: edgeCheck.confidence ?? "low",
+  };
+}
+
 export function boundaryFromPartial(
   parsed: PartialPageParseResult | null | undefined,
 ): PageBoundary {

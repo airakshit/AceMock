@@ -1,5 +1,4 @@
 export * from "./func";
-export * from "./hints";
 export * from "./types";
 export * from "./steps";
 export * from "./super-schema";
