@@ -234,7 +234,6 @@ async function prepareImage(input: Buffer, mime: string): Promise<OcrPage> {
 
   const raw = await toRaw(
     img
-      .rotate() // EXIF orientation
       .toColourspace("srgb")
       .flatten({ background: "#ffffff" })
       .resize({
@@ -281,7 +280,11 @@ async function decodeImage(
       raw: { width, height, channels: 4 },
     });
   }
-  return sharp(buf, { limitInputPixels: MAX_INPUT_PIXELS, failOn: "error" });
+  return sharp(buf, {
+    limitInputPixels: MAX_INPUT_PIXELS,
+    failOn: "error",
+    autoOrient: true, // apply EXIF Orientation tag at decode time
+  });
 }
 
 /* ------------------------------------------------------------------ */
