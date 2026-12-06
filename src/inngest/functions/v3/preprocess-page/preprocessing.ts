@@ -12,11 +12,19 @@ import { PDFiumLibrary } from "@hyzyla/pdfium";
 import { fileTypeFromBuffer } from "file-type";
 import {
   detectOrientation,
+  detectOrientationFromPixels,
+  type OrientationInputPixels,
   type OrientationResult,
 } from "@/lib/page-orientation";
 import { V3_PIPELINE_VERSION } from "../version";
 
 export const PIPELINE_VERSION = V3_PIPELINE_VERSION;
+
+/**
+ * Orientation decision policy recorded in the preprocessing trace. Part of the
+ * cache key so pages rendered under an older policy are re-rendered.
+ */
+export const ORIENTATION_POLICY = "model-first" as const;
 
 const MAX_INPUT_PIXELS = 100_000_000; // decompression-bomb guard
 export const MAX_PDF_PAGES = 100;
@@ -70,6 +78,14 @@ export interface PreprocessOrientation {
   angle: 0 | 90 | 180 | 270;
   source: OrientationResult["source"] | "none";
   confidence: number;
+  /** EXIF tag angle, when present. */
+  exifAngle?: 0 | 90 | 180 | 270;
+  /** The model's own prediction, even when EXIF won. */
+  modelAngle?: 0 | 90 | 180 | 270;
+  /** The model's confidence for `modelAngle`. */
+  modelConfidence?: number;
+  /** True when the model overrode a disagreeing EXIF tag. */
+  exifOverridden?: boolean;
 }
 
 export interface PreprocessPdfSource {
@@ -108,6 +124,11 @@ export interface PreprocessCleanup {
  */
 export interface PreprocessDetails {
   pipelineVersion: string;
+  /**
+   * Orientation decision policy. Part of the cache key: rows written before the
+   * model-over-EXIF change lack it and are re-rendered.
+   */
+  orientationPolicy: typeof ORIENTATION_POLICY;
   /** Real MIME sniffed from the bytes, not the declared upload type. */
   sourceMime: string;
   /** 0-based index inside the source file. */
@@ -303,6 +324,7 @@ async function preparePdfPage(doc: PdfDoc, index: number): Promise<OcrPage> {
   const png = await encodePng(prepared);
   const preprocessing: PreprocessDetails = {
     pipelineVersion: PIPELINE_VERSION,
+    orientationPolicy: ORIENTATION_POLICY,
     sourceMime: "application/pdf",
     pageIndex: index,
     pageNumber: index + 1,
@@ -384,12 +406,19 @@ async function renderRaw(
 /* ------------------------------------------------------------------ */
 
 async function prepareImage(input: Buffer, mime: string): Promise<OcrPage> {
-  // Detect document orientation on the ORIGINAL input buffer before decoding,
-  // because decoding to raw pixels strips EXIF metadata. An explicit EXIF tag
-  // wins; otherwise the PP-LCNet model reads the text orientation from pixels.
-  const orientation = await detectOrientation(input);
+  // Decode exactly once. HEIC/HEIF has to go through `heic-decode` (libheif)
+  // because the local sharp/libvips build cannot decode HEVC; that path also
+  // returns the raw pixels, so the model can read them directly.
+  const decoded = await decodeImage(input, mime);
+  const img = decoded.img;
 
-  const img = await decodeImage(input, mime);
+  // Orientation is decided on the ORIGINAL bytes for JPEG/PNG/etc. (decoding
+  // to raw pixels strips EXIF). For HEIC there is no EXIF tag: libheif already
+  // applied the container's irot/imir, so the model reads the decoded pixels.
+  const orientation = decoded.pixels
+    ? await detectOrientationFromPixels(decoded.pixels)
+    : await detectOrientation(input);
+
   const meta = await img.metadata();
   const decodedWidth = meta.width ?? 0;
   const decodedHeight = meta.height ?? 0;
@@ -422,6 +451,7 @@ async function prepareImage(input: Buffer, mime: string): Promise<OcrPage> {
 
   const preprocessing: PreprocessDetails = {
     pipelineVersion: PIPELINE_VERSION,
+    orientationPolicy: ORIENTATION_POLICY,
     sourceMime: mime,
     pageIndex: 0,
     pageNumber: 1,
@@ -431,6 +461,18 @@ async function prepareImage(input: Buffer, mime: string): Promise<OcrPage> {
       angle: orientation.angle,
       source: orientation.source,
       confidence: orientation.confidence,
+      ...(orientation.exifAngle !== undefined && {
+        exifAngle: orientation.exifAngle,
+      }),
+      ...(orientation.modelAngle !== undefined && {
+        modelAngle: orientation.modelAngle,
+      }),
+      ...(orientation.modelConfidence !== undefined && {
+        modelConfidence: orientation.modelConfidence,
+      }),
+      ...(orientation.exifOverridden !== undefined && {
+        exifOverridden: orientation.exifOverridden,
+      }),
     },
     source: {
       width: rotatedWidth,
@@ -477,22 +519,37 @@ async function prepareImage(input: Buffer, mime: string): Promise<OcrPage> {
   };
 }
 
-async function decodeImage(buf: Buffer, mime: string): Promise<SharpInstance> {
+interface DecodedImage {
+  img: SharpInstance;
+  /** Present for HEIC/HEIF, which we decode ourselves to RGBA pixels. */
+  pixels?: OrientationInputPixels;
+}
+
+async function decodeImage(buf: Buffer, mime: string): Promise<DecodedImage> {
   if (mime === "image/heic" || mime === "image/heif") {
     const { default: decode } = await import("heic-decode");
     const { width, height, data } = await decode({ buffer: buf });
     if (width * height > MAX_INPUT_PIXELS) {
       throw new UnsupportedFileError("Image is too large");
     }
-    return sharp(Buffer.from(data), {
-      raw: { width, height, channels: 4 },
-    });
+    const pixels: OrientationInputPixels = {
+      data,
+      width,
+      height,
+      channels: 4,
+    };
+    return {
+      img: sharp(Buffer.from(data), { raw: { width, height, channels: 4 } }),
+      pixels,
+    };
   }
-  return sharp(buf, {
-    limitInputPixels: MAX_INPUT_PIXELS,
-    failOn: "error",
-    // EXIF orientation is applied explicitly via .rotate() in prepareImage.
-  });
+  return {
+    img: sharp(buf, {
+      limitInputPixels: MAX_INPUT_PIXELS,
+      failOn: "error",
+      // EXIF orientation is applied explicitly via .rotate() in prepareImage.
+    }),
+  };
 }
 
 /* ------------------------------------------------------------------ */

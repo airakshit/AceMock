@@ -18,6 +18,7 @@
 import { InferenceSession, Tensor } from "onnxruntime-node";
 import sharp from "sharp";
 import {
+  type OrientationInputPixels,
   type OrientationModelOptions,
   DEFAULT_ORIENTATION_MODEL_OPTIONS,
   type OrientationResult,
@@ -125,6 +126,28 @@ export async function loadOrientationModel(
   }
 }
 
+/** Interleaved RGB(A) bytes -> NCHW float32 tensor, ImageNet-normalized. */
+function buildTensor(
+  data: Buffer | Uint8Array,
+  info: { width: number; height: number; channels: number },
+  mean: [number, number, number],
+  std: [number, number, number],
+): Float32Array {
+  const pixelCount = info.width * info.height;
+  const tensor = new Float32Array(3 * pixelCount);
+
+  for (let i = 0; i < pixelCount; i++) {
+    const base = i * info.channels;
+    for (let c = 0; c < 3; c++) {
+      const v = data[base + c] / 255;
+      // NCHW layout: channel-major
+      tensor[c * pixelCount + i] = (v - mean[c]) / std[c];
+    }
+  }
+
+  return tensor;
+}
+
 /**
  * Preprocess an image buffer into the NCHW float32 tensor the model expects.
  *
@@ -154,25 +177,40 @@ async function preprocessImage(
     .raw()
     .toBuffer({ resolveWithObject: true });
 
-  const channels = info.channels;
-  const width = info.width;
-  const height = info.height;
-  const pixelCount = width * height;
+  return buildTensor(data, info, mean, std);
+}
 
-  const tensor = new Float32Array(3 * pixelCount);
+/**
+ * Same as `preprocessImage`, but starts from already-decoded RGBA pixels.
+ * Needed for HEIC/HEIF: sharp cannot decode HEVC, while heic-decode can.
+ */
+async function preprocessRawPixels(
+  pixels: OrientationInputPixels,
+  options: OrientationModelOptions,
+): Promise<Float32Array> {
+  const {
+    inputSize = 224,
+    mean = [0.485, 0.456, 0.406],
+    std = [0.229, 0.224, 0.225],
+  } = options;
 
-  // sharp raw output is interleaved RGB (or RGBA). We take the first 3 channels.
-  for (let i = 0; i < pixelCount; i++) {
-    const base = i * channels;
-    for (let c = 0; c < 3; c++) {
-      const v = data[base + c] / 255;
-      const normalized = (v - mean![c]) / std![c];
-      // NCHW layout: channel-major
-      tensor[c * pixelCount + i] = normalized;
-    }
-  }
+  const { data, info } = await sharp(Buffer.from(pixels.data), {
+    raw: {
+      width: pixels.width,
+      height: pixels.height,
+      channels: (pixels.channels ?? 4) as 3 | 4,
+    },
+  })
+    .removeAlpha()
+    .toColourspace("srgb")
+    .resize(inputSize, inputSize, {
+      fit: "fill",
+      kernel: sharp.kernel.lanczos3,
+    })
+    .raw()
+    .toBuffer({ resolveWithObject: true });
 
-  return tensor;
+  return buildTensor(data, info, mean, std);
 }
 
 /**
@@ -249,82 +287,164 @@ function interpretOutput(output: Float32Array): {
   return softmaxArgmax(output);
 }
 
+type ModelPrediction = {
+  angle: 0 | 90 | 180 | 270;
+  confidence: number;
+};
+
+/**
+ * Run PP-LCNet on the tensor produced by `getTensor`. Returns null when the
+ * model is unavailable, inference fails, or the prediction is below the
+ * confidence threshold.
+ */
+async function runModel(
+  getTensor: (options: OrientationModelOptions) => Promise<Float32Array>,
+): Promise<ModelPrediction | null> {
+  const loaded = await loadOrientationModel(modelOptions);
+  if (!loaded) return null;
+
+  const { session, options } = loaded;
+  try {
+    const tensor = await getTensor(options);
+    const { inputSize = 224 } = options;
+
+    // ONNX Runtime expects the input shape [1, 3, H, W] as a Tensor.
+    const inputName = session.inputNames[0];
+    const outputName = session.outputNames[0];
+    const inputTensor = new Tensor(tensor, [
+      1,
+      3,
+      inputSize,
+      inputSize,
+    ]) as Tensor;
+
+    const feeds: Record<string, Tensor> = {};
+    feeds[inputName] = inputTensor;
+
+    const results = await session.run(feeds, [outputName]);
+    const output = (results[outputName] as Tensor).data as Float32Array;
+    const { classIndex, confidence } = interpretOutput(output);
+
+    if (confidence >= (options.minConfidence ?? 0.5)) {
+      const angle = (CLASS_TO_ANGLE as Record<number, 0 | 90 | 180 | 270>)[
+        classIndex
+      ];
+      return { angle, confidence };
+    }
+  } catch (err) {
+    // Log once so a broken deployment is not silently masked behind the
+    // fallback.
+    if (!warnedInferenceFailure) {
+      warnedInferenceFailure = true;
+      console.warn(
+        "[orientation] model inference failed; falling back to EXIF:",
+        err,
+      );
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Minimum model confidence required to override a disagreeing EXIF tag. A tag
+ * is normally reliable, so only a clearly confident model may overrule it; the
+ * model's own `minConfidence` (default 0.5) is too permissive for that.
+ */
+const EXIF_OVERRIDE_MIN_CONFIDENCE = 0.7;
+
+/**
+ * Combine the EXIF tag and the model prediction.
+ *
+ * A confident model beats a disagreeing tag: phone/editor tags are often stale
+ * (the pixels were rotated but the tag was not updated), and a wrong tag
+ * rotates an already-upright page. Agreement still reports `source: "exif"` so
+ * deterministic tags stay visible in the trace.
+ */
+export function decideOrientation(
+  exifAngle: 0 | 90 | 180 | 270,
+  model: ModelPrediction | null,
+): OrientationResult {
+  if (model) {
+    if (
+      exifAngle !== 0 &&
+      exifAngle !== model.angle &&
+      model.confidence >= EXIF_OVERRIDE_MIN_CONFIDENCE
+    ) {
+      return {
+        angle: model.angle,
+        confidence: model.confidence,
+        source: "model",
+        exifAngle,
+        modelAngle: model.angle,
+        modelConfidence: model.confidence,
+        exifOverridden: true,
+      };
+    }
+    if (exifAngle !== 0) {
+      return {
+        angle: exifAngle,
+        confidence: 1,
+        source: "exif",
+        exifAngle,
+        modelAngle: model.angle,
+        modelConfidence: model.confidence,
+      };
+    }
+    return {
+      angle: model.angle,
+      confidence: model.confidence,
+      source: "model",
+      modelAngle: model.angle,
+      modelConfidence: model.confidence,
+    };
+  }
+
+  if (exifAngle !== 0) {
+    return { angle: exifAngle, confidence: 1, source: "exif", exifAngle };
+  }
+  return { angle: 0, confidence: 0, source: "fallback" };
+}
+
 /**
  * Detect the document orientation of an image buffer.
  *
- * Returns `{ angle, confidence, source }` where `angle` is the clockwise
- * rotation needed to make the text upright.
+ * `angle` is the clockwise rotation needed to make the text upright.
  *
- * Resolution order:
- *   1. Explicit EXIF Orientation tag (authoritative when present, e.g. a phone
- *      photo that stores pixels sideways plus a rotation tag)
- *   2. PP-LCNet ONNX model (reads text orientation from the pixels; this is
- *      the common case for scans and screenshots, which carry no EXIF)
- *   3. No rotation (angle 0)
+ * Both signals are evaluated. A confident PP-LCNet prediction overrides a
+ * disagreeing EXIF tag (stale tags are common); when they agree, or the model
+ * is unavailable/uncertain, the EXIF tag is used. With neither signal the
+ * result is angle 0.
  */
 export async function detectOrientation(
   buffer: Buffer,
 ): Promise<OrientationResult> {
-  // 1. Honour an explicit EXIF rotation first. When the tag is present it is
-  //    deterministic; the model is only a guess from pixels.
   const exifAngle = await detectExifOrientation(buffer);
-  if (exifAngle !== 0) {
-    return { angle: exifAngle, confidence: 1, source: "exif" };
-  }
+  const model = await runModel((options) => preprocessImage(buffer, options));
+  return decideOrientation(exifAngle, model);
+}
 
-  // 2. No EXIF rotation: ask PP-LCNet.
-  const loaded = await loadOrientationModel(modelOptions);
+/**
+ * Detect orientation from already-decoded RGBA pixels.
+ *
+ * Used for HEIC/HEIF: sharp may not decode HEVC, but `heic-decode` can.
+ * libheif has already applied the container's irot/imir, so there is no EXIF
+ * tag to honour — the model reads the pixels directly.
+ */
+export async function detectOrientationFromPixels(
+  pixels: OrientationInputPixels,
+): Promise<OrientationResult> {
+  const model = await runModel((options) =>
+    preprocessRawPixels(pixels, options),
+  );
+  return decideOrientation(0, model);
+}
 
-  if (loaded) {
-    const { session, options } = loaded;
-
-    try {
-      const tensor = await preprocessImage(buffer, options);
-      const { inputSize = 224 } = options;
-
-      // ONNX Runtime expects the input shape [1, 3, H, W] as a Tensor.
-      const inputNames = session.inputNames;
-      const inputName = inputNames[0];
-      const outputName = session.outputNames[0];
-
-      const inputTensor = new Tensor(tensor, [
-        1,
-        3,
-        inputSize,
-        inputSize,
-      ]) as Tensor;
-
-      const feeds: Record<string, Tensor> = {};
-      feeds[inputName] = inputTensor;
-
-      const results = await session.run(feeds, [outputName]);
-      const outputTensor = results[outputName] as Tensor;
-      const output = outputTensor.data as Float32Array;
-
-      const { classIndex, confidence } = interpretOutput(output);
-
-      // Apply confidence threshold: if uncertain, fall through.
-      if (confidence >= (options.minConfidence ?? 0.5)) {
-        const angle = (CLASS_TO_ANGLE as Record<number, 0 | 90 | 180 | 270>)[
-          classIndex
-        ];
-        return { angle, confidence, source: "model" };
-      }
-    } catch (err) {
-      // Model inference failed; fall through. Log once so a broken deployment
-      // is not silently masked behind the fallback.
-      if (!warnedInferenceFailure) {
-        warnedInferenceFailure = true;
-        console.warn(
-          "[orientation] model inference failed; falling back to EXIF:",
-          err,
-        );
-      }
-    }
-  }
-
-  // 3. No rotation.
-  return { angle: 0, confidence: 0, source: "fallback" };
+/** Read only the EXIF Orientation tag (diagnostics/tests). */
+export async function readExifAngle(
+  buffer: Buffer,
+): Promise<0 | 90 | 180 | 270> {
+  return detectExifOrientation(buffer);
 }
 
 /**

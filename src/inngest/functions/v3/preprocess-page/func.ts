@@ -3,6 +3,7 @@ import { db } from "@/db";
 import { documentRepository } from "@/features/documents/repositories/documents.repository";
 import { supabaseStorageClient } from "@/features/shared/storage-service";
 import {
+  ORIENTATION_POLICY,
   PIPELINE_VERSION,
   preparePage,
   UnsupportedFileError,
@@ -67,7 +68,8 @@ export const preprocessPage = inngest.createFunction(
         output.contentType !== "image/png" ||
         output.pipelineVersion !== PIPELINE_VERSION ||
         !output.preprocessing ||
-        output.preprocessing.pipelineVersion !== PIPELINE_VERSION
+        output.preprocessing.pipelineVersion !== PIPELINE_VERSION ||
+        output.preprocessing.orientationPolicy !== ORIENTATION_POLICY
       ) {
         return null;
       }

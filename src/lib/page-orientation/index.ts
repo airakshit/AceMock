@@ -11,12 +11,15 @@
  */
 export {
   detectOrientation,
+  detectOrientationFromPixels,
+  readExifAngle,
   loadOrientationModel,
   resetOrientationModel,
 } from "./model";
 
 export {
   type OrientationResult,
+  type OrientationInputPixels,
   type OrientationModelOptions,
   DEFAULT_ORIENTATION_MODEL_OPTIONS,
   ORIENTATION_CLASSES,

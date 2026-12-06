@@ -355,12 +355,16 @@ describe("preparePage - image", () => {
       // Orientation 6 means "rotate 90° clockwise": landscape -> portrait.
       expect(page.height).toBeGreaterThan(page.width);
 
-      expect(page.preprocessing.orientation).toEqual({
+      expect(page.preprocessing.orientation).toMatchObject({
         applied: true,
         angle: 90,
         source: "exif",
         confidence: 1,
+        exifAngle: 90,
       });
+      // The model predicted 0° but below the 0.7 override threshold, so EXIF won.
+      expect(page.preprocessing.orientation.modelAngle).toBe(0);
+      expect(page.preprocessing.orientation.modelConfidence).toBeLessThan(0.7);
       expect(page.preprocessing.source.image).toMatchObject({
         decodedWidth: 2000,
         decodedHeight: 1000,

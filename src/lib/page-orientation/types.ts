@@ -14,6 +14,26 @@ export interface OrientationResult {
   angle: 0 | 90 | 180 | 270;
   confidence: number;
   source: "exif" | "model" | "fallback";
+  /** EXIF Orientation angle when a tag was present (0 when absent). */
+  exifAngle?: 0 | 90 | 180 | 270;
+  /** The model's own prediction, even when the EXIF tag won. */
+  modelAngle?: 0 | 90 | 180 | 270;
+  /** The model's confidence for `modelAngle`. */
+  modelConfidence?: number;
+  /** True when a confident model overrode a disagreeing EXIF tag. */
+  exifOverridden?: boolean;
+}
+
+/**
+ * Already-decoded RGBA pixels. Used for HEIC/HEIF, where the local
+ * sharp/libvips build may not decode HEVC but `heic-decode` (libheif) can.
+ */
+export interface OrientationInputPixels {
+  data: Uint8ClampedArray | Buffer;
+  width: number;
+  height: number;
+  /** Defaults to 4 (RGBA, what libheif returns). */
+  channels?: number;
 }
 
 /**
