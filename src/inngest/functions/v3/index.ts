@@ -14,6 +14,7 @@ export * from "./stitch";
 export * from "./extract-document";
 export * from "./preprocess-page";
 export * from "./process-page";
+export * from "./version";
 
 export const V3_STEP_NAMES = {
   ...OCR_PAGE_STEP_NAMES,

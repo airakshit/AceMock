@@ -10,9 +10,13 @@
 import sharp from "sharp";
 import { PDFiumLibrary } from "@hyzyla/pdfium";
 import { fileTypeFromBuffer } from "file-type";
-import { detectOrientation } from "@/lib/page-orientation";
+import {
+  detectOrientation,
+  type OrientationResult,
+} from "@/lib/page-orientation";
+import { V3_PIPELINE_VERSION } from "../version";
 
-export const PIPELINE_VERSION = "v4";
+export const PIPELINE_VERSION = V3_PIPELINE_VERSION;
 
 const MAX_INPUT_PIXELS = 100_000_000; // decompression-bomb guard
 export const MAX_PDF_PAGES = 100;
@@ -22,6 +26,10 @@ const OCR_LONG_EDGE = 3000; // photos: keeps subscripts >= ~12 px on a full A4 p
 const MIN_LONG_EDGE = 1200;
 const BLUR_MIN = 100; // variance of Laplacian; calibrate on real samples
 const DIGITAL_WHITE_FRACTION = 0.3;
+const PNG_COMPRESSION = 6;
+const NORMALISE_LOWER = 1;
+const NORMALISE_UPPER = 99;
+const SHARPEN_SIGMA = 0.8;
 
 const ALLOWED_IMAGE_MIME = new Set([
   "image/jpeg",
@@ -33,7 +41,7 @@ const ALLOWED_IMAGE_MIME = new Set([
   "image/heif",
 ]);
 
-export type PageKind = "digital" | "scanned" | "photo";
+export type PreprocessedPageKind = "digital" | "scanned" | "photo";
 export type PageWarning = "low_resolution" | "blurry";
 
 export interface FileInfo {
@@ -43,7 +51,7 @@ export interface FileInfo {
 
 export interface OcrPage {
   pageNumber: number; // 1-based within the file
-  kind: PageKind;
+  kind: PreprocessedPageKind;
   buffer: Buffer; // PNG
   width: number;
   height: number;
@@ -52,6 +60,83 @@ export interface OcrPage {
   blurScore: number | null;
   warnings: PageWarning[];
   pipelineVersion: string;
+  /** Full, JSON-safe record of everything preprocessing did to this page. */
+  preprocessing: PreprocessDetails;
+}
+
+/** Where the rotation came from. `none` means the page needed no rotation. */
+export interface PreprocessOrientation {
+  applied: boolean;
+  angle: 0 | 90 | 180 | 270;
+  source: OrientationResult["source"] | "none";
+  confidence: number;
+}
+
+export interface PreprocessPdfSource {
+  /** Original PDF page size in points (1/72 inch). */
+  widthPt: number;
+  heightPt: number;
+  dpi: number;
+  /** Points-to-pixels scale actually used (may be reduced by the pixel cap). */
+  scale: number;
+  cappedAtMaxPixels: boolean;
+  pureWhiteFraction: number;
+  digitalWhiteThreshold: number;
+}
+
+export interface PreprocessImageSource {
+  /** Stored pixel dimensions before any rotation. */
+  decodedWidth: number;
+  decodedHeight: number;
+  /** Long-edge target; images are never enlarged past this. */
+  longEdgeTarget: number;
+  resizeApplied: boolean;
+}
+
+export interface PreprocessCleanup {
+  grayscale: boolean;
+  colourPreserved: boolean;
+  flattenIllumination: boolean;
+  normalise: { lower: number; upper: number } | null;
+  sharpen: number | null;
+}
+
+/**
+ * Structured preprocessing trace persisted with the page. It is deliberately
+ * metadata-only (no buffers) so it can live in `extraction_steps.step_output`
+ * and Inngest logs.
+ */
+export interface PreprocessDetails {
+  pipelineVersion: string;
+  /** Real MIME sniffed from the bytes, not the declared upload type. */
+  sourceMime: string;
+  /** 0-based index inside the source file. */
+  pageIndex: number;
+  /** 1-based page number inside the source file. */
+  pageNumber: number;
+  kind: PreprocessedPageKind;
+  orientation: PreprocessOrientation;
+  source: {
+    /** PDF: rendered pixels. Image: pixels after rotation, before resize. */
+    width: number;
+    height: number;
+    pdf?: PreprocessPdfSource;
+    image?: PreprocessImageSource;
+  };
+  output: { width: number; height: number };
+  cleanup: PreprocessCleanup;
+  quality: {
+    blurScore: number | null;
+    warnings: PageWarning[];
+    lowResolutionThreshold: number;
+    blurThreshold: number;
+  };
+  encode: {
+    format: "png";
+    compressionLevel: number;
+    adaptiveFiltering: boolean;
+    bytes: number;
+  };
 }
 
 type Raw = {
@@ -176,19 +261,86 @@ async function preparePdfPage(doc: PdfDoc, index: number): Promise<OcrPage> {
   );
 
   // 4. A vector render has a pure-white background; a scan never does.
-  const kind: PageKind =
-    pureWhiteFraction(raw) > DIGITAL_WHITE_FRACTION ? "digital" : "scanned";
+  const whiteFraction = pureWhiteFraction(raw);
+  const kind: PreprocessedPageKind =
+    whiteFraction > DIGITAL_WHITE_FRACTION ? "digital" : "scanned";
   const isColour = isColourful(raw);
 
   // 5. Digital: grayscale only (or untouched colour). Scanned: photo cleanup.
-  const prepared =
-    kind === "digital"
-      ? isColour
-        ? raw
-        : await toRaw(rawSharp(raw).grayscale())
-      : await cleanScan(raw, isColour);
+  let prepared: Raw;
+  let cleanup: PreprocessCleanup;
+  if (kind === "digital") {
+    if (isColour) {
+      prepared = raw;
+      cleanup = {
+        grayscale: false,
+        colourPreserved: true,
+        flattenIllumination: false,
+        normalise: null,
+        sharpen: null,
+      };
+    } else {
+      prepared = await toRaw(rawSharp(raw).grayscale());
+      cleanup = {
+        grayscale: true,
+        colourPreserved: false,
+        flattenIllumination: false,
+        normalise: null,
+        sharpen: null,
+      };
+    }
+  } else {
+    prepared = await cleanScan(raw, isColour);
+    cleanup = {
+      grayscale: !isColour,
+      colourPreserved: isColour,
+      flattenIllumination: true,
+      normalise: { lower: NORMALISE_LOWER, upper: NORMALISE_UPPER },
+      sharpen: SHARPEN_SIGMA,
+    };
+  }
 
   const png = await encodePng(prepared);
+  const preprocessing: PreprocessDetails = {
+    pipelineVersion: PIPELINE_VERSION,
+    sourceMime: "application/pdf",
+    pageIndex: index,
+    pageNumber: index + 1,
+    kind,
+    orientation: {
+      applied: false,
+      angle: 0,
+      source: "none",
+      confidence: 0,
+    },
+    source: {
+      width,
+      height,
+      pdf: {
+        widthPt: originalWidth,
+        heightPt: originalHeight,
+        dpi: PDF_DPI,
+        scale,
+        cappedAtMaxPixels: scale < PDF_DPI / 72,
+        pureWhiteFraction: whiteFraction,
+        digitalWhiteThreshold: DIGITAL_WHITE_FRACTION,
+      },
+    },
+    output: { width: png.width, height: png.height },
+    cleanup,
+    quality: {
+      blurScore: null,
+      warnings: [],
+      lowResolutionThreshold: MIN_LONG_EDGE,
+      blurThreshold: BLUR_MIN,
+    },
+    encode: {
+      format: "png",
+      compressionLevel: PNG_COMPRESSION,
+      adaptiveFiltering: true,
+      bytes: png.buffer.length,
+    },
+  };
   return {
     pageNumber: index + 1,
     kind,
@@ -197,6 +349,7 @@ async function preparePdfPage(doc: PdfDoc, index: number): Promise<OcrPage> {
     blurScore: null,
     warnings: [],
     pipelineVersion: PIPELINE_VERSION,
+    preprocessing,
   };
 }
 
@@ -232,14 +385,20 @@ async function renderRaw(
 
 async function prepareImage(input: Buffer, mime: string): Promise<OcrPage> {
   // Detect document orientation on the ORIGINAL input buffer before decoding,
-  // because decoding to raw pixels strips EXIF metadata. The PP-LCNet model
-  // reads actual text orientation from pixels; EXIF is the secondary fallback.
+  // because decoding to raw pixels strips EXIF metadata. An explicit EXIF tag
+  // wins; otherwise the PP-LCNet model reads the text orientation from pixels.
   const orientation = await detectOrientation(input);
 
   const img = await decodeImage(input, mime);
+  const meta = await img.metadata();
+  const decodedWidth = meta.width ?? 0;
+  const decodedHeight = meta.height ?? 0;
 
   // Apply the detected rotation (if any) before colourspace/flatten/resize.
   const rotated = orientation.angle !== 0 ? img.rotate(orientation.angle) : img;
+  const swapsAxes = orientation.angle % 180 !== 0;
+  const rotatedWidth = swapsAxes ? decodedHeight : decodedWidth;
+  const rotatedHeight = swapsAxes ? decodedWidth : decodedHeight;
 
   const raw = await toRaw(
     rotated.toColourspace("srgb").flatten({ background: "#ffffff" }).resize({
@@ -261,6 +420,51 @@ async function prepareImage(input: Buffer, mime: string): Promise<OcrPage> {
   const isColour = isColourful(raw);
   const png = await encodePng(await cleanScan(raw, isColour));
 
+  const preprocessing: PreprocessDetails = {
+    pipelineVersion: PIPELINE_VERSION,
+    sourceMime: mime,
+    pageIndex: 0,
+    pageNumber: 1,
+    kind: "photo",
+    orientation: {
+      applied: orientation.angle !== 0,
+      angle: orientation.angle,
+      source: orientation.source,
+      confidence: orientation.confidence,
+    },
+    source: {
+      width: rotatedWidth,
+      height: rotatedHeight,
+      image: {
+        decodedWidth,
+        decodedHeight,
+        longEdgeTarget: OCR_LONG_EDGE,
+        resizeApplied:
+          raw.width !== rotatedWidth || raw.height !== rotatedHeight,
+      },
+    },
+    output: { width: png.width, height: png.height },
+    cleanup: {
+      grayscale: !isColour,
+      colourPreserved: isColour,
+      flattenIllumination: true,
+      normalise: { lower: NORMALISE_LOWER, upper: NORMALISE_UPPER },
+      sharpen: SHARPEN_SIGMA,
+    },
+    quality: {
+      blurScore: blur,
+      warnings,
+      lowResolutionThreshold: MIN_LONG_EDGE,
+      blurThreshold: BLUR_MIN,
+    },
+    encode: {
+      format: "png",
+      compressionLevel: PNG_COMPRESSION,
+      adaptiveFiltering: true,
+      bytes: png.buffer.length,
+    },
+  };
+
   return {
     pageNumber: 1,
     kind: "photo",
@@ -269,6 +473,7 @@ async function prepareImage(input: Buffer, mime: string): Promise<OcrPage> {
     blurScore: blur,
     warnings,
     pipelineVersion: PIPELINE_VERSION,
+    preprocessing,
   };
 }
 
@@ -298,7 +503,9 @@ async function cleanScan(r: Raw, keepColour: boolean): Promise<Raw> {
   const base = keepColour ? r : await toRaw(rawSharp(r).grayscale());
   const flat = await flattenIllumination(base);
   return toRaw(
-    rawSharp(flat).normalise({ lower: 1, upper: 99 }).sharpen({ sigma: 0.8 }),
+    rawSharp(flat)
+      .normalise({ lower: NORMALISE_LOWER, upper: NORMALISE_UPPER })
+      .sharpen({ sigma: SHARPEN_SIGMA }),
   );
 }
 
@@ -437,7 +644,7 @@ async function encodePng(r: Raw): Promise<{
   contentType: "image/png";
 }> {
   const { data, info } = await rawSharp(r)
-    .png({ compressionLevel: 6, adaptiveFiltering: true })
+    .png({ compressionLevel: PNG_COMPRESSION, adaptiveFiltering: true })
     .toBuffer({ resolveWithObject: true });
   return {
     buffer: data,

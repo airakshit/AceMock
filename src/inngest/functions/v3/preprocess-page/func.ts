@@ -11,15 +11,14 @@ import { PDFStoragePathsRetriever } from "@/lib/supabase/storage-paths";
 import { NonRetriableError } from "inngest";
 import { PREPROCESS_PAGE_STEP_NAMES } from "./steps";
 import type { PreprocessPageEventData, PreprocessPageResult } from "./types";
+import { V3_FN_VERSION } from "../version";
 
 export const PREPROCESS_PAGE_EVENT = "v3/page/preprocess" as const;
 
 /**
- * Bumped whenever the prepared-page output changes (render DPI, cleanup,
- * classification, encoder settings). Cached `preprocess-page` extraction steps
- * from an older version are ignored and the page is re-prepared.
+ * The v3 pipeline has one shared function version. See `../version.ts`.
  */
-export const PREPROCESS_FN_VERSION = 3;
+export const PREPROCESS_FN_VERSION = V3_FN_VERSION;
 
 /**
  * Prepares and saves exactly ONE page.
@@ -66,7 +65,9 @@ export const preprocessPage = inngest.createFunction(
         typeof output.width !== "number" ||
         typeof output.height !== "number" ||
         output.contentType !== "image/png" ||
-        output.pipelineVersion !== PIPELINE_VERSION
+        output.pipelineVersion !== PIPELINE_VERSION ||
+        !output.preprocessing ||
+        output.preprocessing.pipelineVersion !== PIPELINE_VERSION
       ) {
         return null;
       }
@@ -86,7 +87,14 @@ export const preprocessPage = inngest.createFunction(
 
     if (cached) {
       logger.info(
-        { documentId, fileId, fileName, pageId, pageNo },
+        {
+          documentId,
+          fileId,
+          fileName,
+          pageId,
+          pageNo,
+          preprocessing: cached.preprocessing,
+        },
         "Preprocess page cache hit; skipping render.",
       );
       return { ...cached, pageId, fileId, pageNo };
@@ -153,6 +161,7 @@ export const preprocessPage = inngest.createFunction(
           blurScore: page.blurScore,
           warnings: page.warnings,
           pipelineVersion: page.pipelineVersion,
+          preprocessing: page.preprocessing,
         };
       },
     );
@@ -198,6 +207,7 @@ export const preprocessPage = inngest.createFunction(
           pageNo,
           warnings: result.warnings,
           blurScore: result.blurScore,
+          preprocessing: result.preprocessing,
         },
         "Prepared page has quality warnings.",
       );
@@ -214,6 +224,7 @@ export const preprocessPage = inngest.createFunction(
         isColour: result.isColour,
         width: result.width,
         height: result.height,
+        preprocessing: result.preprocessing,
       },
       "Preprocess page completed.",
     );

@@ -133,15 +133,22 @@ What `preparePage` does:
   - `scanned` → the photo cleanup below.
 - **Image (JPEG/PNG/WebP/TIFF/AVIF/HEIC):** sniff/decode (HEIC via
   `heic-decode`), rotate using an explicit EXIF Orientation tag when present,
-  otherwise the PP-LCNet_x1_0_doc_ori model (`src/lib/orientation/`), convert to
-  sRGB, flatten onto white, resize long edge to 3000 px without enlarging, then
-  cleanup. Warnings: `low_resolution` (< 1200 px long edge) and `blurry`
-  (Laplacian variance < 100).
+  otherwise the PP-LCNet_x1_0_doc_ori model (`src/lib/page-orientation/`),
+  convert to sRGB, flatten onto white, resize long edge to 3000 px without
+  enlarging, then cleanup. Warnings: `low_resolution` (< 1200 px long edge) and
+  `blurry` (Laplacian variance < 100).
 - **Cleanup (scans/photos only):** grayscale unless colour matters, flatten
   illumination (two separate sharp pipelines: shrink → median → blur → enlarge,
   then divide), `normalise({ lower: 1, upper: 99 })`, `sharpen({ sigma: 0.8 })`.
 - **Encode once, at the end**, as PNG. No WebP, no JPEG, no text-layer
   extraction, no display/thumbnail copies.
+- **Return a JSON-safe trace.** Every `OcrPage` carries `preprocessing`:
+  `pipelineVersion`, sniffed `sourceMime`, `pageIndex`/`pageNumber`, `kind`,
+  `orientation { applied, angle, source, confidence }`,
+  `source { width, height, pdf | image }`, `output`, `cleanup`, `quality` and
+  `encode`. It is persisted in `extraction_steps.step_output` and logged on the
+  `Preprocess page completed` line. When adding a preprocessing decision, add
+  it to this trace so the pipeline stays auditable.
 - **Never trim.** Trimming shifts coordinates away from the original file the
   user sees and behaves unpredictably on photos.
 
@@ -149,7 +156,7 @@ What `preparePage` does:
 
 - Cache key: `extraction_steps` row with
   `stepName = "preprocess-page"`, `pageId`, `fileId`,
-  `fnVersion = PREPROCESS_FN_VERSION`, and a matching `pipelineVersion`.
+  `fnVersion = V3_FN_VERSION` (3), and `pipelineVersion = "v3"`.
 - If the cache row exists, the versions match and the object still exists in
   storage, it returns the cached metadata without downloading or rendering.
 - Otherwise it downloads the original, calls `preparePage(source, pageNo - 1)`,
@@ -162,20 +169,20 @@ prepare and upload happen inside one `step.run`; only metadata/paths leave it.
 
 ## Version bumps
 
-Three independent cache versions exist. Bump the right one:
+V3 has **one version identity**, in `v3/version.ts`:
 
-| Constant | File | Bump when |
+| Constant | Value | Stored as |
 | --- | --- | --- |
-| `PIPELINE_VERSION` | `v3/preprocess-page/preprocessing.ts` | classification, cleanup, DPI, resize, encoder changes |
-| `PREPROCESS_FN_VERSION` | `preprocess-page/func.ts` | Inngest cache/output shape changes |
-| `OCR_FN_VERSION` | `ocr-page/func.ts` | OCR prompts/schema/merge contract changes |
-| `MERGE_ENTITIES_FN_VERSION` | `merge-entities/func.ts` | stitch/resolver/context output changes |
+| `V3_PIPELINE_VERSION` | `"v3"` | `pipelineVersion` on every preprocess result / cache row |
+| `V3_FN_VERSION` | `3` | `extraction_steps.fn_version` and `file_pages.fn_version` |
 
-Bump `PIPELINE_VERSION` together with `PREPROCESS_FN_VERSION` for a real
-preprocessing change; the cache checks both.
+Every v3 step (preprocess-page, ocr-page, merge-entities) imports these; do not
+reintroduce per-step counters. Bump `V3_FN_VERSION` to invalidate all v3 caches
+at once. Keep `V3_PIPELINE_VERSION` as `"v3"` — it is the pipeline identity, not
+a revision number.
 
 Page-level caches are reusable only at the current version. Document-level
-caches use their own version and are read from `extraction_steps`.
+caches use the same version and are read from `extraction_steps`.
 
 ## Inngest conventions
 
@@ -282,7 +289,7 @@ status is set by `mergeEntities` (or by `extractDocument.onFailure`).
 ### Change page normalization
 
 1. Edit `v3/preprocess-page/preprocessing.ts`.
-2. Bump `PIPELINE_VERSION` and `PREPROCESS_FN_VERSION` together.
+2. Bump `V3_FN_VERSION` in `v3/version.ts` (invalidates every v3 cache).
 3. Add/adjust a test under `tests/` (generated buffers preferred; no env
    needed).
 4. Mention the visual/OCR impact in the PR.

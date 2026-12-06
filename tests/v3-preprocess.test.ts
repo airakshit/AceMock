@@ -10,6 +10,10 @@ import {
   sniffMime,
   UnsupportedFileError,
 } from "../src/inngest/functions/v3/preprocess-page/preprocessing";
+import {
+  V3_FN_VERSION,
+  V3_PIPELINE_VERSION,
+} from "../src/inngest/functions/v3/version";
 
 const TIMEOUT = 60_000;
 
@@ -201,6 +205,47 @@ describe("preparePage - PDF", () => {
       expect(page.warnings).toEqual([]);
       expect(page.pipelineVersion).toBe(PIPELINE_VERSION);
 
+      const trace = page.preprocessing;
+      expect(trace.pipelineVersion).toBe(PIPELINE_VERSION);
+      expect(trace.sourceMime).toBe("application/pdf");
+      expect(trace.kind).toBe("digital");
+      expect(trace.orientation).toEqual({
+        applied: false,
+        angle: 0,
+        source: "none",
+        confidence: 0,
+      });
+      expect(trace.source.width).toBe(2480);
+      expect(trace.source.height).toBe(3508);
+      expect(trace.source.pdf).toMatchObject({
+        dpi: 300,
+        cappedAtMaxPixels: false,
+        digitalWhiteThreshold: 0.3,
+      });
+      expect(trace.source.pdf!.widthPt).toBeCloseTo(595.28, 2);
+      expect(trace.source.pdf!.heightPt).toBeCloseTo(841.89, 2);
+      expect(trace.source.pdf!.pureWhiteFraction).toBeGreaterThan(0.3);
+      expect(trace.output).toEqual({ width: 2480, height: 3508 });
+      expect(trace.cleanup).toEqual({
+        grayscale: true,
+        colourPreserved: false,
+        flattenIllumination: false,
+        normalise: null,
+        sharpen: null,
+      });
+      expect(trace.quality).toMatchObject({
+        blurScore: null,
+        warnings: [],
+        lowResolutionThreshold: 1200,
+        blurThreshold: 100,
+      });
+      expect(trace.encode).toMatchObject({
+        format: "png",
+        compressionLevel: 6,
+        adaptiveFiltering: true,
+      });
+      expect(trace.encode.bytes).toBe(page.buffer.length);
+
       const metadata = await sharp(page.buffer).metadata();
       expect(metadata.format).toBe("png");
       expect(metadata.width).toBe(2480);
@@ -309,6 +354,23 @@ describe("preparePage - image", () => {
       const page = await preparePage(landscape, 0);
       // Orientation 6 means "rotate 90° clockwise": landscape -> portrait.
       expect(page.height).toBeGreaterThan(page.width);
+
+      expect(page.preprocessing.orientation).toEqual({
+        applied: true,
+        angle: 90,
+        source: "exif",
+        confidence: 1,
+      });
+      expect(page.preprocessing.source.image).toMatchObject({
+        decodedWidth: 2000,
+        decodedHeight: 1000,
+        longEdgeTarget: 3000,
+      });
+      expect(page.preprocessing.cleanup).toMatchObject({
+        flattenIllumination: true,
+        normalise: { lower: 1, upper: 99 },
+        sharpen: 0.8,
+      });
     },
     TIMEOUT,
   );
@@ -329,6 +391,11 @@ describe("preparePage - image", () => {
       const page = await preparePage(sideways, 0);
       // The model must rotate it back: landscape -> portrait.
       expect(page.height).toBeGreaterThan(page.width);
+
+      expect(page.preprocessing.orientation.source).toBe("model");
+      expect(page.preprocessing.orientation.applied).toBe(true);
+      expect(page.preprocessing.orientation.angle).toBe(270);
+      expect(page.preprocessing.orientation.confidence).toBeGreaterThan(0.7);
     },
     TIMEOUT,
   );
@@ -363,6 +430,14 @@ describe("preparePage - image", () => {
     },
     TIMEOUT,
   );
+});
+
+describe("v3 version identity", () => {
+  it("uses only v3 / 3 for the pipeline", () => {
+    expect(V3_PIPELINE_VERSION).toBe("v3");
+    expect(V3_FN_VERSION).toBe(3);
+    expect(PIPELINE_VERSION).toBe(V3_PIPELINE_VERSION);
+  });
 });
 
 describe("module contract", () => {

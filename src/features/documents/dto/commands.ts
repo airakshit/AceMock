@@ -116,6 +116,8 @@ export interface CreateFilePageCommand {
   id: string;
   fileId: string;
   pageNo: number;
+  /** Pipeline version that created the row. Defaults to the DB default. */
+  fnVersion?: number;
 }
 
 export interface UpdateFilePageCommand {

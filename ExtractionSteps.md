@@ -65,8 +65,9 @@ no file inspection, page preparation, or OCR fan-out.
 `preprocessPageV3`, `ocrPageV3` and `mergeEntitiesV3` write to `documentRepository.commands.upsertExtractionStep` (the `extraction_steps` table). Key fields: `documentId`, `fileId`, `pageId`, `stepName`, `fnVersion`, `stepInput`, `stepOutput`.
 
 **Version gating is critical:**
-- Preprocess page-level rows are reusable only when `fnVersion === PREPROCESS_FN_VERSION` **and** `stepOutput.pipelineVersion === PIPELINE_VERSION`. A render/cleanup/encoder change must bump both (`v3/preprocess-page/preprocessing.ts` and `preprocess-page/func.ts`).
-- OCR page-level steps are reusable only at `OCR_FN_VERSION` (currently `9`). A schema/prompt bump invalidates them.
+- V3 has one version identity in `v3/version.ts`: `V3_FN_VERSION = 3` (stored as `fn_version`) and `V3_PIPELINE_VERSION = "v3"` (stored as `stepOutput.pipelineVersion`). Every v3 step uses these; there are no per-step counters.
+- Preprocess page-level rows are reusable only when `fnVersion === 3` **and** `stepOutput.pipelineVersion === "v3"`. To invalidate v3 caches, bump `V3_FN_VERSION`.
+- OCR page-level steps are reusable only at `OCR_FN_VERSION` (alias of `V3_FN_VERSION`, currently `3`).
 - Document-level steps (stitch-probe, merge-questions, resolver-pass, context-pass, map-figures) are reusable only at `fnVersion === 3`.
 
 **What is cached where:**
@@ -81,7 +82,7 @@ no file inspection, page preparation, or OCR fan-out.
 - Document context pass → `MERGE_ENTITIES_STEP_NAMES.CONTEXT_PASS` (`context-pass`)
 - Document map figures → `MERGE_ENTITIES_STEP_NAMES.MAP_FIGURES` (`map-figures`)
 
-**Debugging nuance:** If you change a prompt/schema but forget to bump `OCR_FN_VERSION`, stale cached stage outputs will be reused and the new behavior will silently not take effect. The same applies to `PREPROCESS_FN_VERSION` / `PIPELINE_VERSION` for page images. Always check `fnVersion` on the cached rows when debugging "my change had no effect".
+**Debugging nuance:** If you change a prompt/schema but forget to bump `V3_FN_VERSION` in `v3/version.ts`, stale cached stage outputs will be reused and the new behavior will silently not take effect. Always check `fnVersion` on the cached rows when debugging "my change had no effect".
 
 ---
 
@@ -155,7 +156,7 @@ no file inspection, page preparation, or OCR fan-out.
 **Concurrency:** 4 | **Retries:** 2
 
 ### Cache check — `check-preprocess-cache`
-Looks up `extraction_steps` with `stepName = "preprocess-page"`, the page/file/document ids, `fnVersion === PREPROCESS_FN_VERSION` (currently `2`) and `stepOutput.pipelineVersion === PIPELINE_VERSION` (currently `"v2"`). It also verifies the PNG still exists in storage. A hit skips download/render entirely.
+Looks up `extraction_steps` with `stepName = "preprocess-page"`, the page/file/document ids, `fnVersion === 3` and `stepOutput.pipelineVersion === "v3"`. It also verifies the PNG still exists in storage. A hit skips download/render entirely.
 
 ### `render-and-upload-page` (one step)
 1. Downloads the **original** upload (never modified).
@@ -164,7 +165,7 @@ Looks up `extraction_steps` with `stepName = "preprocess-page"`, the page/file/d
 **Nuance:** the page `Buffer` never crosses the step boundary — only paths and metadata leave this step.
 
 ### `cache-preprocess-result`
-Upserts `{ kind, isColour, blurScore, warnings, width, height, storagePath, contentType, pipelineVersion }` into `extraction_steps`. Cache-write failure is warn-only.
+Upserts `{ kind, isColour, blurScore, warnings, width, height, storagePath, contentType, pipelineVersion, preprocessing }` into `extraction_steps`. Cache-write failure is warn-only.
 
 ---
 
@@ -192,9 +193,10 @@ Not an Inngest step itself; called by `inspectFile` (step 3 above) and `prepareP
 - **Image:** sniff/decode (HEIC via `heic-decode`), rotate by an explicit EXIF Orientation tag when present, otherwise by the PP-LCNet_x1_0_doc_ori model, sRGB, flatten white, long edge to **3000 px** without enlarging, then cleanup. Warnings: `low_resolution` (<1200 px) and `blurry` (Laplacian variance <100).
 - **Cleanup (scans/photos only):** grayscale unless colour matters → illumination flatten (two sharp pipelines) → `normalise({ lower: 1, upper: 99 })` → `sharpen({ sigma: 0.8 })`.
 - **One PNG encode at the end.** Never trim, never WebP/JPEG, never extract the PDF text layer, never create display/thumbnail copies.
-- `PIPELINE_VERSION = "v2"`. PDFium documents are destroyed in a `finally`; a failed PDFium init is not cached forever.
+- `PIPELINE_VERSION = "v3"`. PDFium documents are destroyed in a `finally`; a failed PDFium init is not cached forever.
+- **`preprocessing` trace:** every result carries a JSON-safe `preprocessing` object with `pipelineVersion`, `sourceMime`, `pageIndex`/`pageNumber`, `kind`, `orientation { applied, angle, source, confidence }`, `source { width, height, pdf | image }`, `output`, `cleanup`, `quality` and `encode`. It is persisted in `step_output` and logged with the `Preprocess page completed` line, so you can see exactly which path (EXIF vs model, digital vs scanned, resize/cleanup/encode) was used.
 
-**Debugging:** cached `preprocess-page` rows from the old WebP pipeline are invalidated by the version bump. If a prepared image looks stale, check both `fnVersion` and `pipelineVersion` on the row.
+**Debugging:** cached `preprocess-page` rows are invalidated by the version bump. If a prepared image looks stale, check `fnVersion`, `pipelineVersion` and `preprocessing.orientation` on the row.
 
 ---
 
@@ -206,7 +208,7 @@ Not an Inngest step itself; called by `inspectFile` (step 3 above) and `prepareP
 **Returns:** `OcrPageResult & { extractedFigures?: ExtractedFigure[] }`  
 **Concurrency:** 3 | **Retries:** `TOTAL_RETRIES = 2` (so up to 3 attempts total)
 
-**OCR_FN_VERSION = 9** — bumped whenever schema/prompts change; cached stage outputs from older versions are skipped.
+**OCR_FN_VERSION = 3** (alias of `V3_FN_VERSION`) — bumping it invalidates every v3 cache, including cached stage outputs.
 
 ### Step 0 — `update-file-ocr-status`
 **What it does:** `documentRepository.commands.updateFilePageStatusByPageId(db, pageId, "running")`.  
@@ -696,7 +698,7 @@ When a document extraction fails or produces wrong questions, check in this orde
    - `Stitching left unresolved entities for the LLM resolver` → how many went to resolver.
    - `LLM resolution pass failed; continuing` → resolver died (non-fatal).
    - `Question context pass failed; keeping stitched questions as-is` → context pass died (non-fatal).
-4. **`extraction_steps` table** — check `fn_version` matches expected (`9` for page steps, `3` for document steps). A prompt/schema change without bumping `OCR_FN_VERSION` means stale cache is reused.
+4. **`extraction_steps` table** — check `fn_version` matches expected (`3` for every v3 step). A prompt/schema change without bumping `V3_FN_VERSION` means stale cache is reused.
 5. **Figure issues:** `figure_unresolved` in `not_ready_reason` means stage 2 found no matching diagram. Check `extractedFigures` count and `mapExtractedFiguresToQuestions` scoping (`figureKey(scopeId, pathKey)`) — a solutions-paper figure must share scope with the question paper.
 6. **No questions saved but document completed:** either zero questions found (legitimate) or `save-questions` threw `QuestionPersistError` (then document should be `failed`, check DB constraints).
 7. **`success: true` with `processedFiles: []`** in processDocument = no files uploaded — not a processing error.

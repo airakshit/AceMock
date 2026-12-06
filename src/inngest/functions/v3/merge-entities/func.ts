@@ -16,6 +16,7 @@ import { mergeOcrResults } from "./merge-ocr-results";
 import type { ResolvedQuestion } from "./types";
 import { MERGE_ENTITIES_STEP_NAMES } from "./steps";
 import { QuestionPersistError, QuestionMergeError } from "./errors";
+import { V3_FN_VERSION } from "../version";
 import {
   ocrPage,
   OcrPageResult,
@@ -61,12 +62,9 @@ export interface MergeDocumentEventData {
 }
 
 /**
- * Document-level step-cache version for this workflow. Bumped whenever the
- * stitcher/resolver/context output changes: a re-run must never reuse a
- * resolver or context verdict computed for a different OCR result. Page-level
- * caches are versioned separately by OCR_FN_VERSION.
+ * The v3 pipeline has one shared function version. See `../version.ts`.
  */
-const MERGE_ENTITIES_FN_VERSION = 8;
+const MERGE_ENTITIES_FN_VERSION = V3_FN_VERSION;
 
 /** Standalone trigger for the merge stage. The normal path is `step.invoke` from `extractDocument`. */
 export const MERGE_ENTITIES_EVENT = "v3/document/merge-entities" as const;

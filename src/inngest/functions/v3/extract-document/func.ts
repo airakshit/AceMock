@@ -15,6 +15,7 @@ import {
   type ExtractDocumentEventData,
 } from "./events";
 import { planFilePages } from "./page-plan";
+import { V3_FN_VERSION } from "../version";
 
 interface UsableFile {
   fileId: string;
@@ -293,6 +294,7 @@ export const extractDocument = inngest.createFunction(
             id: page.id,
             fileId: page.fileId,
             pageNo: page.pageNo,
+            fnVersion: V3_FN_VERSION,
           })),
         );
       }

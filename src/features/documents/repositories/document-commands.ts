@@ -132,6 +132,7 @@ export class DocumentCommands {
           id: page.id,
           fileId: page.fileId,
           pageNo: page.pageNo,
+          ...(page.fnVersion !== undefined && { fnVersion: page.fnVersion }),
         })),
       )
       .returning(filePageProjectionReturning);

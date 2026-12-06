@@ -38,6 +38,7 @@ import {
   extractFiguresFromPage,
   type ExtractedFigure,
 } from "./extract-figures";
+import { V3_FN_VERSION } from "../version";
 
 export interface OcrPageEventData {
   userId: string;
@@ -51,21 +52,11 @@ export interface OcrPageEventData {
 
 export const TOTAL_RETRIES = 2;
 export const PAGE_OCR_EVENT = "v3/page/ocr";
-// Bumped whenever the extraction schema/prompts change: cached stage outputs
-// from an older version must never be reused.
-// v8: page boundary contract is `top.cutoff` / `top.firstLabelPath` /
-//     `bottom.lastLabelPath` / `bottom.lastPieceCutOff` (startState/endState
-//     removed), and the top continuation is the page's first entity.
-// v9: page-boundary contract finalised.
-// v10: PATH rules keep a sub-part marker printed on the serial's own line
-//      ("28. (I) ..." -> ["28","I"]) and forbid inferring an unprinted answer
-//      key. Both change stage-1 output, so older page caches are invalid.
-// v11: stage 1 also emits the edge check (`edgeCheck`), which replaced the
-//      separate page-hints function and is carried on the result as `hints`.
-// v12: boundary contract — unlabelled page-top content moved OUT of `entities`
-//      into the pathless `top.continuation` fragment, and `options` became an
-//      ordered `[{ label, text }]` list (labels not required, page-split).
-export const OCR_FN_VERSION = 14;
+/**
+ * The v3 pipeline has one shared function version, so `extraction_steps` and
+ * `file_pages` only ever show `3` for this pipeline. See `../version.ts`.
+ */
+export const OCR_FN_VERSION = V3_FN_VERSION;
 
 export const ocrPage = inngest.createFunction(
   {
