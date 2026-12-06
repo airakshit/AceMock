@@ -19,7 +19,7 @@ export const PREPROCESS_PAGE_EVENT = "v3/page/preprocess" as const;
  * classification, encoder settings). Cached `preprocess-page` extraction steps
  * from an older version are ignored and the page is re-prepared.
  */
-export const PREPROCESS_FN_VERSION = 2;
+export const PREPROCESS_FN_VERSION = 3;
 
 /**
  * Prepares and saves exactly ONE page.

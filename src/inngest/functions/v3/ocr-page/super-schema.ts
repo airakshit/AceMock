@@ -12,6 +12,7 @@
  */
 import { z } from "zod";
 import {
+  CONTINUATION_KINDS,
   PAGE_KINDS,
   PAGE_LAYOUTS,
   entityIssueSchema,
@@ -149,9 +150,17 @@ export const superEntitySchema = z.object({
  * are keyed under a synthetic slot ("@start" / "@end") and re-bound to the
  * paired item's path during stitching.
  */
-export const superFragmentSchema = superEntitySchema.omit({ path: true });
+export const superFragmentSchema = superEntitySchema
+  .omit({ path: true })
+  /**
+   * What the page break cut (see CONTINUATION_KINDS). Carried so the stitcher
+   * can tell the remainder of one option's text from a further whole option,
+   * and so the chosen binding evidence is recorded on the page.
+   */
+  .extend({ continues: z.enum(CONTINUATION_KINDS).optional() });
 
 export type SuperFragment = z.infer<typeof superFragmentSchema>;
+export type SuperContinuationKind = NonNullable<SuperFragment["continues"]>;
 
 /**
  * PAGE-TOP boundary. `cutoff` says the page opens mid-content. A labelled

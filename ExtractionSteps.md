@@ -189,7 +189,7 @@ Not an Inngest step itself; called by `inspectFile` (step 3 above) and `prepareP
 - **PDF:** page size in points → render at **300 DPI** capped at **12 MP** → flatten onto white → classify `digital` vs `scanned` by near-white share.
   - `digital` → grayscale only (keep colour only when it carries meaning); no sharpen/contrast changes.
   - `scanned` → photo cleanup.
-- **Image:** sniff/decode (HEIC via `heic-decode`), EXIF rotate, sRGB, flatten white, long edge to **3000 px** without enlarging, then cleanup. Warnings: `low_resolution` (<1200 px) and `blurry` (Laplacian variance <100).
+- **Image:** sniff/decode (HEIC via `heic-decode`), rotate by an explicit EXIF Orientation tag when present, otherwise by the PP-LCNet_x1_0_doc_ori model, sRGB, flatten white, long edge to **3000 px** without enlarging, then cleanup. Warnings: `low_resolution` (<1200 px) and `blurry` (Laplacian variance <100).
 - **Cleanup (scans/photos only):** grayscale unless colour matters → illumination flatten (two sharp pipelines) → `normalise({ lower: 1, upper: 99 })` → `sharpen({ sigma: 0.8 })`.
 - **One PNG encode at the end.** Never trim, never WebP/JPEG, never extract the PDF text layer, never create display/thumbnail copies.
 - `PIPELINE_VERSION = "v2"`. PDFium documents are destroyed in a `finally`; a failed PDFium init is not cached forever.
@@ -614,7 +614,7 @@ Single source of truth for `is_ready` / `not_ready_reason`.
 - `mapExtractedFiguresToQuestions(...)` — two-pass matching (see Phase I), consume-each-figure-once, option diagrams keyed by letter, question/solution joined with commas.
 
 ### 5.9 Super schema — `src/inngest/functions/v3/ocr-page/super-schema.ts`
-Merged two-stage output. Entities: `path`, `passage`, `question` (text/figures/marks/subject/answerValue), `solution`, `options` (A-D each text+figure), `answerKey`, `issues` (missing_figure/incomplete_text), `figureDescription`, `figureNotFound`. Boundary: `top {cutoff, firstLabelPath, continuation}`, `bottom {lastLabelPath, lastPieceCutOff}`. `top.continuation` is the pathless fragment holding unlabelled page-top content (it is NOT an entity); the bottom edge carries flags only. Boxes normalized 0-1 fractions.
+Merged two-stage output. Entities: `path`, `passage`, `question` (text/figures/marks/subject/answerValue), `solution`, `options` (A-D each text+figure), `answerKey`, `issues` (missing_figure/incomplete_text), `figureDescription`, `figureNotFound`. Boundary: `top {cutoff, firstLabelPath, continuation}`, `bottom {lastLabelPath, lastPieceCutOff}`. `top.continuation` is the pathless fragment holding unlabelled page-top content (it is NOT an entity); the bottom edge carries flags only. Boxes normalized 0-1 fractions. `top.continuation.continues` names WHAT the break cut (`question-text` | `solution-text` | `option-text` | `more-options` | `answer-row` | `passage`); it is fragment-only and is stripped from entities.
 
 ### 5.10 Stage schemas — `src/inngest/functions/v3/ocr-page/partial-schemas.ts`
 - `pageMeta` is the FIRST field stage 1 fills (`layout` single/two/multi-column/table/mixed, `columnCount` 1-4, `readingOrder` regions in read order). It is required in the JSON schema, tolerated (defaults to single-column) by Zod, and carried through the merge into the page result.

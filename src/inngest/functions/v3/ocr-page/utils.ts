@@ -1119,6 +1119,10 @@ export function mergeStage1AndStage2(
       stage2Continuation,
     );
     const merged = {
+      // The cut mode travels with the content: the stitcher uses it to place a
+      // single unlabelled option as the tail of the previous one instead of
+      // inventing a new slot.
+      continues: continuation.continues,
       passage: continuation.passage,
       question: mergeContent(
         continuation.question,

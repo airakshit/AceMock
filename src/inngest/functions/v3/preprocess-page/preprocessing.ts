@@ -10,8 +10,9 @@
 import sharp from "sharp";
 import { PDFiumLibrary } from "@hyzyla/pdfium";
 import { fileTypeFromBuffer } from "file-type";
+import { detectOrientation } from "@/lib/page-orientation";
 
-export const PIPELINE_VERSION = "v2";
+export const PIPELINE_VERSION = "v4";
 
 const MAX_INPUT_PIXELS = 100_000_000; // decompression-bomb guard
 export const MAX_PDF_PAGES = 100;
@@ -230,19 +231,24 @@ async function renderRaw(
 /* ------------------------------------------------------------------ */
 
 async function prepareImage(input: Buffer, mime: string): Promise<OcrPage> {
+  // Detect document orientation on the ORIGINAL input buffer before decoding,
+  // because decoding to raw pixels strips EXIF metadata. The PP-LCNet model
+  // reads actual text orientation from pixels; EXIF is the secondary fallback.
+  const orientation = await detectOrientation(input);
+
   const img = await decodeImage(input, mime);
 
+  // Apply the detected rotation (if any) before colourspace/flatten/resize.
+  const rotated = orientation.angle !== 0 ? img.rotate(orientation.angle) : img;
+
   const raw = await toRaw(
-    img
-      .toColourspace("srgb")
-      .flatten({ background: "#ffffff" })
-      .resize({
-        width: OCR_LONG_EDGE,
-        height: OCR_LONG_EDGE,
-        fit: "inside",
-        withoutEnlargement: true,
-        kernel: sharp.kernel.lanczos3,
-      }),
+    rotated.toColourspace("srgb").flatten({ background: "#ffffff" }).resize({
+      width: OCR_LONG_EDGE,
+      height: OCR_LONG_EDGE,
+      fit: "inside",
+      withoutEnlargement: true,
+      kernel: sharp.kernel.lanczos3,
+    }),
   );
 
   const warnings: PageWarning[] = [];
@@ -266,10 +272,7 @@ async function prepareImage(input: Buffer, mime: string): Promise<OcrPage> {
   };
 }
 
-async function decodeImage(
-  buf: Buffer,
-  mime: string,
-): Promise<SharpInstance> {
+async function decodeImage(buf: Buffer, mime: string): Promise<SharpInstance> {
   if (mime === "image/heic" || mime === "image/heif") {
     const { default: decode } = await import("heic-decode");
     const { width, height, data } = await decode({ buffer: buf });
@@ -283,7 +286,7 @@ async function decodeImage(
   return sharp(buf, {
     limitInputPixels: MAX_INPUT_PIXELS,
     failOn: "error",
-    autoOrient: true, // apply EXIF Orientation tag at decode time
+    // EXIF orientation is applied explicitly via .rotate() in prepareImage.
   });
 }
 
@@ -295,9 +298,7 @@ async function cleanScan(r: Raw, keepColour: boolean): Promise<Raw> {
   const base = keepColour ? r : await toRaw(rawSharp(r).grayscale());
   const flat = await flattenIllumination(base);
   return toRaw(
-    rawSharp(flat)
-      .normalise({ lower: 1, upper: 99 })
-      .sharpen({ sigma: 0.8 }),
+    rawSharp(flat).normalise({ lower: 1, upper: 99 }).sharpen({ sigma: 0.8 }),
   );
 }
 
@@ -328,8 +329,7 @@ async function flattenIllumination(r: Raw): Promise<Raw> {
 
   const out = Buffer.alloc(r.data.length);
   const c = r.channels;
-  const alphaIndex =
-    r.channels === 4 ? 3 : r.channels === 2 ? 1 : -1;
+  const alphaIndex = r.channels === 4 ? 3 : r.channels === 2 ? 1 : -1;
 
   for (let i = 0; i < r.data.length; i++) {
     // Alpha is opacity, not colour: never divide it by the background.
@@ -430,9 +430,7 @@ async function toRaw(s: SharpInstance): Promise<Raw> {
 }
 
 /** The only encode in the pipeline. PNG is deterministic for a given input. */
-async function encodePng(
-  r: Raw,
-): Promise<{
+async function encodePng(r: Raw): Promise<{
   buffer: Buffer;
   width: number;
   height: number;

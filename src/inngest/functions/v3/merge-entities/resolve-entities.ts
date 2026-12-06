@@ -50,7 +50,9 @@ import {
 } from "../ocr-page/path-utils";
 import type {
   EntityIssue,
+  SuperContinuationKind,
   SuperEntity,
+  SuperFragment,
   StructuredPageParseResult,
 } from "../ocr-page/super-schema";
 import {
@@ -169,6 +171,14 @@ interface ContentBlock {
   pathContested: boolean;
   /** Continuation of the previously open item (same cluster guaranteed). */
   isContinuation: boolean;
+  /**
+   * What the page break cut, for page-top fragments only. `option-text` means
+   * the fragment is the tail of ONE already-printed option's sentence (never a
+   * new slot); every other value follows content-derived placement.
+   */
+  continuationKind?: SuperContinuationKind;
+  /** Binding suspicion recorded on the item the fragment was merged into. */
+  continuationIssue?: string;
   sectionLabel: string;
   sectionEachMarks?: number;
   entity: SuperEntity;
@@ -479,6 +489,13 @@ export function resolveEntities(input: BuildInput): StitchResult {
   let numberingContext: string[] = [];
   /** The item the last processed page left open (its endState), if any. */
   let openItem: { clusterId: string; path: string[] } | null = null;
+  /**
+   * Did the PREVIOUS page (same file) report that it stopped mid-content?
+   * A page-top continuation claims to continue that page, so a `false` here
+   * contradicts the claim: the fragment is then bound only when its content
+   * cannot belong to a new question, and the item is flagged for review.
+   */
+  let previousPageBottomCut = false;
   let seq = 0;
   /** Per-page scratch: cluster id / path of the last content block. */
   let lastBlockClusterId: string | null = null;
@@ -552,6 +569,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
         pendingSection = null;
         numberingContext = [];
         openItem = null;
+        previousPageBottomCut = false;
         domain.seq = 0;
         domain.maxTopValue = null;
       }
@@ -622,6 +640,8 @@ export function resolveEntities(input: BuildInput): StitchResult {
       contestedInheritance: boolean,
       isContinuation: boolean,
       clusterIdOverride?: string,
+      continuationKind?: SuperContinuationKind,
+      continuationIssue?: string,
     ) => {
       // Close the active section once the walk advances past its end path
       // (same label kind, greater value) â€” later questions no longer inherit
@@ -675,6 +695,8 @@ export function resolveEntities(input: BuildInput): StitchResult {
         derivedPath: derived,
         pathContested: contestedInheritance,
         isContinuation,
+        continuationKind,
+        continuationIssue,
         sectionLabel,
         sectionEachMarks: activeSection?.eachMarks,
         entity,
@@ -719,6 +741,12 @@ export function resolveEntities(input: BuildInput): StitchResult {
     const startFragment = startState.obj;
     if (startFragment) {
       const fragmentEntity = startFragment as SuperEntity;
+      // What the break cut (stage 1's own statement), and whether the previous
+      // page agreed that it was cut at all.
+      const continuationKind = (fragmentEntity as SuperFragment).continues;
+      const cutBefore = previousPageBottomCut;
+      /** The fragment starts this item's stem — it can add a stem nobody cut. */
+      const addsStem = Boolean(fragmentEntity.question?.text?.trim());
       if (fragmentEntity.passage) {
         // Passage continuation across a page break: the fragment channel is
         // the only sanctioned way a passage continues, so append to the most
@@ -746,7 +774,20 @@ export function resolveEntities(input: BuildInput): StitchResult {
         // re-printed at the top), so the open item is the only anchor.
         if (!openRecord) {
           pushUnresolvedRawEntity(fragmentEntity, page, ["unlabeled-fragment"]);
+        } else if (!cutBefore && addsStem) {
+          // Nothing was cut on the previous page, yet this fragment starts a
+          // QUESTION STEM: it cannot be the remainder of a complete question.
+          // It is a new question whose label was lost, so gluing it onto the
+          // previous item would invent a question AND corrupt a real one.
+          // The resolver gets it with the surrounding context instead.
+          pushUnresolvedRawEntity(fragmentEntity, page, [
+            "continuation-without-cut",
+          ]);
         } else {
+          // Content that cannot open a new question (solution text, an option
+          // tail, options, an answer key) still belongs to the open item; when
+          // the previous page disagreed about the cut, the join is flagged so
+          // a human sees it instead of trusting it silently.
           collectContent(
             fragmentEntity,
             openRecord.path,
@@ -754,6 +795,10 @@ export function resolveEntities(input: BuildInput): StitchResult {
             false,
             true,
             openRecord.clusterId,
+            continuationKind,
+            cutBefore
+              ? undefined
+              : `continuation-without-cut:page ${page.pageNo}`,
           );
           // Pathless fragment: its crops sit under the "@start" slot.
           figureRebinds.push({
@@ -856,6 +901,11 @@ export function resolveEntities(input: BuildInput): StitchResult {
     } else {
       openItem = null;
     }
+
+    // Evidence for the NEXT page's continuation binding. Read from the past
+    // page's own boundary (not from `openItem`, which also falls back to the
+    // printed last label when no content block was seen).
+    previousPageBottomCut = parsed.boundary.bottom.lastPieceCutOff === true;
   }
 
   if (pendingSection) {
@@ -907,10 +957,12 @@ export function resolveEntities(input: BuildInput): StitchResult {
       // Inheriting printed ancestors from the open chain is the contract's
       // designed stitch, so it is recorded as provenance. Only an inheritance
       // that two open anchors reconstruct DIFFERENTLY is an ambiguity.
-      ambiguous:
-        block.derivedPath && block.pathContested
+      ambiguous: [
+        ...(block.derivedPath && block.pathContested
           ? [`path-inherited:ancestors from page ${block.pageNo}`]
-          : [],
+          : []),
+        ...(block.continuationIssue ? [block.continuationIssue] : []),
+      ],
       folds: block.derivedPath
         ? [`path-inherited:ancestors from page ${block.pageNo}`]
         : [],
@@ -953,7 +1005,45 @@ export function resolveEntities(input: BuildInput): StitchResult {
       const taken = new Set<OptionKey>(
         OPTION_KEYS.filter((key) => item.options[key] !== undefined),
       );
+      const lastOccupied = (): OptionKey | undefined =>
+        [...OPTION_KEYS].reverse().find((key) => item.options[key] !== undefined);
+      const appendText = (key: OptionKey, text: string | undefined): void => {
+        if (!text) return;
+        const existing = item.options[key];
+        item.options[key] = {
+          text: existing?.text ? `${existing.text} ${text}`.trim() : text,
+        };
+      };
+
+      // The page broke INSIDE one option's sentence: the fragment is the tail
+      // of the option printed last on the previous page, never a new slot.
+      // Adding it as a slot would overwrite a printed option or invent one.
+      if (block.isContinuation && block.continuationKind === "option-text") {
+        const tailKey = lastOccupied();
+        if (tailKey) {
+          appendText(
+            tailKey,
+            OPTION_KEYS.map((key) => entity.options?.[key]?.text)
+              .filter(Boolean)
+              .join(" "),
+          );
+          const tailFigure = OPTION_KEYS.map(
+            (key) => entity.options?.[key]?.figure,
+          ).find(Boolean);
+          if (tailFigure && !item.optionFigures[tailKey]) {
+            item.optionFigures[tailKey] = tailFigure;
+          }
+          item.hasOptions = true;
+        }
+      }
+
+      const skipTailOnly =
+        block.isContinuation &&
+        block.continuationKind === "option-text" &&
+        lastOccupied() !== undefined;
+
       for (const optionKey of OPTION_KEYS) {
+        if (skipTailOnly) break;
         const option = entity.options[optionKey];
         if (!option) continue;
         let targetKey: OptionKey = optionKey;
@@ -961,8 +1051,29 @@ export function resolveEntities(input: BuildInput): StitchResult {
           const free = OPTION_KEYS.find(
             (key) => !taken.has(key) && entity.options?.[key] === undefined,
           );
-          if (!free) continue;
+          if (!free) {
+            // All four slots are printed and this block still carries option
+            // text. A fifth option does not exist, so the text can only be the
+            // tail of the last one — appending it keeps the words that would
+            // otherwise be silently dropped.
+            const fallbackKey = lastOccupied();
+            if (fallbackKey) {
+              appendText(fallbackKey, option.text);
+              warnings.push(
+                `Page ${block.pageNo}: continuation option text overflowed four slots; appended to option ${fallbackKey}.`,
+              );
+            }
+            taken.add(fallbackKey ?? optionKey);
+            continue;
+          }
           targetKey = free;
+          // A continuation that re-prints an already-taken marker is the
+          // signature of a DIFFERENT question glued to this one, not of a
+          // further option. The content is kept, but the join is reviewable.
+          if (item.options[optionKey] !== undefined) {
+            const issue = `continuation-option-collision:${optionKey} from page ${block.pageNo}`;
+            if (!item.ambiguous.includes(issue)) item.ambiguous.push(issue);
+          }
         }
         taken.add(targetKey);
         const existing = item.options[targetKey];
@@ -979,6 +1090,12 @@ export function resolveEntities(input: BuildInput): StitchResult {
         }
       }
       item.hasOptions = true;
+    }
+    if (
+      block.continuationIssue &&
+      !item.ambiguous.includes(block.continuationIssue)
+    ) {
+      item.ambiguous.push(block.continuationIssue);
     }
     if (entity.answerKey !== undefined && item.answerKey === undefined) {
       item.answerKey = entity.answerKey;

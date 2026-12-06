@@ -132,10 +132,11 @@ What `preparePage` does:
     no sharpen, no contrast/lighting changes.
   - `scanned` → the photo cleanup below.
 - **Image (JPEG/PNG/WebP/TIFF/AVIF/HEIC):** sniff/decode (HEIC via
-  `heic-decode`), EXIF rotate, convert to sRGB, flatten onto white, resize long
-  edge to 3000 px without enlarging, then cleanup. Warnings:
-  `low_resolution` (< 1200 px long edge) and `blurry` (Laplacian variance
-  < 100).
+  `heic-decode`), rotate using an explicit EXIF Orientation tag when present,
+  otherwise the PP-LCNet_x1_0_doc_ori model (`src/lib/orientation/`), convert to
+  sRGB, flatten onto white, resize long edge to 3000 px without enlarging, then
+  cleanup. Warnings: `low_resolution` (< 1200 px long edge) and `blurry`
+  (Laplacian variance < 100).
 - **Cleanup (scans/photos only):** grayscale unless colour matters, flatten
   illumination (two separate sharp pipelines: shrink → median → blur → enlarge,
   then divide), `normalise({ lower: 1, upper: 99 })`, `sharpen({ sigma: 0.8 })`.
@@ -223,6 +224,14 @@ time**.
   `top.continuation` — the entity shape MINUS `path` — and must never appear in
   `entities`; a labelled continuation is an ordinary entity. The bottom edge
   carries no content of its own.
+- `top.continuation.continues` says WHAT the break cut (`question-text`,
+  `solution-text`, `option-text`, `more-options`, `answer-row`, `passage`) and
+  never appears on an entity. It is binding evidence, not decoration: with
+  `option-text` the stitcher appends to the last printed option instead of
+  opening a slot; a stem fragment whose previous page did NOT report a cut goes
+  to the resolver instead of being glued onto a completed question; other
+  content binds but is flagged `continuation-without-cut`. Option text that no
+  free slot can hold is appended to the last option, never dropped.
 - Stage-1 `options` is an ordered `[{ label, text }]` list: any subset, labels
   optional, page-split allowed (the tail arrives in the next page's
   `top.continuation.options`). It is normalized to the A–D slots once, by

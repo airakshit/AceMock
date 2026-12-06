@@ -355,14 +355,78 @@ const issuesSchema = z
   .transform((value) => Array.from(new Set(value ?? [])));
 
 /**
+ * WHAT the page-top fragment PHYSICALLY continues.
+ *
+ * This is NOT a content kind — the content fields already say what was
+ * transcribed. It answers the one question the content cannot: did the page
+ * break inside a single element's sentence, or between whole elements?
+ *
+ * The stitcher needs that distinction because the two look identical after
+ * option normalisation: an unlabelled option on the next page may be the
+ * REMAINDER of the previous option's text (`option-text`) or a NEW option of
+ * the same question (`more-options`). Guessing wrong either overwrites a
+ * printed option or loses the tail of one.
+ */
+export const CONTINUATION_KINDS = [
+  "question-text",
+  "solution-text",
+  "option-text",
+  "more-options",
+  "answer-row",
+  "passage",
+] as const;
+
+export type ContinuationKind = (typeof CONTINUATION_KINDS)[number];
+
+/** Common non-canonical spellings a model produces for a continuation. */
+const CONTINUATION_KIND_ALIASES: Record<string, ContinuationKind> = {
+  question: "question-text",
+  "question text": "question-text",
+  stem: "question-text",
+  "question stem": "question-text",
+  solution: "solution-text",
+  "solution text": "solution-text",
+  working: "solution-text",
+  option: "option-text",
+  "option text": "option-text",
+  "option tail": "option-text",
+  options: "more-options",
+  "more options": "more-options",
+  "next options": "more-options",
+  answer: "answer-row",
+  "answer row": "answer-row",
+  "answer key": "answer-row",
+  table: "answer-row",
+};
+
+/**
+ * Tolerant by design: garbage/absent collapses to undefined and the stitcher
+ * falls back to content-derived placement, so a non-compliant page is still
+ * parsed instead of failing.
+ */
+export const continuationKindSchema = z.preprocess((value) => {
+  if (typeof value !== "string") return undefined;
+  const spaced = value.trim().toLowerCase().replace(/[_-]+/g, " ");
+  const dashed = spaced.replace(/\s+/g, "-");
+  if ((CONTINUATION_KINDS as readonly string[]).includes(dashed)) {
+    return dashed;
+  }
+  return CONTINUATION_KIND_ALIASES[spaced];
+}, z.enum(CONTINUATION_KINDS).optional());
+
+/**
  * One page-boundary FRAGMENT: exactly the entity shape minus `path`.
  *
- * The fragment's TYPE is declared by which content field(s) are populated
- * (question / solution / options / answerKey / passage) — there is no
- * separate `kind` flag, so a kind/fields mismatch is impossible. Content
- * printed at a page edge (a cut entity) lives here, never in `entities`.
- * Stage 1 records content and any content issues it can see (`issues`); it
- * makes NO figure verdict — stage 2 decides figures from the page image.
+ * The fragment's CONTENT TYPE is declared by which content field(s) are
+ * populated (question / solution / options / answerKey / passage) — there is no
+ * separate content-kind flag, so a kind/fields mismatch is impossible.
+ * `continues` is not a content kind: it declares what the page break cut, which
+ * is what lets the stitcher bind the fragment instead of guessing.
+ *
+ * Content printed at a page edge (a cut entity) lives here, never in
+ * `entities`. Stage 1 records content and any content issues it can see
+ * (`issues`); it makes NO figure verdict — stage 2 decides figures from the
+ * page image.
  */
 export const fragmentSchema = z.object({
   passage: passageSchema.optional(),
@@ -370,6 +434,8 @@ export const fragmentSchema = z.object({
   solution: solutionSchema.optional(),
   options: optionsSchema.optional(),
   answerKey: answerKeySchema,
+  /** What the page break cut. Only the page-top continuation carries it. */
+  continues: continuationKindSchema,
   /** Content issues observed while transcribing this entity. */
   issues: issuesSchema,
 });
@@ -381,9 +447,14 @@ export const fragmentSchema = z.object({
  * of `pageSchema` / in `normalizePartialPage`, because a page that happens
  * to print only unextractable markers must not fail extraction.
  */
-export const entitySchema = fragmentSchema.extend({
-  path: pathSchema,
-});
+export const entitySchema = fragmentSchema
+  .extend({
+    path: pathSchema,
+  })
+  // `continues` describes a CUT, so it belongs to the page-top continuation
+  // only: a labelled entity starts content instead of continuing it. Dropping
+  // it here keeps one meaning per field.
+  .omit({ continues: true });
 
 const pageSectionsSchema = z.object({
   label: z.string(),
@@ -755,6 +826,7 @@ export type PartialEntity = z.infer<typeof entitySchema>;
 export type PartialPageSection = z.infer<typeof pageSectionsSchema>;
 export type PartialPageEdgeCheck = z.infer<typeof pageEdgeCheckSchema>;
 export type PartialPageMeta = z.infer<typeof pageMetaSchema>;
+export type { ContinuationKind as PartialContinuationKind };
 export type PartialPageParseResult = z.infer<typeof pageSchema>;
 
 export type Stage2BoundingBox = z.infer<typeof stage2BoundingBoxSchema>;
@@ -1020,11 +1092,19 @@ const partialOCRRawJsonSchema = {
         },
         continuation: {
           type: ["object", "null"],
-          properties: { ...fragmentJsonSchema.properties },
-          required: [...fragmentJsonSchema.required],
+          properties: {
+            continues: {
+              type: "string",
+              enum: [...CONTINUATION_KINDS],
+              description:
+                'WHAT the page break cut — the one thing the content cannot say by itself. "question-text": the remainder of a question stem sentence. "solution-text": the remainder of a solution body. "option-text": the remainder of ONE option\'s text whose marker was printed on the previous page (a single, often unlabelled option that starts mid-sentence). "more-options": further WHOLE options of the same question (each entry is a complete option, printed markers or not). "answer-row": an answer-key row/table split by the break. "passage": the remainder of a reading passage. Judge it from the visible text: a fragment that starts mid-sentence continues that element; a fragment that starts a new element continues the series.',
+            },
+            ...fragmentJsonSchema.properties,
+          },
+          required: ["continues", ...fragmentJsonSchema.required],
           additionalProperties: false,
           description:
-            'Content at the page TOP that continues an entity from the previous page AND re-prints NO label: the same shape as one entity without "path". Transcribe everything visible there — question stem, solution body, the tail of an option list (labels included when printed), answer row, or passage — exactly as printed. It is NOT an entity: never repeat it in "entities", and never put it here when the printer DID repeat the label (then it is an ordinary entity under that path).',
+            'Content at the page TOP that continues an entity from the previous page AND re-prints NO label: the same shape as one entity without "path", plus "continues". Transcribe everything visible there — question stem, solution body, the tail of an option list (labels included when printed), answer row, or passage — exactly as printed. It is NOT an entity: never repeat it in "entities", and never put it here when the printer DID repeat the label (then it is an ordinary entity under that path).',
         },
       },
       required: ["cutoff", "firstLabelPath", "continuation"],
