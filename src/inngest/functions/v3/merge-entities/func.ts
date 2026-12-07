@@ -591,6 +591,19 @@ export const mergeEntities = inngest.createFunction(
             warnings: result.warnings,
           });
         }
+        if (result.pairing) {
+          log.info("Paper pairing resolved.", {
+            documentId,
+            pairings: result.pairing.pairings.map((pairing) => ({
+              solutionFileId: pairing.solutionFileId,
+              questionFileId: pairing.questionFileId,
+              reason: pairing.reason,
+            })),
+            refused: result.pairing.refused,
+            solutionFiles: result.pairing.solutionFileIds.length,
+            questionFiles: result.pairing.questionFileIds.length,
+          });
+        }
         if (result.unresolved.length > 0) {
           log.info("Stitching left unresolved entities for the LLM resolver.", {
             unresolved: result.unresolved.length,
@@ -606,6 +619,10 @@ export const mergeEntities = inngest.createFunction(
               questionsCount: result.questions.length,
               unresolvedCount: result.unresolved.length,
               warnings: result.warnings,
+              // Paper pairing is the decision that decides WHICH questions a
+              // solutions file annotates. Persist it (with refusals) so a
+              // mis-attached batch can be diagnosed from the step row alone.
+              pairing: result.pairing ?? null,
             },
           });
         } catch (err) {

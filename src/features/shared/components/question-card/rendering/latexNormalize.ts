@@ -56,7 +56,9 @@ export const BRACE_MATH_COMMANDS = [
   "overset",
   "underset",
   "text",
-  "ce",
+  // NOTE: "ce" is deliberately absent. Chemistry is wrapped by wrapCeChains()
+  // below (nesting-aware); leaving it here made wrapBareLatexCommands() wrap
+  // the \ce{...} a SECOND time, turning "$...$" into "$$...$$".
   "tfrac",
   "cfrac",
   "frac",
@@ -87,9 +89,11 @@ export const BRACE_MATH_COMMANDS = [
 const BRACE_MATH_COMMAND_SOURCE = BRACE_MATH_COMMANDS.join("|");
 
 /** Macros that legitimately start with "\n" and must survive the literal
- * "\n" -> newline conversion untouched (\neq, \nabla, ...). */
+ * "\n" -> newline conversion untouched (\neq, \nabla, ...). No leading "|":
+ * an empty alternative plus \b would match \n before ANY non-word character
+ * (e.g. the "\n" in "text\n$$...$$") and wrongly protect it. */
 const LATEX_N_MACRO_EXCEPTIONS =
-  "|eq|e|abla|atural|eg|i|otin|ot|u|exists|rightarrow|leftarrow|Rightarrow|Leftarrow|mid|parallel|subset|subseteq|supset|supseteq|cong|sim";
+  "eq|e|abla|atural|eg|i|otin|ot|u|exists|rightarrow|leftarrow|Rightarrow|Leftarrow|mid|parallel|subset|subseteq|supset|supseteq|cong|sim";
 
 /**
  * Brace-matching helper: given str[openIdx] === '{', returns the index of
@@ -260,11 +264,15 @@ export function fixMissingOpeningDisplayDelims(text: string): string {
  */
 export function repairMismatchedDisplayDelimLengths(text: string): string {
   let out = text.replace(
-    /\$\$([^$\n]*\\[^$\n]*)\$(?!\$)/g,
+    // The `(?!\s*\\\\)` guard: a `$$` immediately followed by a backslash run
+    // is a CLOSED display block followed by a prose line break, not a display
+    // block that lost a closing `$`:
+    //   "...dx$$\\Put $y = ...$"  must NOT become "...dx$$\\Put $$y = ...$"
+    /\$\$(?![ \t]*\\\\)([^$\n]*\\[^$\n]*)\$(?!\$)/g,
     (_, inner) => `$$${inner}$$`,
   );
   out = out.replace(
-    /(^|[^$])\$([^$\n]*\\[^$\n]*)\$\$/g,
+    /(^|[^$])\$(?![ \t]*\\\\)([^$\n]*\\[^$\n]*)\$\$/g,
     (_, before, inner) => `${before}$$${inner}$$`,
   );
   return out;
@@ -289,7 +297,11 @@ export function cleanDisplayMathBlocks(
 }
 
 /**
- * Gives recognized matrix environments display-math delimiters.
+ * Places recognized matrix environments in a math span KaTeX can parse,
+ * while preserving the delimiter style the source already used: a matrix
+ * written inline (`$...$`) stays inline, one written as display math
+ * (`$$...$$`) stays display. Only a matrix with no surrounding delimiters
+ * at all defaults to display math.
  *
  * This intentionally does not rewrite matrix cells, row breaks, or column
  * separators: those are content, and guessing at their intended structure
@@ -412,58 +424,59 @@ export function normalizeMatrixMath(
       normalized.slice(leftRun.end, matrixStart).trim() === "" &&
       normalized.slice(matrixEnd, rightRun.start).trim() === "";
 
-    // Leave a matrix inside an existing display-math block unchanged.
-    if (
-      leftRun &&
-      rightRun &&
-      leftOpensMath &&
-      rightClosesMath &&
-      leftRun.end - leftRun.start >= 2 &&
-      rightRun.end - rightRun.start >= 2
-    ) {
+    // Original delimiter widths: 1 = inline `$...$`, 2 = display `$$...$$`.
+    const leftWidth = leftRun ? leftRun.end - leftRun.start : 0;
+    const rightWidth = rightRun ? rightRun.end - rightRun.start : 0;
+
+    // A matrix already enclosed by a matching delimiter pair keeps that
+    // pair — inline stays `$...$`, display stays `$$...$$`. Matrix content
+    // repairs above have already been applied to `normalized`.
+    if (leftRun && rightRun && leftOpensMath && rightClosesMath) {
       continue;
     }
 
-    // Promote an enclosing inline-math span, or repair mismatched delimiters directly around the matrix.
-    if (
-      leftRun &&
-      rightRun &&
-      ((leftOpensMath && rightClosesMath) || delimitersAreAdjacent)
-    ) {
-      const start = leftRun.start;
-      const end = rightRun.end;
-      normalized =
-        normalized.slice(0, start) +
-        "$$" +
-        normalized.slice(leftRun.end, rightRun.start) +
-        "$$" +
-        normalized.slice(end);
-      continue;
-    }
-
-    // If an opening delimiter exists without a matching close, normalize it and close after the matrix.
-    if (leftRun && leftOpensMath) {
+    // Repair mismatched delimiter lengths (or delimiters sitting right next
+    // to the matrix) while preserving inline/display style: a single dollar
+    // on both sides stays inline, a doubled run on either side was display.
+    if (leftRun && rightRun && delimitersAreAdjacent) {
+      const delimiter = leftWidth >= 2 || rightWidth >= 2 ? "$$" : "$";
       normalized =
         normalized.slice(0, leftRun.start) +
-        "$$" +
-        normalized.slice(leftRun.end, matrixEnd) +
-        "$$" +
-        normalized.slice(matrixEnd);
-      continue;
-    }
-
-    // If a closing delimiter exists without a matching open, add the missing open before the matrix.
-    if (rightRun && rightClosesMath) {
-      normalized =
-        normalized.slice(0, matrixStart) +
-        "$$" +
-        normalized.slice(matrixStart, rightRun.start) +
-        "$$" +
+        delimiter +
+        normalized.slice(leftRun.end, rightRun.start) +
+        delimiter +
         normalized.slice(rightRun.end);
       continue;
     }
 
-    // With no surrounding math delimiters, wrap just the recognized matrix environment.
+    // An opening delimiter without a matching close keeps its own style;
+    // the missing close is added after the matrix.
+    if (leftRun && leftOpensMath) {
+      const delimiter = leftWidth >= 2 ? "$$" : "$";
+      normalized =
+        normalized.slice(0, leftRun.start) +
+        delimiter +
+        normalized.slice(leftRun.end, matrixEnd) +
+        delimiter +
+        normalized.slice(matrixEnd);
+      continue;
+    }
+
+    // A closing delimiter without a matching open keeps its own style; the
+    // missing open is added before the matrix.
+    if (rightRun && rightClosesMath) {
+      const delimiter = rightWidth >= 2 ? "$$" : "$";
+      normalized =
+        normalized.slice(0, matrixStart) +
+        delimiter +
+        normalized.slice(matrixStart, rightRun.start) +
+        delimiter +
+        normalized.slice(rightRun.end);
+      continue;
+    }
+
+    // With no surrounding math delimiters there is no original style to
+    // preserve, so fall back to display math.
     normalized =
       normalized.slice(0, matrixStart) +
       "$$" +
@@ -513,17 +526,119 @@ export function stripStrayDoubleDollar(text: string): string {
 }
 
 /**
+ * Stage: repair prose line breaks that were written with backslashes.
+ *
+ * Mistake this fixes: model/OCR output routinely separates two inline math
+ * spans with a backslash run, meaning "new line":
+ *
+ *   "$a = 3$ \\ $b = 4$"        "$a = 3$ \ $b = 4$"
+ *   "$a = 3$ \\"  <newline>      "$a = 3$ \\"
+ *
+ * Outside math a backslash is NOT a line break. This renderer enables
+ * remark-breaks, so a REAL "\n" becomes a line break, while "\\" is only
+ * Markdown's escaped backslash — it renders as a stray "\" glued into the
+ * sentence (and the line never breaks). Inside math "\\" keeps its genuine
+ * meaning, an alignment row separator, which is why this stage must never
+ * touch math content.
+ *
+ * It therefore runs on PROSE ONLY: protectMathBlocks() has already replaced
+ * every $...$/$$...$$ span with a placeholder, so LaTeX inside math is
+ * invisible here and can never be rewritten.
+ *
+ * What counts as a separator (everything else is left for later stages):
+ *   - a backslash run between two math placeholders, with or without spaces
+ *     ("$a$\\$b$", "$a$ \\ $b$", "$a$\\ $b$");
+ *   - a backslash run followed by horizontal whitespace ("$a$ \\ text");
+ *   - a backslash run at the end of a line or of the text;
+ *   - exactly two backslashes glued to a CAPITALISED word ("...members\\These
+ *     are...", "\\Put $y$"). A doubled backslash before a lowercase name
+ *     ("\\frac", "\\alpha", "\\ce") is far more likely a doubled command, so
+ *     it is left alone; commands after a single backslash are never touched
+ *     (the next character is a letter, not whitespace).
+ *
+ * Deliberately untouched: "\_", "\*", "\$", "\{" (Markdown escapes),
+ * "\ce{...}"/"\textbf{...}" (commands, wrapped later), and "C:\Users\name"
+ * (no space after the slash).
+ */
+export function normalizeProseLineBreaks(text: string): string {
+  return (
+    text
+      // "\\" glued directly between two protected math placeholders
+      // ("$a$\\$b$", no spaces): still a separator.
+      .replace(/(\u0000)\\{1,3}(?=\u0000)/g, "$1\n")
+      // "\\" glued directly before a protected math placeholder.
+      .replace(/[ \t]*\\{1,3}(?=\u0000)/g, "\n")
+      // "\\" glued to a capitalised word: "members\\These are" / "\\Put $y$".
+      .replace(/(^|[^\\])\\{2}(?=[A-Z])/g, "$1\n")
+      // "\\" at the end of a line: drop the slashes, keep the real newline.
+      .replace(/[ \t]*\\{1,3}[ \t]*(?=\n)/g, "")
+      // "\\" at the very end of the text: nothing left to break.
+      .replace(/[ \t]*\\{1,3}[ \t]*$/, "")
+      // "\" / "\\" / "\\\" standing between two tokens: one line break.
+      .replace(/[ \t]*\\{1,3}[ \t]+/g, "\n")
+  );
+}
+
+/**
  * Stage: wrap bare \ce{...} chemistry notation in `$...$` — both a lone
  * \ce{...} and a chained comparison like \ce{A} < \ce{B} < \ce{C} — in a
- * single pass using `*` (zero-or-more), so a chain and a lone formula are
- * both handled with no risk of double-wrapping the inner \ce{} a second
- * time (which a two-pass "chain, then leftover" approach is prone to).
+ * single pass. It closes the brace group with matchBraceGroup(), so valid
+ * mhchem nesting is preserved: \ce{^{76}Ge_{32}} and \ce{Li^{2+}} are ONE
+ * command, not `\ce{^{76}` followed by loose text.
+ *
+ * Mistake this fixes: a naive `\ce\{[^}]+\}` regex stops at the FIRST `}`.
+ * For nested chemistry (isotopes, charges, subscripts inside a group) that
+ * splits the command mid-formula and produces unparseable output.
  */
 export function wrapCeChains(text: string): string {
-  return text.replace(
-    /(\\ce\{[^}]+\}(?:\s*(?:<|>|=|<=|>=|->|<=>)\s*\\ce\{[^}]+\})*)/g,
-    (m) => `$${m}$`,
-  );
+  const ceRe = /\\ce\{/g;
+  // A comparison/arrow joining two \ce{...} blocks belongs to one span.
+  const chainRe = /^\s*(?:<=>|<=|>=|->|<|>|=)\s*/;
+  let out = "";
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = ceRe.exec(text)) !== null) {
+    const start = match.index;
+    if (start < cursor) continue;
+
+    // Ignore a "\ce" that is escaped by an odd backslash run (e.g. "\\ce"),
+    // so a line break before the word "ce" is never treated as a command.
+    let precedingBackslashes = 0;
+    for (let i = start - 1; i >= 0 && text[i] === "\\"; i--) {
+      precedingBackslashes++;
+    }
+    if (precedingBackslashes % 2 === 1) continue;
+
+    // match[0] is `\ce{`; locate its nesting-aware closing brace.
+    const open = start + match[0].length - 1;
+    const close = matchBraceGroup(text, open);
+    if (close === -1) continue;
+    let end = close + 1;
+
+    // Extend across a comparison/arrow chain to a following \ce{...}.
+    let extended = true;
+    while (extended) {
+      extended = false;
+      const glue = chainRe.exec(text.slice(end));
+      if (!glue) break;
+      const after = end + glue[0].length;
+      const next = /^\\ce\{/.exec(text.slice(after));
+      if (!next) break;
+      const nextOpen = after + next[0].length - 1;
+      const nextClose = matchBraceGroup(text, nextOpen);
+      if (nextClose === -1) break;
+      end = nextClose + 1;
+      extended = true;
+    }
+
+    out += text.slice(cursor, start) + `$${text.slice(start, end)}$`;
+    cursor = end;
+    ceRe.lastIndex = end;
+  }
+
+  out += text.slice(cursor);
+  return out;
 }
 
 /** Stage: wrap bare arrow macros in plain text, e.g. "acidity \uparrow s"
@@ -658,6 +773,14 @@ export function wrapBareLatexCommands(text: string): string {
       }
     }
 
+    // Do not wrap a bare command whose argument already contains protected
+    // math (a `$...$` span from an earlier stage still held as a placeholder).
+    // Wrapping it would nest math delimiters and make the span unparseable,
+    // e.g. \underline{Atomic weight $= E \times 2$}.
+    if (text.slice(start, end).includes("\u0000")) {
+      continue;
+    }
+
     out += text.slice(cursor, start) + `$${text.slice(start, end)}$`;
     cursor = end;
     commandRe.lastIndex = end;
@@ -760,6 +883,7 @@ export function normalizeMathAndChemistry(
 
     ["protectMathBlocks", (t) => protectMathBlocks(t, ctx, opts)],
     ["stripStrayDoubleDollar", stripStrayDoubleDollar],
+    ["normalizeProseLineBreaks", normalizeProseLineBreaks],
     ["wrapCeChains", wrapCeChains],
     ["wrapBareArrows", wrapBareArrows],
     ["wrapBareNeq", wrapBareNeq],

@@ -8,6 +8,20 @@ import type {
   EntityIssue,
   SuperEntity,
 } from "../ocr-page/super-schema";
+import type { FilePairing, RefusedPairing } from "../stitch/pairing";
+
+/**
+ * How the question-paper ↔ solutions-paper pairing decided, kept for
+ * diagnostics: which files were joined and on what evidence, and which
+ * solutions files were left unpaired because no evidence could separate two
+ * candidate papers. Persisted with the merge step.
+ */
+export interface PairingDiagnostics {
+  pairings: FilePairing[];
+  refused: RefusedPairing[];
+  solutionFileIds: string[];
+  questionFileIds: string[];
+}
 
 /**
  * A resolved question entity ready for database persistence after merging
@@ -143,6 +157,8 @@ export interface StitchResult {
   unresolved: UnresolvedEntity[];
   /** Non-fatal diagnostics from stitching (logged, not thrown). */
   warnings: string[];
+  /** Paper-pairing decisions (empty when the document has a single file). */
+  pairing?: PairingDiagnostics;
   /**
    * fileId → figure scope for files that share one printed paper (a solutions
    * paper and the question paper it annotates). Plain object so it survives

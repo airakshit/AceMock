@@ -248,109 +248,65 @@ Business rules:
   before question is most probably path.
 
 ---
-## Content formatting
+## Content formatting (CRITICAL — this is exactly what the renderer sees)
 
-The extracted content renders via ReactMarkdown + remark-math + KaTeX + mhchem.
-1. Inline math in $...$, standalone equations in $$...$$ (opening/closing delimiters each on their own line). Delimiters MUST match. Never leave LaTeX commands bare outside delimiters ($\\alpha$, $\\theta$, $x^{10}$). Units inside math use \\text{...}, e.g. $v = 20\\text{ m/s}$.
-2. Braces balance; multi-character exponents/indices go in braces ($10^{-3}$, $x^{10}$, never $10^-3$).
-3. Chemistry via mhchem: $\\ce{H2O}$, $\\ce{SO4^{2-}}$, $\\ce{2H2 + O2 -> 2H2O}$. Never double-subscript inside \\ce. Arrows ASCII -> / <=> (never the Unicode arrow character).
-4. ASCII normalization: \u2212 (U+2212) -> "-", \u00d7 -> \\times, ^2 superscript preserved as ^2, \u00b0 -> \\circ, \u2264 -> \\leq, \u00b1 -> \\pm. Straight quotes only.
-5. When you encounter phenomes of english alphabets simply produce unicodes. Do not try latex.
-6. JSON: every LaTeX backslash DOUBLED inside JSON strings.
-7. No placeholder text: never write "[see figure]" or "as shown in the diagram" unless such words are literally printed. Transcribe only printed words.
-8. Every symbol, number should be represented in latex. Even in stadalone options.
+Every text field is rendered with Markdown + KaTeX + mhchem. Anything outside
+$...$ / $$...$$ is shown as literal text, so one unwrapped command corrupts the
+visible question.
 
+### 1. Delimiters
+- Use $...$ for inline mathematics.
+- Use $$...$$ for standalone equations, with opening and closing delimiters on separate lines.
+- Inline $...$ must stay on ONE line and must never contain \\\\: if the expression needs a line break it must be display $$...$$.
+- Every $ must be paired. An odd number of $ in a field is always a bug.
+- Never leave a LaTeX command or mathematical notation outside math delimiters, including \\frac, \\sqrt, \\times, \\pi, \\theta, \\Omega, \\text, \\textbf, \\underline, \\quad, \\ce.
+- Never nest $...$ inside $...$, and never put $...$ inside \\text{}, \\textbf{} or \\underline{}.
+- Do not place renderable mathematics inside Markdown code blocks.
+
+### 2. Chemistry (mhchem) — the most common failure
+- EVERY chemical formula, ion, isotope, state and reaction must be written as $\\ce{...}$ (inline) or $$\\ce{...}$$ (standalone). A bare \\ce{...} outside math is invalid and must never be emitted.
+- Correct: $\\ce{H2O}$, $\\ce{SO4^{2-}}$, $\\ce{^{76}Ge_{32}}$, $\\ce{Li^{2+}}$, $$\\ce{2H2 + O2 -> 2H2O}$$.
+- Wrong: \\ce{H2O} (no dollars), $\\ce{^{76}Ge_{32}$ (split inside the nested braces).
+- Nested braces such as ^{76}, _{32}, ^{2-} are part of mhchem syntax. Keep the ENTIRE \\ce{...} in one pair of dollars; never split it and never wrap its inner groups separately.
+- Use mhchem syntax for chemical formulas, charges, isotopes and states; use ->, <-, <=> for reaction arrows.
+- Never emit HTML/XML in place of mhchem: no <p>, <br>, &nbsp;, and no attributes such as p="".
+- Do not mix plain-math chemistry with mhchem: prefer $\\ce{Cr2O7^{2-} + 14H+ + 6e- -> 2Cr^{3+} + 7H2O}$.
+
+### 3. Plain text vs LaTeX
+- Outside math use Markdown: **Hints:** for a bold label, *italics* for emphasis. Never emit \\textbf, \\textit, \\underline or \\text outside math.
+- Inside math, use \\text{...} only for short labels and units, never for whole sentences around math.
+- Do not use \\quad or \\qquad for layout or to pad marks; write normal text instead.
+- Between prose lines use a REAL newline: in the JSON string that is the \\n escape, and it becomes a genuine line break in the rendered text. Use a blank line only to start a new paragraph.
+- Never separate two prose lines or two inline math spans with \\\\ or a lone \\: outside math a backslash is NOT a line break, it renders as a visible stray backslash glued into the sentence. Inside $$...$$, \\\\ is reserved for alignment rows.
+- Never use <br> or <br/> for line breaks (raw HTML is not rendered); when you need a line break, write a real newline.
+
+### 4. Marks and annotations
+- Printed marks belong in the marks field. Do NOT append [ 1 Mark ], [ 2 Marks ], [2 \\text{ Marks}] or any similar annotation to question text or to an option.
+- Never open $ merely to style \\quad and forget to close it.
+
+### 5. KaTeX/mchem compatibility
+- Use only commands supported by KaTeX and the configured mhchem extension.
+- Prefer aligned inside $$...$$ instead of align or equation environments.
+- Every alignment row must use appropriate & alignment markers and \\\\ line breaks.
+- Every \\left must have a matching \\right.
+- Escape literal percent signs and similar text symbols inside math (\\%).
+- Avoid unsupported LaTeX packages, custom macros, and document-level commands.
+- Do not assume that commands supported by a full LaTeX compiler are supported by KaTeX.
+
+### 6. Output validation (mandatory — before returning)
+For EVERY text field, internally verify:
+- Every $ is paired ($$ counts as two); no field has an odd $ count.
+- No LaTeX command (a backslash command) appears outside math delimiters.
+- Every \\ce{ has a balance-matched } and sits inside math mode.
+- No \\text, \\textbf or \\underline outside math.
+- No literal \\n or bare \\\\ outside $$...$$, and no backslash used as a line separator in prose.
+- All braces, LaTeX environments and \\left/\\right pairs are balanced.
+- All commands are supported by KaTeX or the configured extensions.
+
+### 7. Visual Consistency
+- Mimic the visual consistency and format of the given page's text as it is.
+- Start each printed line of prose on its own line, separated by a real newline — never by backslashes. Inside $$...$$ use \\\\ only between alignment rows; never \\newline or \\n inside math delimiters.
 ---
-## JSON OUTPUT EXAMPLES
-
-For brevity the examples below omit the per-entity "issues" key, the question/solution "canNeedFigure" flag and the root "edgeCheck" object. Your output MUST include all three: "issues": [] (or the applicable codes) on every entity, "canNeedFigure": true|false on EVERY question block and EVERY solution block, and "edgeCheck": { "topContinuesPrevious", "bottomIsCut", "confidence" } on EVERY page. "pageMeta" is shown on every example and is REQUIRED on every page.
-
-### Example 1 — hierarchical sub-questions, clean boundaries
-\`\`\`json
-{
-  "pageMeta": { "layout": "single-column", "columnCount": 1, "readingOrder": ["body"] },
-  "pageNo": 7,
-  "pageKind": ["questions"],
-  "isRelevant": true,
-  "hasAnyFigure": false,
-  "top": { "cutoff": false, "firstLabelPath": ["4"] },
-  "bottom": { "lastLabelPath": ["5"], "lastPieceCutOff": false },
-  "sections": null,
-  "entities": [
-    { "path": ["4"], "passage": null, "question": { "text": "Answer the following in one word:", "marks": 2, "subject": "grammar", "canNeedFigure": false }, "solution": null, "options": null, "answerKey": null, "issues": [] },
-    { "path": ["4", "i"], "passage": null, "question": { "text": "The plural of \"child\" is ____.", "marks": null, "subject": null, "canNeedFigure": false }, "solution": { "text": null, "marks": null, "subject": null, "answerValue": "children", "canNeedFigure": false }, "options": null, "answerKey": null, "issues": [] },
-    { "path": ["5"], "passage": null, "question": { "text": "A body of mass $m$ is thrown vertically upward with velocity $v$. The maximum height is:", "marks": 1, "subject": "physics", "canNeedFigure": false }, "solution": null, "options": [ { "label": "(a)", "text": "$\\dfrac{v^2}{2g}$" }, { "label": "(b)", "text": "$\\dfrac{v^2}{4g}$" }, { "label": "(c)", "text": "$\\dfrac{v^2}{8g}$" }, { "label": "(d)", "text": "$\\dfrac{3v^2}{4g}$" } ], "answerKey": "B", "issues": [] }
-  ]
-}
-\`\`\`
-
-### Example 2 — page opens mid-solution AND ends mid-question
-\`\`\`json
-{
-  "pageMeta": { "layout": "single-column", "columnCount": 1, "readingOrder": ["top continuation", "section header", "questions"] },
-  "pageNo": 8,
-  "pageKind": ["questions","solutions"],
-  "isRelevant": true,
-  "hasAnyFigure": true,
-  "top": {
-    "cutoff": true,
-    "firstLabelPath": null,
-    "continuation": { "passage": null, "question": null, "solution": { "text": "...therefore $\\omega = \\sqrt{k/m}$, giving the angular frequency.", "marks": null, "subject": "physics", "answerValue": null, "canNeedFigure": false }, "options": null, "answerKey": null, "issues": [] }
-  },
-  "bottom": { "lastLabelPath": ["7"], "lastPieceCutOff": true },
-  "sections": [
-    { "label": "Section-B", "startPath": ["4"], "endPath": ["20"], "continuesPathFromPrevious": false, "eachMarks": 2 }
-  ],
-  "entities": [
-    { "path": ["4", "ii"], "passage": null, "question": { "text": "", "marks": 2, "subject": null, "canNeedFigure": true }, "solution": null, "options": null, "answerKey": null, "issues": [] },
-    { "path": ["6"], "passage": null, "question": null, "solution": null, "options": null, "answerKey": "A", "issues": [] },
-    { "path": ["7"], "passage": null, "question": { "text": "A solid sphere of mass $M$ rolls without slipping down", "marks": null, "subject": "physics", "canNeedFigure": false }, "solution": null, "options": null, "answerKey": null, "issues": [] }
-  ]
-}
-\`\`\`
-(The solution tail carried over from the previous page is in "top.continuation" — it is NOT an entity, because its label lives on the previous page. "top.cutoff": true and "top.firstLabelPath": null. The last entity, question 7, is cut at the bottom: "bottom.lastPieceCutOff": true; the next page carries its remainder in ITS "top.continuation".)
-
-### Example 3 — adjacent diagram is not transcribed; text-only extraction
-\`\`\`json
-{
-  "pageMeta": { "layout": "two-column", "columnCount": 2, "readingOrder": ["left column", "right column"] },
-  "pageNo": 21,
-  "pageKind": ["questions"],
-  "isRelevant": true,
-  "hasAnyFigure": true,
-  "top": { "cutoff": false, "firstLabelPath": ["40"] },
-  "bottom": { "lastLabelPath": ["41"], "lastPieceCutOff": false },
-  "sections": null,
-  "entities": [
-    { "path": ["40"], "passage": null, "question": { "text": "A car accelerates uniformly from rest to $20\\text{ m/s}$ in $8\\text{ s}$. The distance covered is:", "marks": 1, "subject": "physics", "canNeedFigure": false }, "solution": null, "options": [ { "label": "a", "text": "$80\\text{ m}$" }, { "label": "b", "text": "$160\\text{ m}$" }, { "label": "c", "text": "$100\\text{ m}$" }, { "label": "d", "text": "$40\\text{ m}$" } ], "answerKey": null, "issues": [] },
-    { "path": ["41"], "passage": null, "question": { "text": "From the given circuit, the current drawn from the battery is:", "marks": 1, "subject": "physics", "canNeedFigure": true }, "solution": null, "options": [ { "label": "i", "text": "$2\\text{ A}$" }, { "label": "ii", "text": "$4\\text{ A}$" }, { "label": "iii", "text": "$6\\text{ A}$" }, { "label": "iv", "text": "$8\\text{ A}$" } ], "answerKey": null, "issues": [] }
-  ]
-}
-\`\`\`
-(The circuit diagram beside question 40 is not transcribed in this stage — only printed text is recorded, and the diagram's owner is decided later. Question 41 references the circuit and is flagged canNeedFigure true.)
-
-### Example 4 — solutions page: the trailing letter is the ANSWER KEY, not a path segment
-
-\`\`\`json
-{
-  "pageMeta": { "layout": "single-column", "columnCount": 1, "readingOrder": ["body"] },
-  "pageNo": 3,
-  "pageKind": ["solutions"],
-  "isRelevant": true,
-  "hasAnyFigure": false,
-  "top": { "cutoff": false, "firstLabelPath": ["1"] },
-  "bottom": { "lastLabelPath": ["4"], "lastPieceCutOff": false },
-  "sections": null,
-  "entities": [
-    { "path": ["1"], "passage": null, "question": null, "solution": { "text": "Using $v = u + at$ with $u = 0$, $a = 4$, $t = 5$, the final speed is $v = 20$.", "marks": null, "subject": "physics", "answerValue": null, "canNeedFigure": false }, "options": null, "answerKey": "A", "issues": [] },
-    { "path": ["2"], "passage": null, "question": null, "solution": { "text": "Balancing the equation gives the mole ratio 1 : 2, so the answer is 2 mol.", "marks": null, "subject": "chemistry", "answerValue": null, "canNeedFigure": false }, "options": null, "answerKey": "B", "issues": [] },
-    { "path": ["4"], "passage": null, "question": null, "solution": { "text": "The resultant of two perpendicular vectors of 3 and 4 units is $R = 5$ units.", "marks": null, "subject": "physics", "answerValue": null, "canNeedFigure": false }, "options": null, "answerKey": "A", "issues": [] }
-  ]
-}
-\`\`\`
-
-The printed page said 1(a), 2(b), 4(a). Each serial carries exactly ONE trailing letter and the letters disagree with each other, so they are answer keys: the paths are the serials alone and the letters become "answerKey". Compare a page printing 1.(a), 1.(b), 1.(c): there the SAME serial carries several ordered letters, so those letters ARE path segments (["1","a"], ["1","b"], ["1","c"]).
-
 `;
 
 /**

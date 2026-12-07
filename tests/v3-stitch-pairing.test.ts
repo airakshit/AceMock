@@ -456,3 +456,210 @@ describe("stitch pairing: question paper <-> solutions paper", () => {
     ).toHaveLength(7);
   });
 });
+
+/**
+ * TWO SETS IN ONE BATCH — the same printed labels belong to different papers.
+ *
+ * A document can hold paper A with its worked solutions AND paper B with its
+ * own, both numbering 1..N. Path coverage is identical for every combination
+ * and the scans are often indistinguishable by name ("Questions.pdf" twice),
+ * so the pairing must be decided by evidence — and refused when there is
+ * none. A guess here stamps one paper's working and keys onto the other's
+ * questions.
+ */
+describe("stitch pairing: two papers print the same labels", () => {
+  const OPTIONS = {
+    A: { text: "first choice" },
+    B: { text: "second choice" },
+    C: { text: "third choice" },
+    D: { text: "fourth choice" },
+  };
+
+  const physicsStem = (n: number) =>
+    `Block mass ${n} slides rough incline rests equilibrium.`;
+  const chemistryStem = (n: number) =>
+    `Compound ${n} reacts aqueous reagent precipitates colourless salt.`;
+
+  function optionQuestion(stem: string, n: number) {
+    return {
+      path: [String(n)],
+      question: { text: stem, figures: [] },
+      options: OPTIONS,
+      issues: [],
+    };
+  }
+
+  function bareWorking(n: number, label: string) {
+    return {
+      path: [String(n)],
+      solution: { text: `${label} working ${n}.`, figures: [] },
+      issues: [],
+    };
+  }
+
+  function restatedWorking(stem: string, n: number, label: string) {
+    return {
+      path: [String(n)],
+      question: { text: `Restated: ${stem}`, figures: [] },
+      solution: { text: `${label} working ${n}.`, figures: [] },
+      issues: [],
+    };
+  }
+
+  const numbers = [1, 2, 3];
+  const Q_NAME = "Questions.pdf";
+  const S_NAME = "Solutions.pdf";
+
+  it("refuses to pair when only file order could decide", () => {
+    const qPhysics = "q-physics";
+    const qChemistry = "q-chemistry";
+    const sPhysics = "s-physics";
+    const sChemistry = "s-chemistry";
+
+    const result = resolveEntities({
+      files: [
+        { fileId: qPhysics, fileName: Q_NAME },
+        { fileId: qChemistry, fileName: Q_NAME },
+        { fileId: sPhysics, fileName: S_NAME },
+        { fileId: sChemistry, fileName: S_NAME },
+      ],
+      pages: [
+        page(qPhysics, numbers.map((n) => optionQuestion(physicsStem(n), n))),
+        page(
+          qChemistry,
+          numbers.map((n) => optionQuestion(chemistryStem(n), n)),
+        ),
+        // The working does not restate the stem, so nothing but the file name
+        // (identical) and the printed paths (identical) links it to a paper.
+        page(sPhysics, numbers.map((n) => bareWorking(n, "physics"))),
+        page(sChemistry, numbers.map((n) => bareWorking(n, "chemistry"))),
+      ],
+    });
+
+    // Both papers keep their own content and gain nothing from the other.
+    expect(result.questions).toHaveLength(6);
+    expect(result.questions.every((question) => question.solution == null)).toBe(
+      true,
+    );
+    expect(
+      result.questions
+        .filter((question) => question.fileId === qPhysics)
+        .every((question) => question.question.includes("Block mass")),
+    ).toBe(true);
+    expect(
+      result.questions
+        .filter((question) => question.fileId === qChemistry)
+        .every((question) => question.question.includes("Compound")),
+    ).toBe(true);
+
+    // The refusal is explicit, not silent: two solutions files, each with the
+    // two equally plausible papers listed.
+    expect(result.pairing?.pairings).toHaveLength(0);
+    expect(result.pairing?.refused).toHaveLength(2);
+    for (const refusal of result.pairing!.refused) {
+      expect(refusal.candidates).toHaveLength(2);
+    }
+    expect(
+      result.warnings.filter((warning) => warning.includes("left unpaired")),
+    ).toHaveLength(2);
+    // Unbound working is kept for the resolver instead of being emitted as a
+    // duplicate question of the answers file.
+    expect(result.unresolved.length).toBe(6);
+    expect(
+      result.unresolved.every((entry) =>
+        entry.reasons.some((reason) =>
+          reason.startsWith("solutions-entry-without-question"),
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  it("separates the papers by their re-printed stems", () => {
+    const qPhysics = "q-physics";
+    const qChemistry = "q-chemistry";
+    const sPhysics = "s-physics";
+    const sChemistry = "s-chemistry";
+
+    const result = resolveEntities({
+      files: [
+        { fileId: qPhysics, fileName: Q_NAME },
+        { fileId: qChemistry, fileName: Q_NAME },
+        // Solutions are listed FIRST and in the opposite order, so an
+        // attachment decided by file order would be wrong for both papers.
+        { fileId: sChemistry, fileName: S_NAME },
+        { fileId: sPhysics, fileName: S_NAME },
+      ],
+      pages: [
+        page(sChemistry, numbers.map((n) => restatedWorking(chemistryStem(n), n, "chemistry"))),
+        page(sPhysics, numbers.map((n) => restatedWorking(physicsStem(n), n, "physics"))),
+        page(qPhysics, numbers.map((n) => optionQuestion(physicsStem(n), n))),
+        page(
+          qChemistry,
+          numbers.map((n) => optionQuestion(chemistryStem(n), n)),
+        ),
+      ],
+    });
+
+    expect(result.questions).toHaveLength(6);
+    const solutionsOf = (fileId: string) =>
+      result.questions
+        .filter((question) => question.fileId === fileId)
+        .map((question) => question.solution);
+
+    // Each paper receives its OWN working — the physics stems are re-printed
+    // only by the physics solutions file.
+    expect(solutionsOf(qPhysics).every((s) => s?.includes("physics working"))).toBe(
+      true,
+    );
+    expect(
+      solutionsOf(qChemistry).every((s) => s?.includes("chemistry working")),
+    ).toBe(true);
+    expect(result.pairing?.refused).toHaveLength(0);
+    expect(result.pairing?.pairings).toHaveLength(2);
+    // The tie between the two equally-named papers is broken by the stems,
+    // not by candidate order; the second solutions file then has the remaining
+    // paper as its only candidate.
+    expect(
+      result.pairing?.pairings.some((pairing) =>
+        pairing.reason.includes("decided-by=reprinted-stems"),
+      ),
+    ).toBe(true);
+  });
+
+  it("pairs content-identical papers, where either attachment is the same", () => {
+    const qa = "qa-file";
+    const qb = "qb-file";
+    const sa = "sa-file";
+    const sb = "sb-file";
+
+    const result = resolveEntities({
+      files: [
+        { fileId: qa, fileName: Q_NAME },
+        { fileId: qb, fileName: Q_NAME },
+        { fileId: sa, fileName: S_NAME },
+        { fileId: sb, fileName: S_NAME },
+      ],
+      pages: [
+        // Both question papers print the SAME stems, and both solutions files
+        // re-print those same stems: no evidence can tell them apart, and no
+        // attachment can be wrong because the content is identical.
+        page(qa, numbers.map((n) => optionQuestion(physicsStem(n), n))),
+        page(qb, numbers.map((n) => optionQuestion(physicsStem(n), n))),
+        page(sa, numbers.map((n) => restatedWorking(physicsStem(n), n, "shared"))),
+        page(sb, numbers.map((n) => restatedWorking(physicsStem(n), n, "shared"))),
+      ],
+    });
+
+    expect(result.questions).toHaveLength(6);
+    expect(result.questions.every((question) => Boolean(question.solution))).toBe(
+      true,
+    );
+    expect(result.pairing?.pairings).toHaveLength(2);
+    expect(result.pairing?.refused).toHaveLength(0);
+    expect(
+      result.warnings.some((warning) =>
+        warning.includes("print the same questions"),
+      ),
+    ).toBe(true);
+  });
+});

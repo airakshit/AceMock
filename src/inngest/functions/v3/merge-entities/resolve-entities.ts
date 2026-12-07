@@ -1175,6 +1175,10 @@ export function resolveEntities(input: BuildInput): StitchResult {
       pathKey: item.pathKey,
       hasOptions: item.hasOptions,
       hasQuestionText: item.ownText.length > 0,
+      // Evidence for breaking a pairing tie (never the join itself): a
+      // solutions paper that re-prints a stem belongs to the paper whose stem
+      // it re-prints.
+      questionText: joinText(item.ownText),
       hasSolutionText: item.solutionText.length > 0,
     })),
     // Bare answer rows are pairing evidence too. A solutions paper that prints
@@ -1203,6 +1207,10 @@ export function resolveEntities(input: BuildInput): StitchResult {
   // "19". A page may reach another question file only when SEVERAL of its
   // entries land in that file — that is what makes it that paper's working.
   const solutionFileIds = new Set(pairing.solutionFileIds);
+  /** Solutions files left unpaired on purpose (a tie no evidence could break). */
+  const refusedSolutionFileIds = new Set(
+    pairing.refused.map((entry) => entry.solutionFileId),
+  );
   /**
    * Printed paths of the same solutions page, other than the entry being
    * attached, that the target question file also prints as questions. A single
@@ -1826,6 +1834,23 @@ export function resolveEntities(input: BuildInput): StitchResult {
     const joinedSolution =
       item.solutionText.length > 0 ? joinText(item.solutionText) : null;
 
+    // A solutions paper whose pairing was REFUSED (two papers fit equally
+    // well and no evidence separated them) is a companion file we deliberately
+    // did not bind: its entries annotate questions, they are never questions
+    // of their own. An entry that could not be attached is kept as an
+    // unresolved record for the resolver instead of being emitted as a
+    // duplicate row of the answers file.
+    if (
+      !item.hasOptions &&
+      carriesSolution(item) &&
+      refusedSolutionFileIds.has(item.fileId)
+    ) {
+      pushUnresolvedItem(item, [
+        `solutions-entry-without-question:${formatPathDisplay(item.path)}`,
+      ]);
+      continue;
+    }
+
     const usable =
       questionText.trim().length > 0 ||
       item.questionFigures.length > 0 ||
@@ -2080,7 +2105,23 @@ export function resolveEntities(input: BuildInput): StitchResult {
     figureScopes[solutionFileId] = questionFileId;
   }
 
-  return { questions, unresolved, warnings, figureScopes };
+  // Pairing diagnostics: which papers were joined, on what evidence, and which
+  // solutions files were deliberately left unpaired. Persisted by the caller
+  // with the merge step so a bad batch can be diagnosed without re-running.
+  const pairingDiagnostics = {
+    pairings: pairing.pairings,
+    refused: pairing.refused,
+    solutionFileIds: pairing.solutionFileIds,
+    questionFileIds: pairing.questionFileIds,
+  };
+
+  return {
+    questions,
+    unresolved,
+    warnings,
+    figureScopes,
+    pairing: pairingDiagnostics,
+  };
 
   // =========================================================================
   // Walk-time helpers (closures over stitch state)
