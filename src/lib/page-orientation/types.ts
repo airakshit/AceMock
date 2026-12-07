@@ -6,22 +6,13 @@
  *
  * `confidence` is the model's softmax probability for the predicted class.
  *
- * `source` tells the caller where the result came from: 'exif' when an
- * explicit EXIF Orientation tag was present, 'model' when the PP-LCNet ONNX
- * model was used, and 'fallback' when neither produced a rotation.
+ * `source` tells the caller where the result came from: 'model' when the
+ * PP-LCNet ONNX model was used, and 'fallback' when the model is unavailable.
  */
 export interface OrientationResult {
   angle: 0 | 90 | 180 | 270;
   confidence: number;
-  source: "exif" | "model" | "fallback";
-  /** EXIF Orientation angle when a tag was present (0 when absent). */
-  exifAngle?: 0 | 90 | 180 | 270;
-  /** The model's own prediction, even when the EXIF tag won. */
-  modelAngle?: 0 | 90 | 180 | 270;
-  /** The model's confidence for `modelAngle`. */
-  modelConfidence?: number;
-  /** True when a confident model overrode a disagreeing EXIF tag. */
-  exifOverridden?: boolean;
+  source: "model" | "fallback";
 }
 
 /**
@@ -62,13 +53,10 @@ export interface OrientationModelOptions {
   mean?: [number, number, number];
   /** ImageNet-style std for normalization. */
   std?: [number, number, number];
-  /** Minimum confidence below which we treat the result as uncertain. */
-  minConfidence?: number;
 }
 
 export const DEFAULT_ORIENTATION_MODEL_OPTIONS: OrientationModelOptions = {
   inputSize: 224,
   mean: [0.485, 0.456, 0.406],
   std: [0.229, 0.224, 0.225],
-  minConfidence: 0.5,
 };

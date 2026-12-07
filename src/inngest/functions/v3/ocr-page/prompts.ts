@@ -99,7 +99,7 @@ Use this classification to choose the path convention below. A solutions page an
 
 ## ANSWER KEY vs SUB-QUESTION LETTER (CRITICAL — this is how paths stay consistent)
 
-Solutions papers print each entry as <serial><answerKey> <working>: 1(a) ..., 2(b) ..., 4(a) .... Those trailing letters are the CORRECT OPTION of that question — they are NOT path segments. Reading the answer key as a path segment produces paths like ["1","a"] that no question paper prints, so the solution can never attach and survives as a duplicate, solution-only entry.
+Solutions papers print each entry as <serial><answerKey> <working>: 1(a) ..., 2(b) ..., 4(a) ..., 19.c .... Those trailing letters are the CORRECT OPTION of that question — they are NOT path segments. Reading the answer key as a path segment produces paths like ["1","a"] or ["19","c"] that no question paper prints, so the solution can never attach and survives as a duplicate, solution-only entry.
 
 CONSISTENCY IS THE TEST. Look at how the letters behave before choosing a path:
 
@@ -114,6 +114,9 @@ RULES:
 5. Strip decorative prefixes and suffixes ("Sol.", "Solution", "H&W", "Ans.", "Q.", ":") everywhere: only the printed numbering survives in the path.
 6. A letter that is part of the question's own numbering (its sub-parts) always stays in the path, on both the question paper and the solutions paper, so the two still line up.
 7. NEVER infer or pattern-fill an answer key that is not printed. If a sub-part's answer cell is blank (e.g. "(vi)(i) ,(ii)" with no letter after either part), emit no answerKey/answerValue for that entry — never copy a sibling's letter or guess.
+8. PARALLEL DEPTH — the decisive check. Read the entries printed immediately ABOVE and BELOW the one you are writing. Their paths and this one must be at the SAME depth. If they are ["17"], ["18"], ["20"], then "19.c <working>" is ["19"] with answerKey "C" — never ["19","c"]. An entry one segment DEEPER than every neighbouring serial, whose extra segment is a single a-d letter, has read the answer key as a label.
+9. The separator is meaningless: "19.c", "19(c)", "19 (C)", "19:- c", "19.C" all print the same thing. It is the number of path levels that must match the neighbours, not the punctuation (the downstream normalizer only falls back to this when your path is inconsistent with them).
+10. This applies on ANY page, not only pages classified "solutions". If the page reprints stems and prints "19.c <working>" between "18" and "20", question 19's path is ["19"] and the answer is key C.
 
 ---
 
@@ -190,6 +193,7 @@ Business rules the schema cannot express:
 - An option that is only a diagram prints no words: it has "text": null. Never invent option text for a diagram.
 - Answer rows set "answerKey" and/or "solution.answerValue"; everything else on them is null.
 - NEVER include bounding boxes or coordinates in this stage.
+- PATH DEPTH is a property of the PAGE, not of one entry: all entries of one numbering stream share the same path depth. Before emitting an entity, check the depth of the entity printed just before and just after it; a single entry that is one level deeper is the answer key read as a label ("19.c" -> path ["19"], answerKey "C").
 - PATH matching for solutions: a solution block, hint block, or answer block that re-prints (or clearly refers to) a question's label MUST use that QUESTION's own printed path chain VERBATIM — e.g. a solution for question 12 has "path": ["12"], NOT ["Sol.12"], ["Solution 12"], ["H&W12"] or any decorated variant. The same applies inside a "Solutions"/"Hints & Solutions" section: each entry keeps the exact path of the question it answers. Wrong paths silently detach solutions from their questions downstream.
 
 ---

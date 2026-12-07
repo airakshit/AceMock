@@ -12,7 +12,6 @@
 export {
   detectOrientation,
   detectOrientationFromPixels,
-  readExifAngle,
   loadOrientationModel,
   resetOrientationModel,
 } from "./model";

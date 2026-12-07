@@ -19,7 +19,7 @@ flowchart TD
   ED -->|inspect: file-type + PDFium page count| PC[v3/preprocess-page/preprocessing<br/>no page rendered]
   ED -->|reconcile file_pages pending| DB[(Postgres)]
   ED -->|one child per page| PP[process-page]
-  PP --> PRE[preprocess-page<br/>prepare ONE page -> PNG]
+  PP --> PRE[preprocess-page<br/>prepare ONE page -> grayscale JPEG]
   PP --> OCR[ocr-page<br/>2-stage Gemini OCR + figures]
   ED -->|all pages done| EQ[merge-entities<br/>stitch + resolve + save]
   EQ --> DB
@@ -41,9 +41,9 @@ flowchart TD
 
 - `v3/preprocess-page/preprocessing.ts` owns OCR input preparation: `inspectFile()` sniffs
   the real type and counts pages without rendering; `preparePage()` prepares
-  **exactly one** page to a single PNG.
+  **exactly one** page to a single grayscale JPEG.
 - `preprocess-page/func.ts` (`preprocessPage`) downloads the source, calls
-  `preparePage`, uploads the PNG and caches metadata. It is the unit that
+  `preparePage`, uploads the JPEG and caches metadata. It is the unit that
   replaced the old "render every page into memory" step.
 - `process-page/func.ts` (`processPage`) is a compact per-page wrapper:
   `preprocessPage` → `ocrPage` → returns a small summary to the parent.
@@ -56,7 +56,7 @@ flowchart TD
 | Concern | Location |
 | --- | --- |
 | Entry event + orchestrator | `v3/extract-document/` |
-| OCR input preparation (type sniff, PNG) | `v3/preprocess-page/preprocessing.ts` |
+| OCR input preparation (type sniff, grayscale JPEG) | `v3/preprocess-page/preprocessing.ts` |
 | Single-page Inngest wrapper | `v3/preprocess-page/` |
 | Per-page preprocess + OCR wrapper | `v3/process-page/` |
 | Two-stage OCR, schemas, figures | `v3/ocr-page/` |
@@ -120,33 +120,25 @@ real page count with a filename/declared-MIME heuristic.
 `v3/preprocess-page/preprocessing.ts` has two public entry points:
 
 - `inspectFile(buffer)` → `{ mime, pageCount }`, no rendering.
-- `preparePage(buffer, pageIndex)` → one PNG + metadata. `pageIndex` is 0-based;
-  images accept only `0`, PDFs are range-checked.
+- `preparePage(buffer, pageIndex)` → one grayscale JPEG + metadata. `pageIndex`
+  is 0-based; images accept only `0`, PDFs are range-checked.
 
 What `preparePage` does:
 
 - **PDF:** read the page size in points, render at **300 DPI** capped at 12 MP,
-  flatten onto white, classify `digital` vs `scanned` by the share of pure-white
-  pixels, then:
-  - `digital` → grayscale only (keep colour only when colour carries meaning);
-    no sharpen, no contrast/lighting changes.
-  - `scanned` → the photo cleanup below.
+  flatten onto white and convert to grayscale. There is no further cleanup.
 - **Image (JPEG/PNG/WebP/TIFF/AVIF/HEIC):** sniff/decode (HEIC via
-  `heic-decode`), rotate using an explicit EXIF Orientation tag when present,
-  otherwise the PP-LCNet_x1_0_doc_ori model (`src/lib/page-orientation/`),
-  convert to sRGB, flatten onto white, resize long edge to 3000 px without
-  enlarging, then cleanup. Warnings: `low_resolution` (< 1200 px long edge) and
-  `blurry` (Laplacian variance < 100).
-- **Cleanup (scans/photos only):** grayscale unless colour matters, flatten
-  illumination (two separate sharp pipelines: shrink → median → blur → enlarge,
-  then divide), `normalise({ lower: 1, upper: 99 })`, `sharpen({ sigma: 0.8 })`.
-- **Encode once, at the end**, as PNG. No WebP, no JPEG, no text-layer
-  extraction, no display/thumbnail copies.
+  `heic-decode`), rotate using the PP-LCNet_x1_0_doc_ori model
+  (`src/lib/page-orientation/`) — its highest-probability class always wins,
+  no confidence threshold — flatten onto white, convert to grayscale and resize
+  the long edge to 3000 px without enlarging. There is no further cleanup.
+- **Encode once, at the end**, as grayscale JPEG (`quality: 90`, mozjpeg). No
+  PNG, no WebP, no text-layer extraction, no display/thumbnail copies.
 - **Return a JSON-safe trace.** Every `OcrPage` carries `preprocessing`:
-  `pipelineVersion`, sniffed `sourceMime`, `pageIndex`/`pageNumber`, `kind`,
+  `pipelineVersion`, sniffed `sourceMime`, `pageIndex`/`pageNumber`,
   `orientation { applied, angle, source, confidence }`,
-  `source { width, height, pdf | image }`, `output`, `cleanup`, `quality` and
-  `encode`. It is persisted in `extraction_steps.step_output` and logged on the
+  `source { width, height, pdf | image }`, `output` and `encode`. It is
+  persisted in `extraction_steps.step_output` and logged on the
   `Preprocess page completed` line. When adding a preprocessing decision, add
   it to this trace so the pipeline stays auditable.
 - **Never trim.** Trimming shifts coordinates away from the original file the
@@ -162,7 +154,7 @@ What `preparePage` does:
 - Otherwise it downloads the original, calls `preparePage(source, pageNo - 1)`,
   uploads to the deterministic path from
   `PDFStoragePathsRetriever.getDocumentFilePageSourceUrl(userId, documentId,
-  fileId, "png", pageNo)` and writes the cache row.
+  fileId, "jpg", pageNo)` and writes the cache row.
 
 **Never pass a page `Buffer` through an Inngest step boundary.** Download,
 prepare and upload happen inside one `step.run`; only metadata/paths leave it.
@@ -341,5 +333,6 @@ Inngest app: `src/app/api/inngest/route.ts`. Register every new function there.
 - Do not let a single unsupported file take down every other file.
 - Do not add a document-scoped cache keyed by `fileId`; the unique index ignores
   `fileId` when `pageId` is null.
-- Do not add WebP/JPEG output, `trim()`, text-layer extraction or display copies
-  to `v3/preprocess-page/preprocessing.ts`. OCR input is one PNG per page.
+- Do not add PNG/WebP output, `trim()`, text-layer extraction or display copies
+  to `v3/preprocess-page/preprocessing.ts`. OCR input is one grayscale JPEG per
+  page.

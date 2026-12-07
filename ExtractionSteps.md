@@ -15,7 +15,7 @@ All v3 functions are registered in `src/app/api/inngest/route.ts` and built on t
 | Function | File | Event trigger | Inngest id | Role |
 |---|---|---|---|---|
 | `extractDocument` | `src/inngest/functions/v3/extract-document/func.ts` | `v3/document/extract` | `extract-functions` | **Parent / entry point.** Loads the document, inspects each file (`file-type` + PDFium page count, no render), reconciles `file_pages`, fans out `processPage` per page, then invokes question extraction. |
-| `preprocessPageV3` | `src/inngest/functions/v3/preprocess-page/func.ts` | `v3/page/preprocess` | `preprocess-page-v3` | Prepares **one** page into a lossless PNG (300 DPI PDF render or 3000 px image), uploads it, caches metadata. |
+| `preprocessPageV3` | `src/inngest/functions/v3/preprocess-page/func.ts` | `v3/page/preprocess` | `preprocess-page-v3` | Prepares **one** page into a grayscale JPEG (300 DPI PDF render or 3000 px image), uploads it, caches metadata. |
 | `processPageV3` | `src/inngest/functions/v3/process-page/func.ts` | `v3/page/process` | `process-page-v3` | Per-page wrapper: `step.invoke(preprocessPage)` → `step.invoke(ocrPage)` and returns a compact summary. |
 | `ocrPageV3` | `src/inngest/functions/v3/ocr-page/func.ts` | `v3/page/ocr` | `ocr-page-v3` | Two-stage OCR of a single page image: Stage 1 text/LaTeX + boundary + edge check (`edgeCheck`), Stage 2 figure bounding boxes + merge. |
 | `mergeEntitiesV3` | `src/inngest/functions/v3/merge-entities/func.ts` | `v3/document/merge-entities` | `merge-entities-from-document-v3` | Reads all pages, fetches cached OCR results, merges/stitches across pages, resolves entities via LLM, context-pass review, figure mapping, persists questions. |
@@ -33,7 +33,7 @@ features/documents/service.ts  --inngest.send(v3/document/extract)-->  extractDo
 step.invoke(process-page-${pageId})  -- one child run per page (fan-out/fan-in)
     │
     ├─ step.invoke(preprocess-page-${pageId}) → v3/preprocess-page/preprocessing.ts
-    │     (one page → 300 DPI PNG / 3000 px image → upload → cache metadata)
+    │     (one page → 300 DPI grayscale JPEG / 3000 px image → upload → cache metadata)
     │
     └─ step.invoke(ocr-page-${pageId})
           (two-stage Gemini OCR; stage 1 also emits the page edge check)
@@ -71,7 +71,7 @@ no file inspection, page preparation, or OCR fan-out.
 - Document-level steps (stitch-probe, merge-questions, resolver-pass, context-pass, map-figures) are reusable only at `fnVersion === 3`.
 
 **What is cached where:**
-- Prepared page PNG + quality metadata → `PREPROCESS_PAGE_STEP_NAMES.PREPROCESS_PAGE` (`preprocess-page`)
+- Prepared page JPEG + metadata → `PREPROCESS_PAGE_STEP_NAMES.PREPROCESS_PAGE` (`preprocess-page`)
 - OCR page stage-1 → `OCR_PAGE_STEP_NAMES.OCR_STAGE_1` (`ocr-stage-1`)
 - OCR page stage-2 → `OCR_PAGE_STEP_NAMES.OCR_STAGE_2` (`ocr-stage-2`)
 - OCR page merge → `OCR_PAGE_STEP_NAMES.OCR_MERGE` (`ocr-merge`)
@@ -156,16 +156,16 @@ no file inspection, page preparation, or OCR fan-out.
 **Concurrency:** 4 | **Retries:** 2
 
 ### Cache check — `check-preprocess-cache`
-Looks up `extraction_steps` with `stepName = "preprocess-page"`, the page/file/document ids, `fnVersion === 3` and `stepOutput.pipelineVersion === "v3"`. It also verifies the PNG still exists in storage. A hit skips download/render entirely.
+Looks up `extraction_steps` with `stepName = "preprocess-page"`, the page/file/document ids, `fnVersion === 3` and `stepOutput.pipelineVersion === "v3"`. It also verifies the JPEG still exists in storage. A hit skips download/render entirely.
 
 ### `render-and-upload-page` (one step)
 1. Downloads the **original** upload (never modified).
-2. `preparePage(source, pageNo - 1)` → exactly one PNG + metadata.
-3. Uploads to the deterministic path from `PDFStoragePathsRetriever.getDocumentFilePageSourceUrl(userId, documentId, fileId, "png", pageNo)` with `upsert: true`, `contentType: "image/png"`.
+2. `preparePage(source, pageNo - 1)` → exactly one grayscale JPEG + metadata.
+3. Uploads to the deterministic path from `PDFStoragePathsRetriever.getDocumentFilePageSourceUrl(userId, documentId, fileId, "jpg", pageNo)` with `upsert: true`, `contentType: "image/jpeg"`.
 **Nuance:** the page `Buffer` never crosses the step boundary — only paths and metadata leave this step.
 
 ### `cache-preprocess-result`
-Upserts `{ kind, isColour, blurScore, warnings, width, height, storagePath, contentType, pipelineVersion, preprocessing }` into `extraction_steps`. Cache-write failure is warn-only.
+Upserts `{ width, height, storagePath, contentType, pipelineVersion, preprocessing }` into `extraction_steps`. Cache-write failure is warn-only.
 
 ---
 
@@ -175,8 +175,8 @@ Upserts `{ kind, isColour, blurScore, warnings, width, height, storagePath, cont
 **Event:** `v3/page/process` (`PROCESS_PAGE_EVENT`) — normally reached via `step.invoke` from `extractDocument`  
 **Concurrency:** 6 | **Retries:** 1
 
-1. `step.invoke(preprocess-page-${pageId})` → prepared PNG path.
-2. `step.invoke(ocr-page-${pageId})` with that PNG path.
+1. `step.invoke(preprocess-page-${pageId})` → prepared JPEG path.
+2. `step.invoke(ocr-page-${pageId})` with that JPEG path.
 3. Returns the compact `ProcessPageResult` (`pageId`, `fileId`, `pageNo`, `storagePath`, `width`, `height`, `status`, `survivedValidation`, `isRelevant`).
 
 ---
@@ -186,15 +186,12 @@ Upserts `{ kind, isColour, blurScore, warnings, width, height, storagePath, cont
 Not an Inngest step itself; called by `inspectFile` (step 3 above) and `preparePage` (inside `preprocessPageV3`).
 
 - `inspectFile(buffer)` → `{ mime, pageCount }`. Real type + PDF page count only; renders nothing.
-- `preparePage(buffer, pageIndex)` → one lossless PNG + metadata. `pageIndex` is 0-based; images accept only `0`, PDFs are range-checked (`RangeError` otherwise).
-- **PDF:** page size in points → render at **300 DPI** capped at **12 MP** → flatten onto white → classify `digital` vs `scanned` by near-white share.
-  - `digital` → grayscale only (keep colour only when it carries meaning); no sharpen/contrast changes.
-  - `scanned` → photo cleanup.
-- **Image:** sniff/decode (HEIC via `heic-decode`), rotate by an explicit EXIF Orientation tag when present, otherwise by the PP-LCNet_x1_0_doc_ori model, sRGB, flatten white, long edge to **3000 px** without enlarging, then cleanup. Warnings: `low_resolution` (<1200 px) and `blurry` (Laplacian variance <100).
-- **Cleanup (scans/photos only):** grayscale unless colour matters → illumination flatten (two sharp pipelines) → `normalise({ lower: 1, upper: 99 })` → `sharpen({ sigma: 0.8 })`.
-- **One PNG encode at the end.** Never trim, never WebP/JPEG, never extract the PDF text layer, never create display/thumbnail copies.
+- `preparePage(buffer, pageIndex)` → one grayscale JPEG + metadata. `pageIndex` is 0-based; images accept only `0`, PDFs are range-checked (`RangeError` otherwise).
+- **PDF:** page size in points → render at **300 DPI** capped at **12 MP** → flatten onto white → grayscale. No further cleanup.
+- **Image:** sniff/decode (HEIC via `heic-decode`), rotate by the PP-LCNet_x1_0_doc_ori model — its highest-probability class always wins, no confidence threshold — flatten white, grayscale, long edge to **3000 px** without enlarging. No further cleanup.
+- **One grayscale JPEG encode at the end** (`quality: 90`, mozjpeg). No PNG/WebP, never extract the PDF text layer, never create display/thumbnail copies.
 - `PIPELINE_VERSION = "v3"`. PDFium documents are destroyed in a `finally`; a failed PDFium init is not cached forever.
-- **`preprocessing` trace:** every result carries a JSON-safe `preprocessing` object with `pipelineVersion`, `sourceMime`, `pageIndex`/`pageNumber`, `kind`, `orientation { applied, angle, source, confidence }`, `source { width, height, pdf | image }`, `output`, `cleanup`, `quality` and `encode`. It is persisted in `step_output` and logged with the `Preprocess page completed` line, so you can see exactly which path (EXIF vs model, digital vs scanned, resize/cleanup/encode) was used.
+- **`preprocessing` trace:** every result carries a JSON-safe `preprocessing` object with `pipelineVersion`, `sourceMime`, `pageIndex`/`pageNumber`, `orientation { applied, angle, source, confidence }`, `source { width, height, pdf | image }`, `output` and `encode`. It is persisted in `step_output` and logged with the `Preprocess page completed` line, so you can see exactly which path (model vs fallback, resize, encode) was used.
 
 **Debugging:** cached `preprocess-page` rows are invalidated by the version bump. If a prepared image looks stale, check `fnVersion`, `pipelineVersion` and `preprocessing.orientation` on the row.
 
@@ -449,7 +446,8 @@ There is no separate hints function or `v3/page/hints` event any more. The same 
 **Nuances / debugging — the merge/stitcher:**
 - This is where cross-page question assembly happens. Ambiguity is surfaced as `unresolved` entries + warnings, **not** thrown — the LLM resolver salvages them.
 - Structural failures (schema mismatches) are already non-retriable errors raised upstream in ocrPage.
-- `StitchResult.figureScopes` maps fileId → scope id for files that share a printed paper (question paper + its solutions paper = one scope). Critical for figure binding: a question is stored under the question paper's file but its diagram may be cropped from the solutions file.
+- `StitchResult.figureScopes` maps fileId → scope id for files that share a printed paper (question paper + its solutions paper = one scope). Critical for figure binding: a question is stored under the question paper's file but its diagram may be cropped from the solutions file. A key may also be `fileId::pathKey`, used when an UNPAIRED solutions page attaches its entries to more than one question file (a solutions page whose numbering spans two uploaded question images).
+- **Spanning solutions pages:** pairing is one-to-one, so a solutions page covering the tail of one question file and the head of the next can lose both contests and stay unpaired. Leftover solutions entries (and those of an unpaired solutions page) then attach by printed path (`cross-file-unique-path`) under two conditions: exactly **one** question file prints that path, and **at least two other entries from the same solutions page also land in that question file** (`MIN_CROSS_FILE_SIBLING_PATHS`). A single shared label is not proof — an unrelated paper can number its questions identically — so one-path evidence stays unresolved. This is what binds a solutions page printed 19–24 across question files ending at 21 and starting at 22 (three paths land on each side).
 - `result.warnings` are non-fatal diagnostics (logged).
 - Persist failure of `MERGE_QUESTIONS` step is warn-only.
 
@@ -498,7 +496,7 @@ There is no separate hints function or `v3/page/hints` event any more. The same 
 ### Phase I — Figure mapping to questions
 
 **Inline (not a named step, then `record-map-figures-step`):**
-1. `figureScopes = stitchResult.figureScopes`; `scopeOf(fileId) = figureScope(fileId, figureScopes)`.
+1. `figureScopes = stitchResult.figureScopes`; `scopeOf(fileId) = figureScope(fileId, figureScopes)`; crops also consult the `fileId::pathKey` scope first, so an unpaired solutions page's crops each follow the question file their own path attached to.
 2. `figurePaths = mapExtractedFiguresToQuestions(resolvedQuestions, allExtractedFigures, figureScopes)` → `Map<figureMapKey, QuestionDiagramPaths>`.
    - Two-pass matching:
      - Pass 1: same scope + same pathKey; same-file crops must land on a page the question spans (`q.pageNos.includes(fig.pageNo)`); paired-file crops (solutions paper) bypass page comparison.
@@ -571,8 +569,13 @@ There is no separate hints function or `v3/page/hints` event any more. The same 
 
 ### 5.2 Page kind + answer-key normalization — `src/inngest/functions/v3/ocr-page/page-kind.ts`
 - **`inferPageKind(entities)`** — questions / solutions / answer_key / mixed / front_matter / other from entity content.
-- **`planAnswerKeyPathRenames(pages)`** — document-wide plan to demote trailing answer-key letters from path to `answerKey`:
-  - Guards: (1) page kind allows it (solutions/answer_key/mixed), (2) entity has solution content + no options + path [serial, letter], (3) exact path not printed as question content anywhere, (4) mixed page needs ≥2 distinct serials, (5) within a file, serial with ≥2 distinct letters = sub-question series (kept), single-letter serial = demoted.
+- **`planAnswerKeyPathRenames(pages, options?)`** — document-wide plan to demote trailing answer-key letters from path to `answerKey`.
+  - Shape: last segment a single a-d letter directly after an arabic serial (`<…><serial><letter>`, section prefix preserved) and the entity prints no options. Labels are canonicalized, so "(19)." / "(c)." count. A serial+key kept as ONE token ("19.c", "19)c") is split too; a bare "19c" without a separator is left alone (it can be a sub-part label). Candidates include the shape where the working was transcribed into `question.text` instead of `solution.text` — that misfiling used to hide the entry from every guard.
+  - KEEP rules (each protects a real sub-question): **K1 series** — the same parent prints ≥2 distinct letters (`1(a)`, `1(b)`); **K2 printed as a question** — some *other* entity prints a stem or options at the exact lettered path (candidates are excluded from that set, so an entry cannot satisfy it for itself).
+  - DEMOTE rules (independent positive evidence, first match wins): **D1 MCQ parent** — the parent path prints A-D options anywhere in the document (an MCQ has no a-d sub-questions); **D2 solutions page** — the page kind says solutions/answer_key (a mixed page needs ≥2 annotated serials); **D3 answer-suffix file** — ≥2 entries of the file carry a trailing letter and lettered entries outnumber bare serials (`17.a 18.b 19.c 20.a`); **D4 numbering stream** — ≥2 neighbouring parent-level serials within ±3, compared on the STRIPPED stream so lettered neighbours still count (17, 18, 20 around 19).
+  - Anything undecided is returned in `ambiguous` (`key`, printed path, letter, page kind, entry preview, page neighbours, parent evidence) — never guessed. Verdicts passed in `options.verdicts` are honoured for those keys only; deterministic decisions are never overridden, and an ambiguous case without a verdict keeps its printed path.
+  - The plan reports `demoted`, `demotedByNeighbours`, `adjudicated`, `kept` and warnings naming the mismatch (e.g. `"19.c" read as ["19","c"] -> ["19"] with key C`). `stripAnswerKeySuffix` / `answerKeyFromPathSuffix` in `stitch/pairing.ts` accept the same `<…><serial><letter>` shape.
+- **Ambiguous cases are adjudicated by one small model call** — `merge-entities/answer-key-adjudicator.ts` (`adjudicateAnswerKeyLabels`, step `answer-key-adjudication`). It receives only the ambiguous cases (≤25) with their context and answers `answer-key` / `sub-question` per key; unknown keys, unknown verdicts and unparsable output are discarded, and any failure keeps the deterministic default. It never chooses a letter or a path.
 - **`renamePagePaths(page, plan)`** — renames entity paths, boundary `firstLabelPath`/`lastLabelPath`, and section `startPath`/`endPath` together so stitching never sees a boundary pointing at a path entities no longer use.
 
 ### 5.3 Stitch probe + tier — `src/inngest/functions/v3/stitch/probe.ts`, `config.ts`, `types.ts`
@@ -591,7 +594,8 @@ Pure pipeline: **COLLECT → CLUSTER → RECONCILE → EMIT**.
 - **Domain segments:** contiguous numbering streams within a file; detected ordering-based (`maybeAdvanceDomain`). Content rift = multiple question sets numbered from 1 again; segments prevent cross-attachment.
 - **Cluster key:** `fileId :: domain :: sectionLabel :: pathKey`.
 - **File isolation (never break):** page numbers, domain segments, section labels and printed paths all restart per file, so the path tree is keyed `${fileId}|d${domainId}|${section}|${pathKey}`. A cross-file attach is legal ONLY through `pairing.ts` (solutions paper → its question paper). Two question papers that print the same labels are separate tests: no stem inheritance, no sibling counting, no answer-row binding across files. A file that prints options is a question paper whatever its filename says.
-- **Reconciliation:** (1) content-less/solution item folds into a question item with the same pathKey IN THE SAME FILE; several candidates → LLM resolver (never silent drop). (2) lone child item folds into parent when mangled re-print (solutions "70(c)" → question 70 answer c); real sub-questions with siblings survive. (3) same-pathKey question items merge only when stems re-print (word overlap); dissimilar stems stay separate (multi-section/multi-set).
+- **Reconciliation:** (1) content-less/solution item folds into a question item with the same pathKey IN THE SAME FILE; several candidates → LLM resolver (never silent drop). (2) lone child item folds into parent when mangled re-print (solutions "70(c)" → question 70 answer c), when it carries solution content for a paired solution file, or when the parent prints options and the child label is a lone a-d letter (that letter becomes the parent's `answerKey` — the stitcher's second net behind the page-level normalizer); real sub-questions with siblings survive. (3) same-pathKey question items merge only when stems re-print (word overlap); dissimilar stems stay separate (multi-section/multi-set).
+- A paired solutions entry whose working was transcribed into `question.text` (no `solution` block) has that text appended as the question's SOLUTION on fold instead of being dropped.
 - **Path tree:** per-section parent/child/sibling via path chain; phantom nodes for unprinted ancestors.
 - Output: `StitchResult { questions[], unresolved[], warnings[], figureScopes? }`.
 
@@ -675,7 +679,7 @@ All cache reads are **warn-only on write failure** — a failed `upsertExtractio
 ## 8. Concurrency & idempotency cheat sheet
 
 - **extractDocument:** concurrency keyed by `documentId`, **limit 1** — one run per document; a re-trigger queues behind the active run instead of double-creating pages. Different documents still run in parallel.
-- **preprocessPageV3:** concurrency limit 4; one page per run. Version-gated cache skips download/render when `fnVersion` + `pipelineVersion` match and the PNG still exists.
+- **preprocessPageV3:** concurrency limit 4; one page per run. Version-gated cache skips download/render when `fnVersion` + `pipelineVersion` match and the JPEG still exists.
 - **processPageV3:** concurrency limit 6; wraps preprocess + OCR per page.
 - **ocrPageV3:** concurrency limit 3 (global). `step.invoke` from mergeEntitiesV3 waits for completion — fan-out bounded by 3, fan-in barrier.
 - **Page edge check:** no separate function — stage 1 emits `edgeCheck` inline, so it costs no extra run and cannot fail a page.

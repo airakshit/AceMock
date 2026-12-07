@@ -33,14 +33,28 @@ export function figureKey(scopeId: string, pathKey: string): string {
   return `${scopeId}::${pathKey}`;
 }
 
-/** fileId → scope id for files that share their printed paths. */
+/**
+ * fileId → scope id for files that share their printed paths.
+ *
+ * A key may also be `fileId::pathKey`: an unpaired solutions page can attach
+ * its entries to MORE THAN ONE question file (a solutions page spanning two
+ * uploaded question images), so its figure scope is per printed path.
+ */
 export type FigureScopes = Record<string, string> | undefined;
 
-/** Resolves a file's figure scope (its paired question paper, else itself). */
+/**
+ * Resolves a file's figure scope (its paired question paper, else itself).
+ * A `fileId::pathKey` entry, when present, wins over the file-wide entry.
+ */
 export function figureScope(
   fileId: string,
   scopes?: FigureScopes,
+  pathKey?: string,
 ): string {
+  if (pathKey !== undefined) {
+    const scoped = scopes?.[`${fileId}::${pathKey}`];
+    if (scoped !== undefined) return scoped;
+  }
   return scopes?.[fileId] ?? fileId;
 }
 
@@ -106,7 +120,10 @@ export function mapExtractedFiguresToQuestions(
 
   const figuresByKey = new Map<string, ExtractedFigure[]>();
   for (const fig of allExtractedFigures) {
-    const key = figureKey(scopeOf(fig.fileId), fig.pathKey);
+    const key = figureKey(
+      figureScope(fig.fileId, fileScopes, fig.pathKey),
+      fig.pathKey,
+    );
     const group = figuresByKey.get(key) ?? [];
     group.push(fig);
     figuresByKey.set(key, group);

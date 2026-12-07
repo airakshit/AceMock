@@ -261,6 +261,136 @@ describe("stitch pairing: question paper <-> solutions paper", () => {
     ).toBe(true);
   });
 
+  it("attaches a solutions page that spans two question files by unique path", () => {
+    const qa = "qa-file";
+    const qb = "qb-file";
+    const sa = "sa-file";
+    const sb = "sb-file";
+    const s = "s-file";
+    // One question paper uploaded as two files (1-6, 7-12), its working split
+    // across three pages: 1-2, 3-10 and 11-12. The middle solutions page
+    // covers the tail of qa and the head of qb, loses both one-to-one contests
+    // and is paired with NEITHER. Several of its paths land in EACH file, so
+    // its entries bind by printed path on both sides.
+    const result = resolveEntities({
+      files: [
+        { fileId: qa, fileName: QUESTION_9 },
+        { fileId: qb, fileName: QUESTION_9 },
+        { fileId: sa, fileName: SOLUTION_9 },
+        { fileId: sb, fileName: SOLUTION_9 },
+        { fileId: s, fileName: SOLUTION_9 },
+      ],
+      pages: [
+        page(qa, [1, 2, 3, 4, 5, 6].map(questionEntity)),
+        page(qb, [7, 8, 9, 10, 11, 12].map(questionEntity)),
+        page(sa, [1, 2].map(solutionEntity)),
+        page(sb, [11, 12].map(solutionEntity)),
+        page(s, [3, 4, 5, 6, 7, 8, 9, 10].map(solutionEntity)),
+      ],
+    });
+
+    expect(result.questions).toHaveLength(12);
+    const byLabel = (label: string) =>
+      result.questions.find((question) => question.label === label)!;
+    for (const label of [
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+      "9",
+      "10",
+      "11",
+      "12",
+    ]) {
+      expect(byLabel(label).solution).toContain(`Solution ${label}`);
+    }
+    // The boundary is respected: a question keeps the file it was printed in.
+    expect(byLabel("3").fileId).toBe(qa);
+    expect(byLabel("9").fileId).toBe(qb);
+  });
+
+  it("does not cross files on the evidence of a single shared label", () => {
+    const qa = "qa-file";
+    const qb = "qb-file";
+    const sa = "sa-file";
+    const sb = "sb-file";
+    const s = "s-file";
+    // qb prints ["3"] uniquely and its OWN working (sb) covers 5-6, so the
+    // orphan page carrying only ["3"] cannot win qb's one-to-one pairing. One
+    // shared label could belong to an unrelated paper that numbers its
+    // questions the same way: nothing may attach.
+    const result = resolveEntities({
+      files: [
+        { fileId: qa, fileName: QUESTION_9 },
+        { fileId: qb, fileName: QUESTION_9 },
+        { fileId: sa, fileName: SOLUTION_9 },
+        { fileId: sb, fileName: SOLUTION_9 },
+        { fileId: s, fileName: "scan.pdf" },
+      ],
+      pages: [
+        page(qa, [1, 2].map(questionEntity)),
+        page(qb, [3, 4, 5, 6].map(questionEntity)),
+        page(sa, [1, 2].map(solutionEntity)),
+        page(sb, [5, 6].map(solutionEntity)),
+        // Bare working: a solutions page re-prints no stem here, so the entry
+        // cannot become a question of its own file either.
+        page(s, [
+          { path: ["3"], solution: { text: "Solution 3", figures: [] }, issues: [] },
+        ]),
+      ],
+    });
+
+    expect(result.questions).toHaveLength(6);
+    const three = result.questions.find(
+      (question) => question.fileId === qb && question.label === "3",
+    )!;
+    expect(three.solution ?? null).toBeNull();
+    expect(result.unresolved.length).toBeGreaterThan(0);
+  });
+
+  it("refuses a cross-file attachment when two papers print the same path", () => {
+    const qa = "qa-file";
+    const qb = "qb-file";
+    const qc = "qc-file";
+    const s = "s-file";
+    // The solutions page also prints ["9"], but two OTHER papers print ["9"]:
+    // the owner is ambiguous, so the entry is dropped rather than guessed.
+    const result = resolveEntities({
+      files: [
+        { fileId: qa, fileName: QUESTION_9 },
+        { fileId: qb, fileName: QUESTION_9 },
+        { fileId: qc, fileName: QUESTION_9 },
+        { fileId: s, fileName: SOLUTION_9 },
+      ],
+      pages: [
+        page(qa, [1, 2].map(questionEntity)),
+        page(qb, [9].map(questionEntity)),
+        page(qc, [9].map(questionEntity)),
+        page(s, [
+          solutionEntity(1),
+          solutionEntity(2),
+          solutionEntity(9),
+        ]),
+      ],
+    });
+
+    expect(result.questions).toHaveLength(4);
+    for (const label of ["9"]) {
+      expect(
+        result.questions
+          .filter((question) => question.label === label)
+          .every((question) => question.solution == null),
+      ).toBe(true);
+    }
+    expect(
+      result.warnings.some((warning) => warning.includes("has no question")),
+    ).toBe(true);
+  });
+
   it("does nothing when the document has no solutions paper", () => {
     const q = ids("q");
     const result = resolveEntities({

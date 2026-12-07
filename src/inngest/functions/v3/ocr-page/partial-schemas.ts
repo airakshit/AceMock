@@ -982,7 +982,7 @@ const entityJsonSchema = {
       type: ["array", "null"],
       items: { type: "string" },
       description:
-        'Printed label chain of the entity, VERBATIM (e.g. ["4","ii"]). NEVER inferred. Null ONLY for a passage entity (passages carry no printed label of their own) — every question/solution/option/answer-row entity here carries its printed path. Unlabelled page-top continuation content is NOT an entity: it belongs in "top.continuation".',
+        'Printed label chain of the entity, VERBATIM (e.g. ["4","ii"]). NEVER inferred. Null ONLY for a passage entity (passages carry no printed label of their own) — every question/solution/option/answer-row entity here carries its printed path. Unlabelled page-top continuation content is NOT an entity: it belongs in "top.continuation". The path depth must MATCH the neighbouring entries of the same numbering stream: a solutions entry written "19.c <working>" between entries 18 and 20 has path ["19"] and answerKey "C" — the trailing single letter is the correct option, never a path segment.',
     },
     ...fragmentJsonSchema.properties,
   },

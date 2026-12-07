@@ -3,7 +3,6 @@ import { db } from "@/db";
 import { documentRepository } from "@/features/documents/repositories/documents.repository";
 import { supabaseStorageClient } from "@/features/shared/storage-service";
 import {
-  ORIENTATION_POLICY,
   PIPELINE_VERSION,
   preparePage,
   UnsupportedFileError,
@@ -28,7 +27,7 @@ export const PREPROCESS_FN_VERSION = V3_FN_VERSION;
  * file into memory" preprocessing step. A page worker:
  *   1. downloads the original file,
  *   2. prepares only its own page (PDF) or the single image,
- *   3. uploads the PNG to the deterministic page path,
+ *   3. uploads the grayscale JPEG to the deterministic page path,
  *   4. caches geometry/quality metadata in `extraction_steps` for idempotent
  *      retries.
  *
@@ -65,11 +64,10 @@ export const preprocessPage = inngest.createFunction(
         typeof output.storagePath !== "string" ||
         typeof output.width !== "number" ||
         typeof output.height !== "number" ||
-        output.contentType !== "image/png" ||
+        output.contentType !== "image/jpeg" ||
         output.pipelineVersion !== PIPELINE_VERSION ||
         !output.preprocessing ||
-        output.preprocessing.pipelineVersion !== PIPELINE_VERSION ||
-        output.preprocessing.orientationPolicy !== ORIENTATION_POLICY
+        output.preprocessing.pipelineVersion !== PIPELINE_VERSION
       ) {
         return null;
       }
@@ -137,7 +135,7 @@ export const preprocessPage = inngest.createFunction(
             userId,
             documentId,
             fileId,
-            "png",
+            "jpg",
             pageNo,
           );
 
@@ -158,10 +156,6 @@ export const preprocessPage = inngest.createFunction(
           width: page.width,
           height: page.height,
           contentType: page.contentType,
-          kind: page.kind,
-          isColour: page.isColour,
-          blurScore: page.blurScore,
-          warnings: page.warnings,
           pipelineVersion: page.pipelineVersion,
           preprocessing: page.preprocessing,
         };
@@ -199,22 +193,6 @@ export const preprocessPage = inngest.createFunction(
       }
     });
 
-    if (result.warnings.length > 0) {
-      logger.warn(
-        {
-          documentId,
-          fileId,
-          fileName,
-          pageId,
-          pageNo,
-          warnings: result.warnings,
-          blurScore: result.blurScore,
-          preprocessing: result.preprocessing,
-        },
-        "Prepared page has quality warnings.",
-      );
-    }
-
     logger.info(
       {
         documentId,
@@ -222,8 +200,6 @@ export const preprocessPage = inngest.createFunction(
         fileName,
         pageId,
         pageNo,
-        kind: result.kind,
-        isColour: result.isColour,
         width: result.width,
         height: result.height,
         preprocessing: result.preprocessing,

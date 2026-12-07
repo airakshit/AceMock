@@ -13,7 +13,7 @@ flowchart TD
   ED --> INSPECT[inspectFile<br/>sniff MIME + count PDF pages, no render]
   ED -->|reconcile file_pages| DB[(Postgres)]
   ED -->|one child run per page| PP[process-page]
-  PP --> PRE[preprocess-page<br/>prepare ONE page -> PNG + cache]
+  PP --> PRE[preprocess-page<br/>prepare ONE page -> grayscale JPEG]
   PP --> OCR[ocr-page<br/>stage 1 text + edge check, stage 2 figures]
   OCR --> DB
   ED -->|all pages settled| ME[merge-entities]

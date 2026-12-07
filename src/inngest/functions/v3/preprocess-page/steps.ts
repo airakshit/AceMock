@@ -1,8 +1,4 @@
-import type {
-  PreprocessedPageKind,
-  PageWarning,
-  PreprocessDetails,
-} from "./preprocessing";
+import type { PreprocessDetails } from "./preprocessing";
 
 export const PREPROCESS_PAGE_STEP_NAMES = {
   PREPROCESS_PAGE: "preprocess-page",
@@ -15,12 +11,8 @@ export interface PreprocessPageStepMeta {
   pageNo: number;
   width: number;
   height: number;
-  contentType: "image/png";
+  contentType: "image/jpeg";
   storagePath: string;
-  kind: PreprocessedPageKind;
-  isColour: boolean;
-  blurScore: number | null;
-  warnings: PageWarning[];
   pipelineVersion: string;
   preprocessing: PreprocessDetails;
 }

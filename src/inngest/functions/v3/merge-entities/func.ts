@@ -13,6 +13,14 @@ import {
 import { generateUUIDv7 } from "@/features/shared/utils";
 import type { QuestionOptionData } from "@/features/questions/types";
 import { mergeOcrResults } from "./merge-ocr-results";
+import {
+  collectAnswerKeyAmbiguities,
+  type AnswerKeyVerdict,
+} from "../ocr-page/page-kind";
+import {
+  adjudicateAnswerKeyLabels,
+  type AnswerKeyAdjudicationCache,
+} from "./answer-key-adjudicator";
 import type { ResolvedQuestion } from "./types";
 import { MERGE_ENTITIES_STEP_NAMES } from "./steps";
 import { QuestionPersistError, QuestionMergeError } from "./errors";
@@ -159,7 +167,7 @@ export const mergeEntities = inngest.createFunction(
             userId,
             documentId,
             file.fileId,
-            "png",
+            "jpg",
             page.pageNo,
           );
         allDocPages.push({
@@ -494,6 +502,79 @@ export const mergeEntities = inngest.createFunction(
       }
     }
 
+    // -----------------------------------------------------------------------
+    // ANSWER-KEY LABEL ADJUDICATION
+    // The deterministic normalizer (ocr-page/page-kind) demotes a trailing
+    // a-d letter to the answer key whenever the document's own structure
+    // proves it: an MCQ parent, an all-annotated file, a solutions page or a
+    // numbering stream. Cases with no decisive structural evidence go to ONE
+    // small model call, so a real sub-question is never guessed away and a
+    // mislabelled solutions page is not left unbound.
+    // -----------------------------------------------------------------------
+    const answerKeyCases = await step.run(
+      "collect-answer-key-ambiguities",
+      async () =>
+        collectAnswerKeyAmbiguities(
+          allOcrResults.map((page) => ({
+            fileId: page.fileId,
+            pageNo: page.pageNo,
+            pageKind: page.parsedData?.pageKind,
+            entities: page.parsedData?.entities ?? [],
+          })),
+        ),
+    );
+
+    let answerKeyVerdicts: Map<string, AnswerKeyVerdict> | undefined;
+    if (answerKeyCases.length > 0) {
+      const cachedAdjudication = docStepsByName[
+        MERGE_ENTITIES_STEP_NAMES.ANSWER_KEY_ADJUDICATION
+      ] as unknown as AnswerKeyAdjudicationCache | undefined;
+
+      const adjudication =
+        cachedAdjudication && Array.isArray(cachedAdjudication.decisions)
+          ? cachedAdjudication
+          : await step.run("adjudicate-answer-key-labels", async () => {
+              const adjudicationLlm = new GeminiLLMService(
+                env.GEMINI_API_KEY,
+                GeminiModels.GEMINI_3_5_FLASH_LITE,
+              );
+              const outcome = await adjudicateAnswerKeyLabels(
+                adjudicationLlm,
+                answerKeyCases,
+              );
+              try {
+                await documentRepository.commands.upsertExtractionStep(db, {
+                  documentId,
+                  stepName: MERGE_ENTITIES_STEP_NAMES.ANSWER_KEY_ADJUDICATION,
+                  fnVersion: MERGE_ENTITIES_FN_VERSION,
+                  stepInput: { cases: answerKeyCases.length },
+                  stepOutput: outcome.cache as unknown as Record<
+                    string,
+                    unknown
+                  >,
+                });
+              } catch (err) {
+                log.warn("Failed to persist answer-key adjudication step", {
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
+              return outcome.cache;
+            });
+
+      answerKeyVerdicts = new Map(
+        adjudication.decisions.map((decision) => [
+          decision.key,
+          decision.verdict,
+        ]),
+      );
+      log.info("Answer-key label adjudication complete.", {
+        documentId,
+        cases: answerKeyCases.length,
+        decided: answerKeyVerdicts.size,
+        failed: adjudication.failed,
+      });
+    }
+
     const stitchResult = await step.run("merge-ocr-questions", async () => {
       try {
         const result = mergeOcrResults(
@@ -503,6 +584,7 @@ export const mergeEntities = inngest.createFunction(
             fileId: file.fileId,
             fileName: file.filename,
           })),
+          { answerKeyVerdicts },
         );
         if (result.warnings.length > 0) {
           log.warn("Stitching produced warnings during merge.", {

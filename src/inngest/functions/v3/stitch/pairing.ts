@@ -47,6 +47,16 @@ export interface PairingResult {
   byQuestionFile: Map<string, string>;
   pairings: FilePairing[];
   warnings: string[];
+  /**
+   * Files classified as solutions papers (content-first, name second), whether
+   * or not they found a partner. Consumers use this to let an UNPAIRED
+   * solutions page attach its entries by printed path when the document holds
+   * exactly one question paper printing them — a solutions page can span two
+   * question files, and one-to-one pairing then has no single partner.
+   */
+  solutionFileIds: string[];
+  /** Files classified as question papers. */
+  questionFileIds: string[];
 }
 
 /**
@@ -93,41 +103,59 @@ const AMBIGUOUS_PAIR_MARGIN = 0.05;
 const ANSWER_KEY_SUFFIX = /^[a-d]$/i;
 
 /**
- * Path key with a trailing answer-key letter removed, or null when the key
- * does not end in one. `pathKey` is the canonical JSON array form.
+ * Splits a canonical path key shaped `<…><serial><letter>` into the stem key
+ * and the letter, or null when the key does not end in an answer-key suffix.
+ * `pathKey` is the canonical JSON array form, so printer decoration is already
+ * gone by the time this runs.
  *
- * Only a TWO-segment `<serial><letter>` path is eligible. A deeper path
+ * The letter must directly follow an ARABIC serial. A deeper path
  * ("28","vii","a") is a real sub-part chain whose last segment happens to be a
  * letter; stripping it would silently retarget the answer onto the wrong
- * question. This matches `toAnswerKeyCandidate` in ocr-page/page-kind.
+ * question. A section prefix is fine ("Section A","19","c" -> "Section A","19"),
+ * because the segment before the letter is what must be the serial.
+ * This matches `toAnswerKeyCandidate` in ocr-page/page-kind.
  */
-export function stripAnswerKeySuffix(pathKey: string): string | null {
+function splitAnswerKeySuffix(
+  pathKey: string,
+): { stem: string[]; letter: string } | null {
   let segments: unknown;
   try {
     segments = JSON.parse(pathKey);
   } catch {
     return null;
   }
-  if (!Array.isArray(segments) || segments.length !== 2) return null;
-  const [serial, last] = segments;
-  if (typeof serial !== "string" || !/^\d+$/.test(serial.trim())) return null;
-  if (typeof last !== "string" || !ANSWER_KEY_SUFFIX.test(last)) return null;
-  return JSON.stringify(segments.slice(0, -1));
+  if (!Array.isArray(segments) || segments.length < 1) return null;
+  const cleaned = segments.filter(
+    (segment): segment is string =>
+      typeof segment === "string" && segment.trim() !== "",
+  );
+  if (cleaned.length !== segments.length || cleaned.length < 1) return null;
+  const last = cleaned[cleaned.length - 1];
+  const serial = cleaned[cleaned.length - 2];
+  if (serial && /^\d+$/.test(serial.trim()) && ANSWER_KEY_SUFFIX.test(last)) {
+    return { stem: cleaned.slice(0, -1), letter: last.toUpperCase() };
+  }
+  // The model sometimes keeps the printed token whole: ["19.c"]. A separator
+  // is required, because a bare "19c" can also be a sub-part label.
+  const fused = /^(\d+)\s*[.\-:)]+\s*([a-d])$/i.exec(last.trim());
+  if (fused) {
+    return {
+      stem: [...cleaned.slice(0, -1), fused[1]],
+      letter: fused[2].toUpperCase(),
+    };
+  }
+  return null;
+}
+
+/** Path key with a trailing answer-key letter removed, or null. */
+export function stripAnswerKeySuffix(pathKey: string): string | null {
+  const split = splitAnswerKeySuffix(pathKey);
+  return split ? JSON.stringify(split.stem) : null;
 }
 
 /** The answer-key letter carried as a path suffix ("a" -> "A"), else null. */
 export function answerKeyFromPathSuffix(pathKey: string): string | null {
-  let segments: unknown;
-  try {
-    segments = JSON.parse(pathKey);
-  } catch {
-    return null;
-  }
-  if (!Array.isArray(segments) || segments.length !== 2) return null;
-  const [serial, last] = segments;
-  if (typeof serial !== "string" || !/^\d+$/.test(serial.trim())) return null;
-  if (typeof last !== "string" || !ANSWER_KEY_SUFFIX.test(last)) return null;
-  return last.toUpperCase();
+  return splitAnswerKeySuffix(pathKey)?.letter ?? null;
 }
 
 function nameTokens(fileName?: string | null): Set<string> {
@@ -326,9 +354,16 @@ export function pairQuestionAndSolutionFiles(
   for (const solution of solutionFiles) {
     if (bySolutionFile.has(solution.fileId)) continue;
     warnings.push(
-      `Solutions file ${solution.fileId} has no question paper to pair with; its entries can only be matched inside their own file.`,
+      `Solutions file ${solution.fileId} has no single question paper to pair with; its entries are matched by printed path where exactly one question prints them.`,
     );
   }
 
-  return { bySolutionFile, byQuestionFile, pairings, warnings };
+  return {
+    bySolutionFile,
+    byQuestionFile,
+    pairings,
+    warnings,
+    solutionFileIds: solutionFiles.map((file) => file.fileId),
+    questionFileIds: questionFiles.map((file) => file.fileId),
+  };
 }

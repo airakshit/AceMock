@@ -1,8 +1,4 @@
-import type {
-  PreprocessedPageKind,
-  PageWarning,
-  PreprocessDetails,
-} from "./preprocessing";
+import type { PreprocessDetails } from "./preprocessing";
 
 export interface PreprocessPageEventData {
   userId: string;
@@ -23,15 +19,11 @@ export interface PreprocessPageResult {
   pageId: string;
   fileId: string;
   pageNo: number;
-  /** Storage path of the prepared PNG page image. */
+  /** Storage path of the prepared JPEG page image. */
   storagePath: string;
   width: number;
   height: number;
-  contentType: "image/png";
-  kind: PreprocessedPageKind;
-  isColour: boolean;
-  blurScore: number | null;
-  warnings: PageWarning[];
+  contentType: "image/jpeg";
   pipelineVersion: string;
   /** Full, JSON-safe record of everything preprocessing did to this page. */
   preprocessing: PreprocessDetails;

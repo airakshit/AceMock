@@ -9,10 +9,9 @@
  *   2. The `ORIENTATION_MODEL_PATH` environment variable
  *   3. `<cwd>/models/orientation/pp-lcnet_x1_0_doc_ori.onnx`
  *
- * If no model file is found, `detectOrientation` falls back to the EXIF
- * Orientation tag (or no rotation) instead of throwing, so the preprocessing
- * pipeline can continue without rotation in environments where the model is
- * not deployed.
+ * If no model file is found, `detectOrientation` falls back to angle 0 instead
+ * of throwing, so the preprocessing pipeline can continue without rotation in
+ * environments where the model is not deployed.
  */
 
 import { InferenceSession, Tensor } from "onnxruntime-node";
@@ -44,41 +43,6 @@ function resolveModelPath(options: OrientationModelOptions): string | undefined 
     return `${root}/models/orientation/pp-lcnet_x1_0_doc_ori.onnx`;
   }
   return undefined;
-}
-
-/**
- * Map EXIF Orientation tag values to the clockwise rotation angle needed to
- * make the image upright.
- *
- * EXIF orientation describes how the image should be rotated to be viewed
- * correctly:
- *   1 = Normal (0°)
- *   3 = Rotate 180°
- *   6 = Rotate 90° CW
- *   8 = Rotate 90° CCW (270° CW)
- */
-const EXIF_ORIENTATION_TO_ANGLE: Record<number, 0 | 90 | 180 | 270> = {
-  1: 0,
-  3: 180,
-  6: 90,
-  8: 270,
-};
-
-/**
- * Read the EXIF Orientation tag from an image buffer and return the clockwise
- * rotation angle needed to make the image upright. Returns 0 when no EXIF
- * orientation tag is present or the image cannot be read.
- */
-async function detectExifOrientation(
-  buffer: Buffer,
-): Promise<0 | 90 | 180 | 270> {
-  try {
-    const metadata = await sharp(buffer).metadata();
-    const orientation = metadata.orientation;
-    return orientation ? (EXIF_ORIENTATION_TO_ANGLE[orientation] ?? 0) : 0;
-  } catch {
-    return 0;
-  }
 }
 
 /**
@@ -118,7 +82,7 @@ export async function loadOrientationModel(
     if (!warnedLoadFailure) {
       warnedLoadFailure = true;
       console.warn(
-        `[orientation] could not load model at ${modelPath}; falling back to EXIF:`,
+        `[orientation] could not load model at ${modelPath}; falling back to angle 0:`,
         err,
       );
     }
@@ -251,8 +215,7 @@ function softmaxArgmax(logits: Float32Array): { classIndex: number; confidence: 
  * `[0.92, 0.03, 0.03, 0.03]`). Some exports emit raw logits instead.
  *
  * Applying softmax to an already-normalised distribution crushes a genuine
- * 0.92 prediction down to ~0.45, which then fails the confidence threshold and
- * makes every page fall back to EXIF. Detect the shape and skip the extra
+ * 0.92 prediction down to ~0.45. Detect the shape and skip the extra
  * softmax when the output is already a distribution.
  */
 function interpretOutput(output: Float32Array): {
@@ -325,21 +288,16 @@ async function runModel(
     const output = (results[outputName] as Tensor).data as Float32Array;
     const { classIndex, confidence } = interpretOutput(output);
 
-    if (confidence >= (options.minConfidence ?? 0.5)) {
-      const angle = (CLASS_TO_ANGLE as Record<number, 0 | 90 | 180 | 270>)[
-        classIndex
-      ];
-      return { angle, confidence };
-    }
+    const angle = (CLASS_TO_ANGLE as Record<number, 0 | 90 | 180 | 270>)[
+      classIndex
+    ];
+    return { angle, confidence };
   } catch (err) {
     // Log once so a broken deployment is not silently masked behind the
     // fallback.
     if (!warnedInferenceFailure) {
       warnedInferenceFailure = true;
-      console.warn(
-        "[orientation] model inference failed; falling back to EXIF:",
-        err,
-      );
+      console.warn("[orientation] model inference failed; falling back to 0:", err);
     }
   }
 
@@ -347,61 +305,16 @@ async function runModel(
 }
 
 /**
- * Minimum model confidence required to override a disagreeing EXIF tag. A tag
- * is normally reliable, so only a clearly confident model may overrule it; the
- * model's own `minConfidence` (default 0.5) is too permissive for that.
+ * Decide orientation from the model alone. The model's highest-probability
+ * class always wins — no threshold, no override.
  */
-const EXIF_OVERRIDE_MIN_CONFIDENCE = 0.7;
-
-/**
- * Combine the EXIF tag and the model prediction.
- *
- * A confident model beats a disagreeing tag: phone/editor tags are often stale
- * (the pixels were rotated but the tag was not updated), and a wrong tag
- * rotates an already-upright page. Agreement still reports `source: "exif"` so
- * deterministic tags stay visible in the trace.
- */
-export function decideOrientation(
-  exifAngle: 0 | 90 | 180 | 270,
-  model: ModelPrediction | null,
-): OrientationResult {
+function decideOrientation(model: ModelPrediction | null): OrientationResult {
   if (model) {
-    if (
-      exifAngle !== 0 &&
-      exifAngle !== model.angle &&
-      model.confidence >= EXIF_OVERRIDE_MIN_CONFIDENCE
-    ) {
-      return {
-        angle: model.angle,
-        confidence: model.confidence,
-        source: "model",
-        exifAngle,
-        modelAngle: model.angle,
-        modelConfidence: model.confidence,
-        exifOverridden: true,
-      };
-    }
-    if (exifAngle !== 0) {
-      return {
-        angle: exifAngle,
-        confidence: 1,
-        source: "exif",
-        exifAngle,
-        modelAngle: model.angle,
-        modelConfidence: model.confidence,
-      };
-    }
     return {
       angle: model.angle,
       confidence: model.confidence,
       source: "model",
-      modelAngle: model.angle,
-      modelConfidence: model.confidence,
     };
-  }
-
-  if (exifAngle !== 0) {
-    return { angle: exifAngle, confidence: 1, source: "exif", exifAngle };
   }
   return { angle: 0, confidence: 0, source: "fallback" };
 }
@@ -409,27 +322,23 @@ export function decideOrientation(
 /**
  * Detect the document orientation of an image buffer.
  *
- * `angle` is the clockwise rotation needed to make the text upright.
- *
- * Both signals are evaluated. A confident PP-LCNet prediction overrides a
- * disagreeing EXIF tag (stale tags are common); when they agree, or the model
- * is unavailable/uncertain, the EXIF tag is used. With neither signal the
- * result is angle 0.
+ * `angle` is the clockwise rotation needed to make the text upright. The
+ * PP-LCNet model's highest-probability class always wins — no confidence
+ * threshold. Falls back to angle 0 when the model is unavailable.
  */
 export async function detectOrientation(
   buffer: Buffer,
 ): Promise<OrientationResult> {
-  const exifAngle = await detectExifOrientation(buffer);
   const model = await runModel((options) => preprocessImage(buffer, options));
-  return decideOrientation(exifAngle, model);
+  return decideOrientation(model);
 }
 
 /**
  * Detect orientation from already-decoded RGBA pixels.
  *
  * Used for HEIC/HEIF: sharp may not decode HEVC, but `heic-decode` can.
- * libheif has already applied the container's irot/imir, so there is no EXIF
- * tag to honour — the model reads the pixels directly.
+ * The model reads the decoded pixels directly; its highest-probability class
+ * wins with no threshold.
  */
 export async function detectOrientationFromPixels(
   pixels: OrientationInputPixels,
@@ -437,14 +346,7 @@ export async function detectOrientationFromPixels(
   const model = await runModel((options) =>
     preprocessRawPixels(pixels, options),
   );
-  return decideOrientation(0, model);
-}
-
-/** Read only the EXIF Orientation tag (diagnostics/tests). */
-export async function readExifAngle(
-  buffer: Buffer,
-): Promise<0 | 90 | 180 | 270> {
-  return detectExifOrientation(buffer);
+  return decideOrientation(model);
 }
 
 /**

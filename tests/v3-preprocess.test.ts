@@ -64,7 +64,7 @@ async function makePatternJpeg(width: number, height: number): Promise<Buffer> {
     .toBuffer();
 }
 
-/** White page with a large red block: colour must survive. */
+/** White page with a large red block: must still be flattened to grayscale. */
 async function makeRedMarkJpeg(): Promise<Buffer> {
   const svg = `
     <svg xmlns="http://www.w3.org/2000/svg" width="2400" height="1600">
@@ -74,20 +74,6 @@ async function makeRedMarkJpeg(): Promise<Buffer> {
     </svg>
   `;
   return sharp(Buffer.from(svg)).jpeg({ quality: 92 }).toBuffer();
-}
-
-/** Solid white page: zero Laplacian variance -> blurry warning. */
-async function makeSolidJpeg(width: number, height: number): Promise<Buffer> {
-  return sharp({
-    create: {
-      width,
-      height,
-      channels: 3,
-      background: { r: 255, g: 255, b: 255 },
-    },
-  })
-    .jpeg({ quality: 90 })
-    .toBuffer();
 }
 
 /**
@@ -190,25 +176,20 @@ describe("inspectFile", () => {
 
 describe("preparePage - PDF", () => {
   it(
-    "renders one A4 digital page at 300 DPI as a PNG",
+    "renders one A4 page at 300 DPI as a grayscale JPEG",
     async () => {
       const pdf = buildPdf(1);
       const page = await preparePage(pdf, 0);
 
       expect(page.pageNumber).toBe(1);
-      expect(page.kind).toBe("digital");
-      expect(page.contentType).toBe("image/png");
+      expect(page.contentType).toBe("image/jpeg");
       expect(page.width).toBe(2480);
       expect(page.height).toBe(3508);
-      expect(page.isColour).toBe(false);
-      expect(page.blurScore).toBeNull();
-      expect(page.warnings).toEqual([]);
       expect(page.pipelineVersion).toBe(PIPELINE_VERSION);
 
       const trace = page.preprocessing;
       expect(trace.pipelineVersion).toBe(PIPELINE_VERSION);
       expect(trace.sourceMime).toBe("application/pdf");
-      expect(trace.kind).toBe("digital");
       expect(trace.orientation).toEqual({
         applied: false,
         angle: 0,
@@ -220,50 +201,21 @@ describe("preparePage - PDF", () => {
       expect(trace.source.pdf).toMatchObject({
         dpi: 300,
         cappedAtMaxPixels: false,
-        digitalWhiteThreshold: 0.3,
       });
       expect(trace.source.pdf!.widthPt).toBeCloseTo(595.28, 2);
       expect(trace.source.pdf!.heightPt).toBeCloseTo(841.89, 2);
-      expect(trace.source.pdf!.pureWhiteFraction).toBeGreaterThan(0.3);
       expect(trace.output).toEqual({ width: 2480, height: 3508 });
-      expect(trace.cleanup).toEqual({
-        grayscale: true,
-        colourPreserved: false,
-        flattenIllumination: false,
-        normalise: null,
-        sharpen: null,
-      });
-      expect(trace.quality).toMatchObject({
-        blurScore: null,
-        warnings: [],
-        lowResolutionThreshold: 1200,
-        blurThreshold: 100,
-      });
       expect(trace.encode).toMatchObject({
-        format: "png",
-        compressionLevel: 6,
-        adaptiveFiltering: true,
+        format: "jpeg",
+        quality: 90,
       });
       expect(trace.encode.bytes).toBe(page.buffer.length);
 
       const metadata = await sharp(page.buffer).metadata();
-      expect(metadata.format).toBe("png");
+      expect(metadata.format).toBe("jpeg");
+      expect(metadata.channels).toBe(1);
       expect(metadata.width).toBe(2480);
       expect(metadata.height).toBe(3508);
-    },
-    TIMEOUT,
-  );
-
-  it(
-    "classifies a non-white rendered page as scanned",
-    async () => {
-      // A full-page grey fill has no pure-white pixels, so it must take the
-      // scan cleanup path instead of the digital-page path.
-      const page = await preparePage(
-        buildPdf(1, "0.9 g 0 0 595.28 841.89 re f"),
-        0,
-      );
-      expect(page.kind).toBe("scanned");
     },
     TIMEOUT,
   );
@@ -282,7 +234,6 @@ describe("preparePage - PDF", () => {
     async () => {
       await expect(preparePage(buildPdf(1), 5)).rejects.toThrow(RangeError);
       const page = await preparePage(buildPdf(1), 0);
-      expect(page.kind).toBe("digital");
       expect(page.width).toBeGreaterThan(0);
     },
     TIMEOUT,
@@ -305,15 +256,14 @@ describe("preparePage - PDF", () => {
 
 describe("preparePage - image", () => {
   it(
-    "produces a deterministic PNG for the same input",
+    "produces a deterministic grayscale JPEG for the same input",
     async () => {
       const jpeg = await makeRedMarkJpeg();
 
       const first = await preparePage(jpeg, 0);
       const second = await preparePage(jpeg, 0);
 
-      expect(first.contentType).toBe("image/png");
-      expect(first.kind).toBe("photo");
+      expect(first.contentType).toBe("image/jpeg");
       expect(first.buffer.equals(second.buffer)).toBe(true);
       expect(first.width).toBe(second.width);
       expect(first.height).toBe(second.height);
@@ -332,58 +282,19 @@ describe("preparePage - image", () => {
   );
 
   it(
-    "keeps colour when red marks carry meaning",
+    "always outputs grayscale, even for a colour image",
     async () => {
       const page = await preparePage(await makeRedMarkJpeg(), 0);
-      expect(page.isColour).toBe(true);
-
       const metadata = await sharp(page.buffer).metadata();
-      expect(metadata.channels).toBeGreaterThanOrEqual(3);
-    },
-    TIMEOUT,
-  );
-
-  it(
-    "applies EXIF orientation 6 before resizing",
-    async () => {
-      const landscape = await sharp(await makePatternJpeg(2000, 1000))
-        .withMetadata({ orientation: 6 })
-        .jpeg({ quality: 90 })
-        .toBuffer();
-
-      const page = await preparePage(landscape, 0);
-      // Orientation 6 means "rotate 90° clockwise": landscape -> portrait.
-      expect(page.height).toBeGreaterThan(page.width);
-
-      expect(page.preprocessing.orientation).toMatchObject({
-        applied: true,
-        angle: 90,
-        source: "exif",
-        confidence: 1,
-        exifAngle: 90,
-      });
-      // The model predicted 0° but below the 0.7 override threshold, so EXIF won.
-      expect(page.preprocessing.orientation.modelAngle).toBe(0);
-      expect(page.preprocessing.orientation.modelConfidence).toBeLessThan(0.7);
-      expect(page.preprocessing.source.image).toMatchObject({
-        decodedWidth: 2000,
-        decodedHeight: 1000,
-        longEdgeTarget: 3000,
-      });
-      expect(page.preprocessing.cleanup).toMatchObject({
-        flattenIllumination: true,
-        normalise: { lower: 1, upper: 99 },
-        sharpen: 0.8,
-      });
+      expect(metadata.channels).toBe(1);
     },
     TIMEOUT,
   );
 
   it.skipIf(!hasOrientationModel)(
-    "straightens a 90°-rotated page with no EXIF tag using the model",
+    "straightens a rotated page using the model",
     async () => {
       const portrait = await makeTextJpeg();
-      // sharpen.rotate(90) is clockwise; no EXIF tag is written.
       const sideways = await sharp(portrait)
         .rotate(90, { background: "#fff" })
         .jpeg({ quality: 92 })
@@ -393,34 +304,11 @@ describe("preparePage - image", () => {
       expect(inputMeta.width!).toBeGreaterThan(inputMeta.height!);
 
       const page = await preparePage(sideways, 0);
-      // The model must rotate it back: landscape -> portrait.
       expect(page.height).toBeGreaterThan(page.width);
 
       expect(page.preprocessing.orientation.source).toBe("model");
       expect(page.preprocessing.orientation.applied).toBe(true);
       expect(page.preprocessing.orientation.angle).toBe(270);
-      expect(page.preprocessing.orientation.confidence).toBeGreaterThan(0.7);
-    },
-    TIMEOUT,
-  );
-
-  it(
-    "warns low_resolution for an 800 px photo",
-    async () => {
-      const page = await preparePage(await makePatternJpeg(800, 600), 0);
-      expect(page.warnings).toContain("low_resolution");
-      expect(Math.max(page.width, page.height)).toBe(800);
-    },
-    TIMEOUT,
-  );
-
-  it(
-    "warns blurry for a flat image",
-    async () => {
-      const page = await preparePage(await makeSolidJpeg(1600, 1200), 0);
-      expect(page.warnings).toContain("blurry");
-      expect(page.blurScore).not.toBeNull();
-      expect(page.blurScore!).toBeLessThan(100);
     },
     TIMEOUT,
   );
@@ -445,16 +333,16 @@ describe("v3 version identity", () => {
 });
 
 describe("module contract", () => {
-  it("has no WebP, trim or JPEG encode path", async () => {
+  it("has no PNG, WebP or trim path", async () => {
     const { readFile } = await import("node:fs/promises");
     const source = await readFile(
       new URL("../src/inngest/functions/v3/preprocess-page/preprocessing.ts", import.meta.url),
       "utf8",
     );
 
+    expect(source).not.toContain(".png(");
     expect(source).not.toContain(".webp(");
     expect(source).not.toContain(".trim(");
-    expect(source).not.toContain(".jpeg(");
-    expect(source).not.toContain("lossless");
+    expect(source).toContain(".jpeg(");
   });
 });

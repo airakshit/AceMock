@@ -14,6 +14,10 @@
  * (ocr-page/page-kind): a solutions entry printed as "21(a)" carries its
  * answer key in the trailing letter, and that letter must not survive as a
  * path segment — otherwise the solution can never bind to question 21.
+ *
+ * Cases the normalizer cannot decide from structure are returned as
+ * `ambiguous`; the merge orchestrator adjudicates them with a small model call
+ * and passes the verdicts back in `options.answerKeyVerdicts`.
  */
 import type { OcrPageResult } from "../ocr-page/types";
 import type { StructuredPageParseResult } from "../ocr-page/super-schema";
@@ -21,6 +25,7 @@ import type { ExtractedFigure } from "../ocr-page/extract-figures";
 import {
   planAnswerKeyPathRenames,
   renamePagePaths,
+  type AnswerKeyVerdict,
 } from "../ocr-page/page-kind";
 import { pathKey } from "../ocr-page/path-utils";
 import { resolveEntities } from "./resolve-entities";
@@ -33,10 +38,16 @@ import type { StitchResult } from "./types";
  * them; structural failures (schema mismatches) are already non-retriable
  * errors raised upstream during the page OCR stage.
  */
+export interface MergeOcrOptions {
+  /** Model verdicts for the ambiguous answer-key cases (key -> verdict). */
+  answerKeyVerdicts?: Map<string, AnswerKeyVerdict>;
+}
+
 export function mergeOcrResults(
   pages: OcrPageResult[],
   figures?: ExtractedFigure[],
   files?: Array<{ fileId: string; fileName?: string | null }>,
+  options?: MergeOcrOptions,
 ): StitchResult {
   const normalized = pages.map((page) => ({
     pageNo: page.pageNo,
@@ -60,6 +71,7 @@ export function mergeOcrResults(
       pageKind: page.parsedData?.pageKind,
       entities: page.parsedData?.entities ?? [],
     })),
+    { verdicts: options?.answerKeyVerdicts },
   );
 
   const withRenamedPaths =
@@ -74,6 +86,11 @@ export function mergeOcrResults(
   if (plan.demoted > 0) {
     console.warn(
       `[v3-stitch] Normalized ${plan.demoted} solution path(s) that carried an answer key as a path segment (e.g. 21(a) -> 21 with key A).`,
+    );
+  }
+  if (plan.ambiguous.length > 0 && !options?.answerKeyVerdicts) {
+    console.warn(
+      `[v3-stitch] ${plan.ambiguous.length} lettered path(s) had no decisive evidence and keep their printed labels (e.g. ${plan.ambiguous[0].key}).`,
     );
   }
 

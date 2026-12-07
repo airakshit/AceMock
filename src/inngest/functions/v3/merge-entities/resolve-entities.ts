@@ -1193,6 +1193,121 @@ export function resolveEntities(input: BuildInput): StitchResult {
   ]);
   for (const pairingWarning of pairing.warnings) warnings.push(pairingWarning);
 
+  // Pairing is one-to-one, but a solutions paper is printed on its own page
+  // grid and can legitimately span TWO question files (the question paper was
+  // uploaded as several images and its worked solutions as another set). One
+  // solutions page then covers the tail of one question file and the head of
+  // the next, scores a tie against both and is paired with NEITHER — every
+  // solution on it used to be dropped. The printed path is still the identity,
+  // but ONE shared label is not proof: two unrelated papers can both print
+  // "19". A page may reach another question file only when SEVERAL of its
+  // entries land in that file — that is what makes it that paper's working.
+  const solutionFileIds = new Set(pairing.solutionFileIds);
+  /**
+   * Printed paths of the same solutions page, other than the entry being
+   * attached, that the target question file also prints as questions. A single
+   * shared label can be coincidence; this is the corroboration threshold.
+   */
+  const MIN_CROSS_FILE_SIBLING_PATHS = 2;
+  /** Folds explicitly allowed to cross a file boundary: `<sourceKey>\0<fileId>`. */
+  const crossFileFoldAllow = new Set<string>();
+  /** Per-path figure scopes: `fileId::pathKey` → owning question file. */
+  const crossFilePathScopes: Record<string, string> = {};
+  /**
+   * IMMUTABLE evidence snapshot. Folding a solutions entry REMOVES it from
+   * `items`, so counting corroboration on the live list would make the last
+   * paths of a page look uncorroborated almost immediately.
+   */
+  const evidenceItems = items.map((item) => ({
+    fileId: item.fileId,
+    pathKey: item.pathKey,
+    pageNos: [...item.pageNos],
+    isQuestion: hasQuestionContent(item),
+  }));
+
+  /**
+   * The one question a bare solutions entry can attach to, across files, or
+   * null. Only a solutions-paper entry (no options, carries an answer or
+   * working) may use this: a question paper's own rows are never moved by it.
+   */
+  function uniqueCrossFileOwner(item: Item): Item | null {
+    if (item.hasOptions) return null;
+    if (!solutionFileIds.has(item.fileId)) return null;
+    const carriesSolutionBody =
+      item.solutionText.length > 0 ||
+      item.solutionAnswerValue !== undefined ||
+      item.answerKey !== undefined;
+    if (!carriesSolutionBody) return null;
+    const matches = items.filter(
+      (candidate) =>
+        candidate !== item &&
+        candidate.fileId !== item.fileId &&
+        candidate.pathKey === item.pathKey &&
+        hasQuestionContent(candidate),
+    );
+    if (matches.length === 0) return null;
+    // Two question papers printing the same label are two different tests:
+    // attaching across them would stamp one paper's working onto the other.
+    if (new Set(matches.map((candidate) => candidate.fileId)).size !== 1) {
+      return null;
+    }
+    const targetFileId = matches[0].fileId;
+    const target =
+      matches.length === 1
+        ? matches[0]
+        : (() => {
+          const sameSection = matches.filter(
+            (candidate) => candidate.sectionLabel === item.sectionLabel,
+          );
+          return sameSection.length === 1 ? sameSection[0] : null;
+        })();
+    if (!target) return null;
+    if (
+      siblingPathsInQuestionFile(item, targetFileId).size <
+      MIN_CROSS_FILE_SIBLING_PATHS
+    ) {
+      return null;
+    }
+    return target;
+  }
+
+  /**
+   * Printed paths on the SAME SOLUTIONS PAGE (same file, overlapping page) that
+   * the question file prints as questions. This is the evidence that the page
+   * is that paper's worked solutions rather than a look-alike numbering of a
+   * different paper: one shared label proves nothing, a run of them does.
+   */
+  function siblingPathsInQuestionFile(
+    item: Item,
+    questionFileId: string,
+  ): Set<string> {
+    const questionKeys = new Set(
+      evidenceItems
+        .filter(
+          (candidate) =>
+            candidate.fileId === questionFileId && candidate.isQuestion,
+        )
+        .map((candidate) => candidate.pathKey),
+    );
+    const corroborating = new Set<string>();
+    for (const other of evidenceItems) {
+      if (other.fileId !== item.fileId) continue;
+      if (other.pathKey === item.pathKey) continue;
+      if (!other.pageNos.some((pageNo) => item.pageNos.includes(pageNo))) {
+        continue;
+      }
+      if (questionKeys.has(other.pathKey)) corroborating.add(other.pathKey);
+    }
+    return corroborating;
+  }
+
+  /** Folds a solutions entry into a question printed in ANOTHER file. */
+  function foldAcrossFiles(target: Item, source: Item): void {
+    crossFileFoldAllow.add(`${source.key}\u0000${target.fileId}`);
+    crossFilePathScopes[`${source.fileId}::${source.pathKey}`] = target.fileId;
+    foldItem(target, source, "cross-file-unique-path");
+  }
+
   for (const item of [...items]) {
     const questionFileId = pairing.bySolutionFile.get(item.fileId);
     if (!questionFileId) continue;
@@ -1226,6 +1341,14 @@ export function resolveEntities(input: BuildInput): StitchResult {
           foldItem(target, item, "paired-file-answer-suffix");
           continue;
         }
+      }
+      // A solutions page that spans two question files (one-to-one pairing
+      // picked the wrong side, or its paths are split across the boundary):
+      // the printed path still names exactly one question elsewhere.
+      const elsewhere = uniqueCrossFileOwner(item);
+      if (elsewhere) {
+        foldAcrossFiles(elsewhere, item);
+        continue;
       }
       // The paired paper never printed this path. A solutions paper is a
       // COMPANION file: its entries annotate questions, they are never new
@@ -1262,6 +1385,18 @@ export function resolveEntities(input: BuildInput): StitchResult {
     removeItem(item);
   }
 
+  // ---- 0b. Solutions pages with NO partner at all (the one-to-one pairing
+  //         found a tie or no candidate). Their entries are still annotations,
+  //         never questions: attach each to the single question printing that
+  //         path anywhere in the document, or leave it unresolved and visible.
+  for (const item of [...items]) {
+    if (!items.includes(item)) continue;
+    if (pairing.bySolutionFile.has(item.fileId)) continue;
+    const target = uniqueCrossFileOwner(item);
+    if (!target) continue;
+    foldAcrossFiles(target, item);
+  }
+
   /**
    * Folds `source` into `target`. Everything `source` carried is
    * transferred; the target's identity (path, fileId, section, stem) wins.
@@ -1280,7 +1415,8 @@ export function resolveEntities(input: BuildInput): StitchResult {
     // than contaminating; it leaves the source as its own (flagged) row.
     if (
       target.fileId !== source.fileId &&
-      pairing.bySolutionFile.get(source.fileId) !== target.fileId
+      pairing.bySolutionFile.get(source.fileId) !== target.fileId &&
+      !crossFileFoldAllow.has(`${source.key}\u0000${target.fileId}`)
     ) {
       warnings.push(
         `Refused cross-file fold ${source.key} -> ${target.key}: the files are not a paired question/solutions paper.`,
@@ -1290,6 +1426,17 @@ export function resolveEntities(input: BuildInput): StitchResult {
     if (trace) target.folds.push(trace);
     if (!target.ownText.length && source.ownText.length) {
       target.ownText.push(...source.ownText);
+    } else if (
+      source.ownText.length > 0 &&
+      source.solutionText.length === 0 &&
+      pairing.bySolutionFile.get(source.fileId) === target.fileId
+    ) {
+      // A paired solutions-paper entry whose working was transcribed into
+      // `question.text` (a model misfiling, not a re-print) still has to
+      // deliver that working. The target already owns the stem, so the text is
+      // appended as SOLUTION prose — dropping it would lose the answer
+      // narrative entirely, which is the failure mode this fold exists for.
+      target.solutionText.push(...source.ownText);
     }
     if (!target.questionFigures.length && source.questionFigures.length) {
       for (const box of source.questionFigures) {
@@ -1447,7 +1594,21 @@ export function resolveEntities(input: BuildInput): StitchResult {
       item.ownText.length > 0 &&
       parent.ownText.length > 0 &&
       isReprintOf(joinText(item.ownText), joinText(parent.ownText));
-    if (!crossFileSolution && !textMatches) continue;
+    // A multiple-choice parent cannot have a-d sub-questions: a lone lettered
+    // child under an MCQ is that question's ANSWER KEY read as a label
+    // ("19.c" -> question 19, key C). This is the stitcher's second net for
+    // the page-level normalizer: the letter becomes the key instead of being
+    // silently discarded with the folded path.
+    const childLabel = canonicalizeSegment(
+      item.path[item.path.length - 1] ?? "",
+    );
+    const answerKeyFromChild = /^[a-d]$/.test(childLabel) && parent.hasOptions
+      ? (childLabel.toUpperCase() as "A" | "B" | "C" | "D")
+      : null;
+    if (!crossFileSolution && !textMatches && !answerKeyFromChild) continue;
+    if (answerKeyFromChild && parent.answerKey === undefined) {
+      parent.answerKey = answerKeyFromChild;
+    }
     foldItem(parent, item);
   }
 
@@ -1911,7 +2072,10 @@ export function resolveEntities(input: BuildInput): StitchResult {
   // question paper it annotates, because the resolved question is emitted
   // under the QUESTION paper's file while its diagram is cropped from the
   // solutions paper. Any other file stays its own scope.
-  const figureScopes: Record<string, string> = {};
+  // `fileId` keys cover whole paired files; `fileId::pathKey` keys cover the
+  // paths of an unpaired solutions page that attached to different question
+  // files, so each crop follows its own printed path.
+  const figureScopes: Record<string, string> = { ...crossFilePathScopes };
   for (const [solutionFileId, questionFileId] of pairing.bySolutionFile) {
     figureScopes[solutionFileId] = questionFileId;
   }
