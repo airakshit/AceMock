@@ -632,7 +632,7 @@ Merged two-stage output. Entities: `path`, `passage`, `question` (text/figures/m
 - `pageMeta` is the FIRST field stage 1 fills (`layout` single/two/multi-column/table/mixed, `columnCount` 1-4, `readingOrder` regions in read order). It is required in the JSON schema, tolerated (defaults to single-column) by Zod, and carried through the merge into the page result.
 - Stage 1 `pageSchema`: `pageMeta`, `pageNo`, `isRelevant`, `pageKind`, `hasAnyFigure`, `top {cutoff, firstLabelPath, continuation}`, `bottom`, `sections`, `entities[]` (each: path, passage/question/solution/options/answerKey, `canNeedFigure`, `issues`). `.strict()`.
 - `options` is an ordered `[{ label, text }]` list on input (labels optional, any subset, page-split allowed); `normalizeOptionsInput` turns it into the A-D slots (printed label wins its slot, unlabelled entries fill from the front). A pathless first entity is moved into `top.continuation` by `normalizePartialPage`, so `entities` only ever holds labelled content.
-- Stage 2 `stage2RootSchema`: `items[]` each: `path`, `questionFigures[]`, `solutionFigures[]`, `optionFigures {A-D}`, `needsFigure`, `noMatchingFigure`, `figureDescription`.
+- Stage 2 `stage2RootSchema`: `items[]` each: `path`, `figures[]` (`{ kind: "question" | "solution", boundingBox {xMin,yMin,xMax,yMax} }` — one entry per diagram, tagged with the part it belongs to), `optionFigures {A-D}`, `needsFigure`, `noMatchingFigure`, `figureDescription`. The merge binds each box to the question or solution its own `kind` names, so a solution diagram can never land on the stem.
 - JSON schemas (`partialOCRJsonSchema`, `stage2BoundingBoxRootJsonSchema`) for structured output with detailed descriptions driving LLM behavior.
 
 ---

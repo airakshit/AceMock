@@ -439,8 +439,7 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     const s2 = stage2([
       {
         path: ["2"],
-        questionFigures: [nativeBox],
-        solutionFigures: [],
+        figures: [{ kind: "question", boundingBox: nativeBox }],
         optionFigures: { A: nativeBox, B: null, C: null, D: null },
       },
     ]);
@@ -476,8 +475,7 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     const s2 = stage2([
       {
         path: null,
-        questionFigures: [nativeBox],
-        solutionFigures: [],
+        figures: [{ kind: "question", boundingBox: nativeBox }],
         optionFigures: null,
       },
     ]);
@@ -511,14 +509,12 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     const s2 = stage2([
       {
         path: ["1"],
-        questionFigures: [nativeBox],
-        solutionFigures: [],
+        figures: [{ kind: "question", boundingBox: nativeBox }],
         optionFigures: null,
       },
       {
         path: ["1"],
-        questionFigures: [],
-        solutionFigures: [],
+        figures: [],
         optionFigures: null,
       },
     ]);
@@ -593,8 +589,7 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     const s2 = stage2([
       {
         path: null,
-        questionFigures: [nativeBox],
-        solutionFigures: [],
+        figures: [{ kind: "question", boundingBox: nativeBox }],
         optionFigures: null,
       },
     ]);
@@ -610,6 +605,46 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
 });
 
 describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail the page)", () => {
+  it("binds each figure by its own kind — a solution box never reaches the question", () => {
+    const s1 = stage1({
+      pageNo: 1,
+      isRelevant: true,
+      hasAnyFigure: true,
+      top: { cutoff: false, firstLabelPath: ["2"] },
+      bottom: { lastLabelPath: ["2"], lastPieceCutOff: false },
+      sections: null,
+      entities: [
+        {
+          path: ["2"],
+          question: {
+            text: "In the given circuit, find the current.",
+            isStandalone: false,
+          },
+          solution: {
+            text: "Reading the diagram, the equivalent resistance is 6 ohms.",
+          },
+          options: null,
+          answerKey: null,
+        },
+      ],
+    });
+    const s2 = stage2([
+      {
+        path: ["2"],
+        // Only the solution prints a diagram here. The kind rides on the box,
+        // so it cannot land on the question stem.
+        figures: [{ kind: "solution", boundingBox: nativeBox }],
+        optionFigures: null,
+        needsFigure: true,
+      },
+    ]);
+
+    const merged = mergeStage1AndStage2(s1, s2);
+    const entity = merged.entities[0];
+    expect(entity.question?.figures).toEqual([]);
+    expect(entity.solution?.figures).toEqual([unitBox]);
+  });
+
   it("ignores an unrequested stage-2 path with a warning instead of throwing", () => {
     const s1 = stage1({
       pageNo: 1,
@@ -623,8 +658,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const s2 = stage2([
       {
         path: ["7"],
-        questionFigures: [nativeBox],
-        solutionFigures: [],
+        figures: [{ kind: "question", boundingBox: nativeBox }],
         optionFigures: null,
       },
     ]);
@@ -655,8 +689,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const s2 = stage2([
       {
         path: ["1"],
-        questionFigures: [],
-        solutionFigures: [],
+        figures: [],
         optionFigures: null,
         needsFigure: true,
       },
@@ -692,8 +725,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const s2 = stage2([
       {
         path: ["1"],
-        questionFigures: [nativeBox],
-        solutionFigures: [],
+        figures: [{ kind: "question", boundingBox: nativeBox }],
         optionFigures: null,
         needsFigure: true,
       },
@@ -732,8 +764,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const s2 = stage2([
       {
         path: ["3"],
-        questionFigures: [],
-        solutionFigures: [],
+        figures: [],
         // Stage-2 lost the option A box entirely.
         optionFigures: { A: null, B: null, C: null, D: null },
         needsFigure: true,
@@ -781,8 +812,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const s2 = stage2([
       {
         path: ["5"],
-        questionFigures: [],
-        solutionFigures: [],
+        figures: [],
         optionFigures: null,
         // The model read "In the given circuit..." and found no matching
         // diagram â€” a confident negative.
@@ -790,8 +820,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
       },
       {
         path: ["6"],
-        questionFigures: [nativeBox],
-        solutionFigures: [],
+        figures: [{ kind: "question", boundingBox: nativeBox }],
         optionFigures: null,
         noMatchingFigure: false,
       },
@@ -829,8 +858,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const s2 = stage2([
       {
         path: ["5"],
-        questionFigures: [],
-        solutionFigures: [],
+        figures: [],
         optionFigures: null,
         // Stage 2 re-judged: the text is fully self-contained, the option
         // values are derivable from it alone — the stage-1 flag was a
@@ -875,8 +903,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
         path: ["5"],
         // Contradictory output: needsFigure=false WITH boxes — the override
         // wins, boxes are dropped.
-        questionFigures: [nativeBox],
-        solutionFigures: [],
+        figures: [{ kind: "question", boundingBox: nativeBox }],
         optionFigures: null,
         needsFigure: false,
         noMatchingFigure: false,
@@ -923,8 +950,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const s2 = stage2([
       {
         path: ["5"],
-        questionFigures: [],
-        solutionFigures: [],
+        figures: [],
         optionFigures: null,
         // Diagrams exist on the page (misprinted beside a neighbor), but
         // none matches "In the given circuit..." — a confident negative.
@@ -932,8 +958,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
       },
       {
         path: ["6"],
-        questionFigures: [nativeBox],
-        solutionFigures: [],
+        figures: [{ kind: "question", boundingBox: nativeBox }],
         optionFigures: null,
         // A found diagram: the negative must NOT leak through.
         noMatchingFigure: false,
@@ -987,16 +1012,14 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
     const s2 = stage2([
       {
         path: ["9"],
-        questionFigures: [nativeBox],
-        solutionFigures: [],
+        figures: [{ kind: "question", boundingBox: nativeBox }],
         optionFigures: null,
         figureDescription:
           "A series-parallel resistor network across a 12 V battery; R1 and R2 labels printed inside.",
       },
       {
         path: ["10"],
-        questionFigures: [],
-        solutionFigures: [],
+        figures: [],
         optionFigures: null,
         noMatchingFigure: true,
         // Nothing was found — the model must not describe the figure it
@@ -1005,8 +1028,7 @@ describe("v3 two-stage OCR: merge (tolerant â€” stage-2 slips never fail th
       },
       {
         path: ["11"],
-        questionFigures: [nativeBox],
-        solutionFigures: [],
+        figures: [{ kind: "question", boundingBox: nativeBox }],
         optionFigures: null,
         // Stage-2 override: needsFigure=false drops the boxes AND any
         // description — no figure content attaches at all.
@@ -1108,11 +1130,10 @@ describe("v3 two-stage OCR: prompt contracts", () => {
     const s2 = stage2([
       {
         path: ["1"],
-        questionFigures: [
-          { xMin: 100, yMin: 200, xMax: 400, yMax: 500 },
-          { xMin: 102, yMin: 201, xMax: 399, yMax: 498 },
+        figures: [
+          { kind: "question", boundingBox: { xMin: 100, yMin: 200, xMax: 400, yMax: 500 } },
+          { kind: "question", boundingBox: { xMin: 102, yMin: 201, xMax: 399, yMax: 498 } },
         ],
-        solutionFigures: [],
         optionFigures: null,
         needsFigure: true,
       },
@@ -1165,8 +1186,7 @@ describe("v3 two-stage OCR: issue reconciliation", () => {
     const s2 = stage2([
       {
         path: ["1"],
-        questionFigures: [],
-        solutionFigures: [],
+        figures: [],
         optionFigures: null,
         needsFigure: false,
         noMatchingFigure: false,
@@ -1183,8 +1203,7 @@ describe("v3 two-stage OCR: issue reconciliation", () => {
     const s2 = stage2([
       {
         path: ["1"],
-        questionFigures: [],
-        solutionFigures: [],
+        figures: [],
         optionFigures: null,
         needsFigure: true,
         noMatchingFigure: false,
@@ -1204,8 +1223,7 @@ describe("v3 two-stage OCR: issue reconciliation", () => {
     const s2 = stage2([
       {
         path: ["1"],
-        questionFigures: [nativeBox],
-        solutionFigures: [],
+        figures: [{ kind: "question", boundingBox: nativeBox }],
         optionFigures: null,
         needsFigure: true,
         noMatchingFigure: false,

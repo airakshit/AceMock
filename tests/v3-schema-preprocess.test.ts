@@ -345,10 +345,17 @@ describe("v3 schema preprocessing (ported from v2)", () => {
       items: [
         {
           path: ["9"],
-          questionFigures: [
-            { xMin: "300", yMin: "400", xMax: "100", yMax: "200" },
+          figures: [
+            {
+              kind: "question",
+              boundingBox: {
+                xMin: "300",
+                yMin: "400",
+                xMax: "100",
+                yMax: "200",
+              },
+            },
           ],
-          solutionFigures: null,
           optionFigures: {
             "(a)": { xMin: "10", yMin: "20", xMax: "30", yMax: "40" },
             B: null,
@@ -360,8 +367,8 @@ describe("v3 schema preprocessing (ported from v2)", () => {
     });
 
     const item = parsed.items[0];
-    expect(item.questionFigures).toEqual([
-      { xMin: 100, yMin: 200, xMax: 300, yMax: 400 },
+    expect(item.figures).toEqual([
+      { kind: "question", boundingBox: { xMin: 100, yMin: 200, xMax: 300, yMax: 400 } },
     ]);
     expect(item.optionFigures?.A).toEqual({
       xMin: 10,
@@ -369,8 +376,19 @@ describe("v3 schema preprocessing (ported from v2)", () => {
       xMax: 30,
       yMax: 40,
     });
-    expect(item.questionFigures).toHaveLength(1);
-    expect(item.solutionFigures).toEqual([]);
+    expect(item.figures).toHaveLength(1);
+  });
+
+  it("stage-2: rejects a figure without a question/solution kind", () => {
+    const result = stage2RootSchema.safeParse({
+      items: [
+        {
+          path: ["9"],
+          figures: [{ boundingBox: { xMin: 1, yMin: 2, xMax: 3, yMax: 4 } }],
+        },
+      ],
+    });
+    expect(result.success).toBe(false);
   });
 
   it("stage-2: tolerates null items and normalizes them to an empty array", () => {

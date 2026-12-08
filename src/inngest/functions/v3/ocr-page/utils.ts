@@ -466,14 +466,10 @@ function rescaleNativeGroundingBoxes(items: Stage2Item[]): void {
 /** Collects every raw stage-2 box of one item as mutable records. */
 function collectStage2Boxes(item: Stage2Item): Record<string, unknown>[] {
   const boxes: Record<string, unknown>[] = [];
-  for (const figure of item.questionFigures ?? []) {
-    if (figure && typeof figure === "object") {
-      boxes.push(figure as unknown as Record<string, unknown>);
-    }
-  }
-  for (const figure of item.solutionFigures ?? []) {
-    if (figure && typeof figure === "object") {
-      boxes.push(figure as unknown as Record<string, unknown>);
+  for (const figure of item.figures ?? []) {
+    const box = figure?.boundingBox;
+    if (box && typeof box === "object") {
+      boxes.push(box as unknown as Record<string, unknown>);
     }
   }
   for (const option of Object.values(item.optionFigures ?? {})) {
@@ -788,7 +784,7 @@ export function pageHasAnalyzableEntities(
  * (native page-wide rescale or per-item repair). This is a pure copy.
  */
 function asBoundingBox(
-  box: Stage2Item["questionFigures"][number],
+  box: Stage2Item["figures"][number]["boundingBox"],
 ): BoundingBox | null {
   if (
     !box ||
@@ -896,8 +892,7 @@ export function mergeStage1AndStage2(
 
   /** Boxes stage 2 reported for the parts of one item (before overrides). */
   const countBoxes = (item: Stage2Item): number =>
-    (item.questionFigures?.length ?? 0) +
-    (item.solutionFigures?.length ?? 0) +
+    item.figures.length +
     Object.values(item.optionFigures ?? {}).filter(Boolean).length;
 
   // needsFigure=false and noMatchingFigure=true both invalidate whatever
@@ -914,8 +909,7 @@ export function mergeStage1AndStage2(
           } for ${describe} but still emitted boxes; ignoring them.`,
         );
       }
-      item.questionFigures = [];
-      item.solutionFigures = [];
+      item.figures = [];
       item.optionFigures = {
         A: undefined,
         B: undefined,
@@ -988,37 +982,32 @@ export function mergeStage1AndStage2(
     entityPath: string[] | undefined,
     describe?: string,
   ): SuperEntity["question"] | undefined => {
+    // Stage 2 already cleared contradictory output (needsFigure=false /
+    // noMatchingFigure=true), so any remaining boxes are the accepted ones.
+    // Every figure carries its own part, so a box can only ever bind to the
+    // question or the solution it was tagged for.
+    const stage2Figures = stage2Item?.figures.filter(
+      (figure) => figure.kind === field,
+    );
+
     if (!content) {
       // Stage 1 has no question/solution block at all. Stage 2 may still
       // report figures for it (model hallucination) — ignore them rather
       // than failing the whole page. Only warn so it's visible in logs.
-      if (stage2Item) {
-        const stage2Figures =
-          field === "question"
-            ? stage2Item.questionFigures
-            : stage2Item.solutionFigures;
-        if (stage2Figures?.length) {
-          console.warn(
-            `[v3-ocr] Stage-2 reported ${field} figures for ${describe ?? describeEntityPath(
-              entityPath,
-            )} but stage 1 has no ${field} block; ignoring those figures.` +
-              ` Stage-2 figures: ${JSON.stringify(stage2Figures)}`,
-          );
-        }
+      if (stage2Figures?.length) {
+        console.warn(
+          `[v3-ocr] Stage-2 reported ${field} figures for ${describe ?? describeEntityPath(
+            entityPath,
+          )} but stage 1 has no ${field} block; ignoring those figures.` +
+            ` Stage-2 figures: ${JSON.stringify(stage2Figures)}`,
+        );
       }
       return undefined;
     }
 
-    // Stage 2 already cleared contradictory output (needsFigure=false /
-    // noMatchingFigure=true), so any remaining boxes are the accepted ones.
-    const stage2Figures =
-      field === "question"
-        ? stage2Item?.questionFigures
-        : stage2Item?.solutionFigures;
-
     return {
       text: content.text,
-      figures: toBoundingBoxes(stage2Figures),
+      figures: toBoundingBoxes(stage2Figures?.map((figure) => figure.boundingBox)),
       marks: content.marks,
       subject: content.subject,
       answerValue: content.answerValue,

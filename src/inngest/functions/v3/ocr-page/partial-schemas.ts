@@ -758,17 +758,29 @@ export const stage2OptionFiguresSchema = z.preprocess(
   }),
 );
 
+/**
+ * One diagram stage 2 localized for a block, tagged with the part it belongs
+ * to. The tag lives ON the figure: stage 2 states "this box is the question's
+ * diagram" or "it is the solution's" once per box, instead of routing each box
+ * into one of two parallel arrays where a slip silently mis-attaches a diagram.
+ */
+export const stage2FigureSchema = z.object({
+  kind: z.enum(["question", "solution"]),
+  boundingBox: stage2BoundingBoxSchema,
+});
+
 /** Path null/omitted = the unlabeled continuation entity. */
 export const stage2ItemSchema = z.object({
   // Same coercion as stage 1 so echo paths survive number/null/empty issues
   // and stay bindable by pathKey.
   path: pathSchema,
-  questionFigures: z
-    .array(stage2BoundingBoxSchema)
-    .nullish()
-    .transform((value) => value ?? []),
-  solutionFigures: z
-    .array(stage2BoundingBoxSchema)
+  /**
+   * ONE ordered list of the diagrams found for this block, each carrying its
+   * own part. A box can therefore only ever bind to the question or solution
+   * its `kind` names.
+   */
+  figures: z
+    .array(stage2FigureSchema)
     .nullish()
     .transform((value) => value ?? []),
   optionFigures: stage2OptionFiguresSchema
@@ -831,6 +843,7 @@ export type PartialPageParseResult = z.infer<typeof pageSchema>;
 
 export type Stage2BoundingBox = z.infer<typeof stage2BoundingBoxSchema>;
 export type Stage2OptionFigures = z.infer<typeof stage2OptionFiguresSchema>;
+export type Stage2Figure = z.infer<typeof stage2FigureSchema>;
 export type Stage2Item = z.infer<typeof stage2ItemSchema>;
 export type Stage2BoundingBoxResult = z.infer<typeof stage2RootSchema>;
 
@@ -1227,17 +1240,24 @@ const stage2ItemJsonSchema = {
       description:
         'The supplied block\'s printed label chain, echoed VERBATIM (same labels, form and order): e.g. ["4","ii"]. Copy it from the supplied block list — never re-derive it from the page image. Null for the unlabeled continuation block at the page top. Exactly one item per supplied block.',
     },
-    questionFigures: {
+    figures: {
       type: ["array", "null"],
-      items: stage2BoundingBoxJsonSchema,
+      items: {
+        type: "object",
+        properties: {
+          kind: {
+            type: "string",
+            enum: ["question", "solution"],
+            description:
+              '"question" when the box is a diagram of the entity\'s question stem, "solution" when it is a diagram of the entity\'s solution block. Judge each part independently: a stem may need a figure while its algebraic solution does not, and vice versa.',
+          },
+          boundingBox: stage2BoundingBoxJsonSchema,
+        },
+        required: ["kind", "boundingBox"],
+        additionalProperties: false,
+      },
       description:
-        "ONE box per separate diagram belonging to the entity's question stem. The stem text is supplied: judge the need from it (explicit figure references, named drawn objects, data only a drawing supplies), then localize a diagram that matches its specified labels/shape/values. Empty array when the stem needs no figure or its diagram is not on THIS page (e.g. it sits on the other page of a split entity). Box every scattered piece that belongs to the stem.",
-    },
-    solutionFigures: {
-      type: ["array", "null"],
-      items: stage2BoundingBoxJsonSchema,
-      description:
-        "Same as questionFigures, for the entity's solution block — judged independently: a stem may need a figure while its algebraic solution does not, and vice versa.",
+        "ONE entry per separate diagram belonging to this block, each tagged with the part it belongs to. Use the supplied question/solution text to judge need (explicit figure references, named drawn objects, data only a drawing supplies), then localize a diagram that matches its specified labels/shape/values. Empty array when no supplied part needs a figure or the diagram is not on THIS page (e.g. it sits on the other page of a split entity). Report every scattered piece that belongs to a part as its own entry with the same kind.",
     },
     optionFigures: {
       ...stage2OptionFiguresJsonSchema,
@@ -1247,7 +1267,7 @@ const stage2ItemJsonSchema = {
     needsFigure: {
       type: ["boolean", "null"],
       description:
-        "YOUR analysis verdict — does this block's content REQUIRE a figure to be understood/answered, or assume one exists? Decided from the block's own printed text, never from where diagrams sit. True evidence: explicit figure references (\"from the figure\", \"as shown\"); named drawn objects (\"triangle ABC\", \"the shaded region\"); missing data only a drawing supplies (the correct option cannot be determined from the printed text alone). False evidence: fully self-contained text; options derivable by algebra over printed data; a nearby diagram whose labels do not appear in this text (adjacency is ZERO evidence — that figure belongs to a neighboring question). FALSE means the block needs no figure: all figure arrays empty/null, noMatchingFigure false.",
+        "YOUR analysis verdict — does this block's content REQUIRE a figure to be understood/answered, or assume one exists? Decided from the block's own printed text, never from where diagrams sit. True evidence: explicit figure references (\"from the figure\", \"as shown\"); named drawn objects (\"triangle ABC\", \"the shaded region\"); missing data only a drawing supplies (the correct option cannot be determined from the printed text alone). False evidence: fully self-contained text; options derivable by algebra over printed data; a nearby diagram whose labels do not appear in this text (adjacency is ZERO evidence — that figure belongs to a neighboring question). FALSE means the block needs no figure: the figures array empty, noMatchingFigure false.",
     },
     noMatchingFigure: {
       type: ["boolean", "null"],
@@ -1262,8 +1282,7 @@ const stage2ItemJsonSchema = {
   },
   required: [
     "path",
-    "questionFigures",
-    "solutionFigures",
+    "figures",
     "optionFigures",
     "needsFigure",
     "noMatchingFigure",
