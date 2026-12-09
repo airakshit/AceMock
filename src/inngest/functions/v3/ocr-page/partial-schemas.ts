@@ -680,9 +680,17 @@ export const pageSchema = z
     hasAnyFigure: booleanSchema,
     /** Page TOP edge: does it continue content, what label is printed, and
      *  the pathless content itself when the label was not repeated. */
-    top: pageTopSchema.nullish().transform(
-      (value) => value ?? { cutoff: false, firstLabelPath: null, continuation: null },
-    ),
+    top: pageTopSchema.nullish().transform((value) => {
+      const top = value ?? {
+        cutoff: false,
+        firstLabelPath: null,
+        continuation: null,
+      };
+      // The fragment IS the cut: one fact, one field. `cutoff` is derived so a
+      // page can never report a clean top edge while carrying a continuation —
+      // the model is no longer asked to answer the same question twice.
+      return { ...top, cutoff: top.cutoff || top.continuation != null };
+    }),
     /** Page BOTTOM edge: last printed path, and whether it is cut. */
     bottom: pageBottomSchema.nullish().transform(
       (value) => value ?? { lastLabelPath: null, lastPieceCutOff: false },
@@ -1092,16 +1100,11 @@ const partialOCRRawJsonSchema = {
     top: {
       type: "object",
       properties: {
-        cutoff: {
-          type: "boolean",
-          description:
-            "True when this page OPENS mid-content: the top of the page continues something from the previous page. False when the page starts cleanly (a fresh entity, a section header, or a header/cover). The continuation's content still goes in `entities` (as the FIRST entity), never anywhere else.",
-        },
         firstLabelPath: {
           type: ["array", "null"],
           items: { type: "string" },
           description:
-            'Printed label chain visible at the page TOP, VERBATIM (e.g. ["4"]). When cutoff is true and the printer repeated the entity label, echo it here and put it on that first entity\'s "path" too. Null when no label is printed at the top (unlabelled continuation) or the page has no labelled content.',
+            'Printed label chain visible at the page TOP, VERBATIM (e.g. ["4"]). When the page opens mid-content and the printer repeated the entity label, echo it here and put it on that first entity\'s "path" too. Null when no label is printed at the top (unlabelled continuation) or the page has no labelled content.',
         },
         continuation: {
           type: ["object", "null"],
@@ -1120,7 +1123,7 @@ const partialOCRRawJsonSchema = {
             'Content at the page TOP that continues an entity from the previous page AND re-prints NO label: the same shape as one entity without "path", plus "continues". Transcribe everything visible there — question stem, solution body, the tail of an option list (labels included when printed), answer row, or passage — exactly as printed. It is NOT an entity: never repeat it in "entities", and never put it here when the printer DID repeat the label (then it is an ordinary entity under that path).',
         },
       },
-      required: ["cutoff", "firstLabelPath", "continuation"],
+      required: ["firstLabelPath", "continuation"],
       additionalProperties: false,
     },
     bottom: {

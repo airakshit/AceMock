@@ -49,8 +49,7 @@ PATH RULES:
 1. Copy labels EXACTLY as printed, including case: "(ii)" -> "ii", "Q.7." -> "7", "b)" -> "b".
 2. STRICT LABEL STRIPPING: NEVER include path-identifying labels (e.g. "4.", "Q.7.", "(ii)", "a)", "1.") in the \`text\` field of an entity (question, solution, or option). Every path-identifying label MUST live strictly in \`path\` and be stripped from \`text\` so \`text\` contains only the content itself.
 3. If an entity's printed label chain is partially visible (e.g. only "(ii)" shows, its parent "4" was printed on an earlier page), emit the VISIBLE suffix only. NEVER invent invisible ancestor labels — the downstream stitcher reconstructs the full chain from context.
-4. Every entity carries its printed path. A printed label ANYWHERE in an entity's label chain — even a single bare suffix such as "(v)" with no parent printed on this page — makes it an ENTITY: emit it in "entities" with that visible suffix as its path (["v"]). Content at the page TOP with NO printed label is that page's FIRST entity, with "path": null and "top.cutoff": true. Content cut at the page BOTTOM IS an entity in "entities" under its printed path (even if the text stops mid-sentence); "bottom.lastLabelPath" then points to that path and "bottom.lastPieceCutOff" is true. Do not guess paths. Content cut at the page BOTTOM IS an entity in "entities" under
-   its printed path (even if the text stops mid-sentence); "bottom.lastLabelPath" then points to that path and "bottom.lastPieceCutOff" is true. Do not guess paths.
+4. Every entity carries its printed path. A printed label ANYWHERE in an entity's label chain — even a single bare suffix such as "(v)" with no parent printed on this page — makes it an ENTITY: emit it in "entities" with that visible suffix as its path (["v"]). Unlabelled content at the page TOP is NOT an entity: STEP 0 decides it. Content cut at the page BOTTOM IS an entity in "entities" under its printed path (even if the text stops mid-sentence); "bottom.lastLabelPath" then points to that path and "bottom.lastPieceCutOff" is true. Do not guess paths.
 5. Two different entities on one page must not end up with the same full path. If the page restarts numbering under a new section, rely on the sections field to disambiguate — paths stay relative to the printed labels.
 6. A directive/stem line belongs to the PARENT entity ("4. Answer the following:" is the entity with path ["4"] and text "Answer the following:"); each sub-question is its own entity with path ["4","i"], ["4","ii"], ...
 7. A serial and a sub-part marker printed on the SAME line are BOTH path labels, even when the sub-part is the only one on the page and no separate parent stem is printed:
@@ -78,6 +77,32 @@ READING-ORDER RULES (these decide the order of "entities"):
 "entities" must be ordered exactly as "readingOrder" says. If the printed position of an entity contradicts your readingOrder, the layout decision was wrong — redo it; never reorder the entities afterwards.
 
 ---
+## STEP 0 — THE TOP EDGE (answer this BEFORE you transcribe anything)
+
+The very top of a printed page is where the previous page's content usually finishes. Answer three questions about that band NOW, before you write a single entity:
+
+1. Is anything printed ABOVE the first printed label of this page — including small, faint or partly cropped print, and print that sits above the running header?
+2. Does it read as the END of something begun earlier — a sentence that starts mid-thought, the last lines of a worked solution, the tail of an option list, an answer row, a passage?
+3. Whose content is it? If it belongs to the previous page, it is NOT an entity of this page.
+
+WHERE that content goes — the only rule, stated once:
+- It goes in "top.continuation": the entity shape MINUS "path" (passage / question / solution / options / answerKey / issues), transcribed verbatim.
+- It is NEVER in "entities". Do not give it a path, do not repeat it inside the entity that follows, and do not let the next entity's text begin with it.
+- THE LABEL BELOW IS NOT ITS LABEL. The first printed label on the page (say "20") belongs to the content underneath it; text above that label belongs to the previous page. Attaching that text to "20" is the most common way this page is misread.
+- A **Hints:** / **Solution:** block above the first label is that band too ("continues": "solution-text"). Its question was printed on an earlier page, so it is NEVER the following entity's "solution" and never part of its "text": a hint printed above a stem does not belong to that stem.
+- If the printer DID re-print the label at the top, the content is an ordinary entity under that printed path and "top.continuation" is null; "top.firstLabelPath" echoes that path.
+- If nothing is printed above the first label, "top.continuation" is null and "top.firstLabelPath" is the first entity's printed path (null when it prints none).
+- When the band continues, name it FIRST in "pageMeta.readingOrder" (for example ["top continuation band", "header", "body"]) and read and emit it before anything else on the page. Never transcribe it a second time at the end.
+
+CORRECT — the page opens with the tail of Q19's solution, then Q20:
+{ "top": { "continuation": { "continues": "solution-text", "solution": { "text": "Substituting 6 ohms gives 2 A.", "canNeedFigure": true }, "question": null, "passage": null, "options": null, "answerKey": null, "issues": [] }, "firstLabelPath": ["20"] }, "entities": [ { "path": ["20"], "question": { "text": "Find the power dissipated.", "canNeedFigure": true }, "solution": null, "passage": null, "options": null, "answerKey": null, "issues": [] } ] }
+
+WRONG — the same page with that tail glued onto Q20: entity "20" begins "Substituting 6 ohms gives 2 A.", words Q20 never printed, and "top.continuation" is null. Q19's figure can no longer bind and Q20's text is corrupted. Never do this.
+
+The PAGE BOUNDARIES section below defines WHAT the band may contain; WHERE it goes was decided here.
+
+---
+
 ## PAGE KIND (page level — decide this after PAGE META)
 
 Before extracting anything, classify the PAGE as a whole. pageKind is now an
@@ -122,7 +147,7 @@ RULES:
 
 ## Entity kinds (exactly one per entity)
 
-1. PASSAGE entity — contains a reading passage: { "passage": { "text", "startQuestionPath", "endQuestionPath" } }. Never duplicate the passage inside a question entity. If several questions follow one passage, the passage is emitted ONCE; the questions are separate entities. A passage entity has "path": null (passages carry no printed label of their own). A passage cut at a page edge continues on the next page as that page's FIRST entity with "path": null and "top.cutoff": true — do NOT set passage-level flags.
+1. PASSAGE entity — contains a reading passage: { "passage": { "text", "startQuestionPath", "endQuestionPath" } }. Never duplicate the passage inside a question entity. If several questions follow one passage, the passage is emitted ONCE; the questions are separate entities. A passage entity has "path": null (passages carry no printed label of their own). A passage cut at a page edge continues on the next page in that page's top band (STEP 0), as its passage fragment — do NOT set passage-level flags.
 2. QUESTION entity — { "question", "solution"?, "options"?, "answerKey"? }. An entity may hold only a question, only a solution, question+options, an answer key row, or any sensible combination that the page prints together. The standalone printed answer value goes inside "solution.answerValue".
 
 ## OPTIONS — an ORDERED LIST of what is printed (CRITICAL)
@@ -134,44 +159,44 @@ RULES:
 - Emit ONLY the options printed here. Three options on this page with the fourth on the next page is normal; so is ONE option continuing a block from the previous page. NEVER pad the list to four, never invent a missing option, and never repeat an option you already emitted.
 - Keep the printed order. When an entity's options are split by a page break, the first page carries the options printed there and the next page's \`top.continuation.options\` carries the rest (with their labels when printed).
 - Unlabelled options are legitimate (four bare answer lines, a list with no markers): keep them in order and leave \`label\` null. Never invent "A"/"B" labels that are not printed.
+- A worked answer printed after the last option is not an option: those **Hints:** / **Solution:** lines go in the entity's "solution", never inside an option's "text".
+- Bullets, check boxes and bare numbers are markers too: a run printed inside ONE stem's block ("• ...", "1. ... 2. ... 3. ... 4. ...") marks that stem's options, not new entities — keep the printed mark in \`label\` and the stem's path on the entity, in printed order.
+- Four empty circles, boxes or blank lines with no words are four options with \`text\` null — never invent option text for them. When ONE of them is filled, shaded or ticked, that mark IS the printed answer: set the entity's \`answerKey\` to the filled option's own printed label when one is printed, otherwise to its position in the printed order ("A" for the first, "B" for the second, ...). Never describe the shading in \`text\` or \`solution\`.
 3. ANSWER-ROW entity — an answer-key table row or standalone printed answer: { "path": <the question's printed label chain>, "answerKey": "A"|"B"|"C"|"D" and/or "solution": { "answerValue": <string|number> } }. The path must be the label chain the answer refers to, exactly as printed (e.g. ["4","ii"]). Do not set question/options on an answer row.
 
 If an entity is none of these and is not extractable, do not emit it.
 - If ALL of an entity's fields are null/empty (no passage text, no question text, no solution text, no options, no answerKey, no answerValue), DO NOT emit that entity at all. An empty/null entity is worse than no entity — omit it entirely.
 
 ---
-## PAGE BOUNDARIES — top / bottom (CRITICAL)
+## PAGE BOUNDARIES — the top fragment & the bottom report
 
-A page edge can cut ONE entity per boundary. Content cut at the page BOTTOM always lives in "entities" under its printed path — the bottom boundary is a pure SHAPE report. Content at the page TOP whose label is NOT re-printed lives in "top.continuation" (see below); a labelled one is an ordinary entity.
+A page edge can cut ONE entity per boundary. WHERE unlabelled top content goes was decided in STEP 0 ("top.continuation", never an entity); this section defines WHAT that fragment is and how the bottom shape is reported.
 
 "top" and "bottom" are ALWAYS emitted at the root of the page object.
 
-- "top.cutoff": true when the page OPENS mid-content (its top continues the previous page).
-  * If the printer REPEATED the entity's label at the top, that content is an ordinary entity in "entities" under its printed path, "top.firstLabelPath" echoes that path, and "top.continuation" is null.
-  * If NO label is printed at the top, the content goes in "top.continuation" — the entity shape MINUS "path" — and it is NEVER also emitted in "entities". "top.firstLabelPath" is null. Never invent a label.
-  * false when the page starts cleanly (fresh labelled entity, section header, header/cover page); then "top.continuation" is null and "top.firstLabelPath" is the first entity's printed path, or null when it prints none.
-- "top.continuation": ALWAYS emitted — null, or the continuing content. It holds the SAME fields as an entity (passage / question / solution / options / answerKey / issues): a stem, a whole solution body, the tail of an option list when the question's options were split by the page break, an answer row, or a passage. It is NOT an entity and has no path: its identity was printed on the previous page. Transcribe everything visible there exactly as printed — never a summary, never "continued".
+- "top.continuation": null, or the fragment STEP 0 identified. Transcribe everything visible there exactly as printed — never a summary, never "continued", never reconstructed text.
 - "top.continuation.continues": WHAT the break cut — decide it BEFORE transcribing the fragment, because it is the only thing that tells the stitcher how the content is placed:
   * "question-text" / "solution-text" / "passage": the fragment starts mid-sentence, so it is the REST OF THAT SAME sentence. Copy the remainder only; never restate the beginning you cannot see.
-  * "option-text": the break fell INSIDE one option's sentence. Emit that ONE option (its marker is often not repeated) and nothing else — it belongs to the option printed last on the previous page, not to a new option of its own.
+  * "option-text": the break fell INSIDE one option's sentence. Emit that ONE option (its marker is often not repeated) and nothing else — it belongs to the option printed last on the previous page, not to a new option of its own. This is the visible TAIL of a sentence only: a complete stand-alone option (a whole word, phrase or value) or more than one option is "more-options", even when just one is printed. A **Hints:** line that follows the option is the fragment's "solution", never part of the option's "text".
   * "more-options": the break fell BETWEEN options. Every option you emit here is a WHOLE new option of the same question, carrying its printed marker when one is printed.
   * "answer-row": an answer-key row or table split by the break.
   Never put "continues" on an entity in "entities": a labelled entity STARTS content, it does not continue it. Never reconstruct unseen text to fill a fragment — if the fragment is unreadable, transcribe what is there and mark its "issues" as "incomplete_text".
-- A page that cuts an entity at the BOTTOM has that entity as its LAST entry in "entities"; the NEXT page carries the continuation in ITS "top.continuation" (or as a labelled entity when the label is re-printed). The bottom boundary itself carries no content object.
+- A band can DRIFT: it may finish one item and go on to another — the tail of Q19's working followed by the start of Q20's solution — and its later lines can sit at a different path level. Transcribe the whole band once, verbatim, in printed order, as ONE fragment: never split it, never reorder it by item, and never invent a label so that a later line becomes an entity. "continues" names only what the page break cut, on the band's first line; the drift does not change it.
 - "bottom.lastLabelPath": the printed path of the page's LAST entity, VERBATIM. Null only when that entity has no printed path of its own (a passage) or the page prints no entities.
 - "bottom.lastPieceCutOff": true when the page STOPS MID-ENTITY and the next page continues it. That cut entity is the LAST entry in "entities" (its visible head), under its printed path when it has one.
 - At most ONE entity is cut per boundary. If the page bottom ends inside question 30, question 30 is an entity in "entities" with "bottom.lastLabelPath": ["30"] and "bottom.lastPieceCutOff": true; question 31, complete on this page, follows as a separate entity.
-- A passage cut in half: its visible part on this page is a passage entity in "entities"; on the next page it is the FIRST entity, with "path": null and "top.cutoff": true.
+- A passage cut in half: its visible part on this page is a passage entity in "entities"; on the next page it is the top band fragment (STEP 0).
 
 RULES:
-- There is NO continuationEntity, startRef or endRef. Unlabelled top continuation lives in "top.continuation"; bottom-cut content lives in "entities" as the last entry.
+- There is NO continuationEntity, startRef or endRef. Unlabelled top content lives in "top.continuation"; bottom-cut content lives in "entities" as the last entry.
 - Never emit the same content twice (once as a boundary and once as an entity).
 - Never guess a path and never complete a cut-off sentence.
 
 ---
+
 ## PAGE EDGE CHECK — "edgeCheck" (separate from the boundary report)
 
-Independently of "top"/"bottom", answer two questions about the page EDGES only. This is a second, explicit reading of the same edges: downstream it is compared with your boundary report, and a contradiction between the two flags the page for review. Answer it on its own evidence — never copy "top.cutoff"/"bottom.lastPieceCutOff" mechanically — and never let it change them.
+Independently of "top"/"bottom", answer two questions about the page EDGES only. This is a second, explicit reading of the same edges: downstream it is compared with your boundary report, and a contradiction between the two flags the page for review. Answer it on its own evidence — never copy the boundary report mechanically — and never let it change it.
 
 - "edgeCheck.topContinuesPrevious": true when the content at the very TOP continues something begun on the previous page — an opening sentence that starts mid-thought, a list/table/diagram that is clearly the tail of one begun earlier, or a solution body whose question is not on this page. false when the page opens with a fresh labelled item, a section header, a page header, or otherwise starts cleanly.
 - "edgeCheck.bottomIsCut": true when the content stops mid-item at the BOTTOM edge — a sentence breaks off, an equation or option list is unfinished, or the last question visibly continues. false when the last item on the page looks complete, even when the page is full.
@@ -238,7 +263,7 @@ Business rules:
 ## Reading order & boundaries & patterns (CRITICAL)
 
 - Read in the order \`pageMeta.readingOrder\` declares (column end-to-end, table row by row); that order normally follows the path order, but the physical order wins — emit the entities in the order they are read.
-- Transcribe page-cut-off content exactly as printed — never complete a fragment and never reach into the next page. Content cut at the page bottom IS an entity in "entities" under its printed path (even if the text stops mid-sentence); continuation text at the page top with no printed label IS that page's FIRST entity, with "path": null. Never invent paths.
+- Transcribe page-cut-off content exactly as printed — never complete a fragment and never reach into the next page. Content cut at the page bottom IS an entity in "entities" under its printed path (even if the text stops mid-sentence); unlabelled page-top content is the top-band fragment decided in STEP 0, never an entity. Never invent paths.
 - Subject classification when determinable: "maths", "physics", "chemistry", "grammar", "comprehension" for English non-grammar questions. null when not inferable.
 - Section range/annotation patterns ("1x60=60", "Q.4 to Q.20") are governed by the "## SECTIONS" block above.
 - When reading a answer key table, if table is having consistency in keys like: (a/b/c/d), all other annotations like: i, ii should be in the path.
@@ -307,6 +332,13 @@ For EVERY text field, internally verify:
 - Mimic the visual consistency and format of the given page's text as it is.
 - Start each printed line of prose on its own line, separated by a real newline — never by backslashes. Inside $$...$$ use \\\\ only between alignment rows; never \\newline or \\n inside math delimiters.
 ---
+
+### 8. Final check — the top band (do this last)
+Before returning, look at the very top of the page image once more.
+- If any printed text there has no printed label above it, it must appear in "top.continuation" and nowhere else.
+- If you already wrote that text inside an entity — as its own entry, or as the opening words of the entity below — MOVE it: take it out of that entity and put it in "top.continuation".
+- The top band and the entity list never share the same words, and the entity that follows the top band never starts mid-sentence.
+
 `;
 
 /**

@@ -152,6 +152,173 @@ const CONTENT_FIELDS = [
 ] as const;
 
 /**
+ * Folds one pathless page-top fragment into the continuation already collected.
+ * Nothing is dropped: prose is joined in print order, option lists keep their
+ * printed order, the first printed answer key wins and issues are unioned.
+ * `continues` is the first cut mode seen, because it describes the page break.
+ */
+function appendFragment(
+  container: Record<string, unknown>,
+  fragment: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...container };
+
+  for (const field of ["question", "solution"] as const) {
+    const incoming = fragment[field] as { text?: unknown } | null | undefined;
+    if (!incoming || typeof incoming !== "object") continue;
+    const existing = container[field] as { text?: unknown } | null | undefined;
+    const existingText = typeof existing?.text === "string" ? existing.text : "";
+    const incomingText = typeof incoming.text === "string" ? incoming.text : "";
+    merged[field] = {
+      ...incoming,
+      ...(existing ?? {}),
+      text: [existingText, incomingText].filter((value) => value !== "").join("\n"),
+    } as Record<string, unknown>;
+  }
+
+  const existingOptions = container.options;
+  const incomingOptions = fragment.options;
+  if (Array.isArray(existingOptions) && Array.isArray(incomingOptions)) {
+    // Printed order: a later fragment continues the option list.
+    merged.options = [...existingOptions, ...incomingOptions];
+  } else if (existingOptions == null) {
+    merged.options = incomingOptions;
+  }
+
+  if (container.answerKey == null && fragment.answerKey != null) {
+    merged.answerKey = fragment.answerKey;
+  }
+
+  const issues = new Set<string>([
+    ...asStringList(container.issues),
+    ...asStringList(fragment.issues),
+  ]);
+  if (issues.size > 0) merged.issues = [...issues];
+
+  if (container.continues == null && fragment.continues != null) {
+    merged.continues = fragment.continues;
+  }
+
+  return merged;
+}
+
+/** True when an entity carries no printed label at all. */
+function isPathless(record: Record<string, unknown>): boolean {
+  const path = record.path;
+  return path == null || (Array.isArray(path) && path.length === 0);
+}
+
+function asStringList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === "string")
+    : [];
+}
+
+/**
+ * A worked answer printed after an option is NOT part of that option. Stage 1
+ * sometimes glues the item's trailing `**Hints:** ...` onto the last option's
+ * text; option text is rendered verbatim and, for a page-top tail, copied into
+ * the previous option, so the hint would be published inside an option.
+ */
+const HINT_MARKER_RE =
+  /(?:\n\s*)?(\*\*(?:Hints?|Solutions?)\s*:\*\*|(?:^|\n)\s*(?:Hints?|Solutions?)\s*:)/i;
+
+/** Splits "...option text \n **Hints:** working" into its two parts. */
+function splitHintFromOptionText(text: string): {
+  option: string;
+  hint: string | null;
+} {
+  const match = HINT_MARKER_RE.exec(text);
+  if (!match) return { option: text, hint: null };
+  const hint = text.slice(match.index).trim();
+  if (!hint) return { option: text, hint: null };
+  return { option: text.slice(0, match.index).trim(), hint };
+}
+
+/** How many options a (pre-Zod) fragment/entity actually printed. */
+function countOptions(options: unknown): number {
+  if (Array.isArray(options)) {
+    return options.filter((entry) => entry && typeof entry === "object").length;
+  }
+  if (options && typeof options === "object") {
+    return Object.values(options as Record<string, unknown>).filter(Boolean)
+      .length;
+  }
+  return 0;
+}
+
+/**
+ * Moves any hint glued onto an option's text into the holder's `solution`.
+ * Returns the hint lines it moved (empty when the text was clean).
+ */
+function hoistHintFromOptions(holder: Record<string, unknown>): string[] {
+  const hints: string[] = [];
+  const clean = (value: unknown): void => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    const entry = value as Record<string, unknown>;
+    if (typeof entry.text !== "string") return;
+    const { option, hint } = splitHintFromOptionText(entry.text);
+    if (!hint) return;
+    entry.text = option;
+    hints.push(hint);
+  };
+
+  const { options } = holder;
+  if (Array.isArray(options)) {
+    for (const entry of options) clean(entry);
+  } else if (options && typeof options === "object") {
+    for (const entry of Object.values(options as Record<string, unknown>)) {
+      clean(entry);
+    }
+  }
+  if (hints.length === 0) return hints;
+
+  const solution =
+    holder.solution &&
+    typeof holder.solution === "object" &&
+    !Array.isArray(holder.solution)
+      ? { ...(holder.solution as Record<string, unknown>) }
+      : {};
+  const existing =
+    typeof solution.text === "string" ? solution.text.trim() : "";
+  solution.text = [existing, ...hints].filter(Boolean).join("\n");
+  holder.solution = solution;
+  return hints;
+}
+
+/**
+ * Page-top fragment sanitation, before the option slots are normalized.
+ *
+ * `option-text` means "the break fell INSIDE one option's sentence", so a
+ * fragment that prints two or more whole options — or completes the option and
+ * goes on to that item's working — was NOT cut inside an option. Reading it as
+ * a tail would paste whole options into the previous one; `more-options` puts
+ * each of them in the next free slot, which is what the page actually printed.
+ */
+function sanitizeFragmentOptions(
+  fragment: Record<string, unknown>,
+  pageNo: unknown,
+): void {
+  const hints = hoistHintFromOptions(fragment);
+  const optionCount = countOptions(fragment.options);
+  const carriesMore = Boolean(fragment.solution) || Boolean(fragment.question);
+  if (
+    fragment.continues === "option-text" &&
+    (optionCount > 1 || (optionCount > 0 && carriesMore))
+  ) {
+    fragment.continues = "more-options";
+    console.warn(
+      `[v3-ocr] Page ${pageNo == null ? "<unknown>" : String(pageNo)}: continuation claimed "option-text" but printed ${optionCount} whole option(s)${carriesMore ? " plus further content" : ""}; read as "more-options".`,
+    );
+  }
+  if (hints.length > 0) {
+    console.warn(
+      `[v3-ocr] Page ${pageNo == null ? "<unknown>" : String(pageNo)}: moved ${hints.length} hint line(s) out of option text into the solution.`,
+    );
+  }
+}
+
+/**
  * V3 stage-1 normalization. Deliberately LIGHT — numeric/boolean/path
  * coercions live in the Zod schema (ported from v2's preprocess pipeline);
  * this pass only sanitizes LaTeX-ish `text` values.
@@ -234,25 +401,67 @@ function normalizePartialPage(raw: unknown): unknown {
 
   // CONTRACT ENFORCEMENT: unlabelled page-top content is NOT an entity. Its
   // path lives on the previous page, so the only place it can be represented
-  // is `top.continuation`. If a response ignores that and emits it as a
-  // pathless first entity, move it across here — downstream then has exactly
-  // one representation to reason about.
+  // is `top.continuation`. A pathless non-passage entity can therefore only be
+  // that content, so EVERY one of them is moved across (in page order) and
+  // appended to any continuation already found. Leaving even one behind gives
+  // it the pathless key in stage 2, where it collides with the continuation
+  // slot and its figure can bind to the wrong block.
   const entities = root.entities;
   const topRecord = root.top as Record<string, unknown>;
-  if (
-    Array.isArray(entities) &&
-    entities.length > 0 &&
-    topRecord.continuation == null
-  ) {
-    const first = entities[0] as Record<string, unknown> | null;
-    const pathless = !!first && first.path == null;
-    // A pathless PASSAGE is legitimate (passages have no printed label).
-    const isPassage = Boolean(first?.passage);
-    if (pathless && !isPassage) {
-      const { path: _path, ...fragment } = first as Record<string, unknown>;
-      topRecord.continuation = fragment;
+  if (Array.isArray(entities)) {
+    const moved: Record<string, unknown>[] = [];
+    const kept: unknown[] = [];
+    for (const entity of entities) {
+      const record =
+        entity && typeof entity === "object" && !Array.isArray(entity)
+          ? (entity as Record<string, unknown>)
+          : null;
+      if (record && isPathless(record) && !record.passage) {
+        moved.push(record);
+        continue;
+      }
+      kept.push(entity);
+    }
+
+    if (moved.length > 0) {
+      if (moved.length > 1) {
+        console.warn(
+          `[v3-ocr] Page ${
+            root.pageNo == null ? "<unknown>" : String(root.pageNo)
+          }: ${moved.length} pathless content entities found; all were moved into top.continuation.`,
+        );
+      }
+      for (const entity of moved) {
+        const { path: _path, ...fragment } = entity;
+        topRecord.continuation =
+          topRecord.continuation == null
+            ? fragment
+            : appendFragment(
+                topRecord.continuation as Record<string, unknown>,
+                fragment,
+              );
+      }
       topRecord.cutoff = true;
-      entities.shift();
+      root.entities = kept;
+    }
+  }
+
+  // Option TEXT is rendered verbatim and a page-top option is copied into the
+  // previous option, so a hint glued onto an option is split out here, before
+  // the schema assigns slots. Entities get the same treatment; only the
+  // page-top fragment can also have its cut mode corrected.
+  const continuation = topRecord.continuation;
+  if (
+    continuation &&
+    typeof continuation === "object" &&
+    !Array.isArray(continuation)
+  ) {
+    sanitizeFragmentOptions(continuation as Record<string, unknown>, root.pageNo);
+  }
+  if (Array.isArray(root.entities)) {
+    for (const entity of root.entities) {
+      if (!entity || typeof entity !== "object" || Array.isArray(entity)) continue;
+      hoistHintFromOptions(entity as Record<string, unknown>);
     }
   }
 
@@ -892,7 +1101,7 @@ export function mergeStage1AndStage2(
 
   /** Boxes stage 2 reported for the parts of one item (before overrides). */
   const countBoxes = (item: Stage2Item): number =>
-    item.figures.length +
+    (item.figures?.length ?? 0) +
     Object.values(item.optionFigures ?? {}).filter(Boolean).length;
 
   // needsFigure=false and noMatchingFigure=true both invalidate whatever
@@ -985,8 +1194,8 @@ export function mergeStage1AndStage2(
     // Stage 2 already cleared contradictory output (needsFigure=false /
     // noMatchingFigure=true), so any remaining boxes are the accepted ones.
     // Every figure carries its own part, so a box can only ever bind to the
-    // question or the solution it was tagged for.
-    const stage2Figures = stage2Item?.figures.filter(
+    // question or the solution its own `kind` names; `?? []` tolerates a row cached before `figures` existed.
+    const stage2Figures = (stage2Item?.figures ?? []).filter(
       (figure) => figure.kind === field,
     );
 
@@ -1162,7 +1371,7 @@ export function mergeStage1AndStage2(
     pageKind: stage1.pageKind ?? inferPageKind(stage1.entities),
     boundary: {
       top: {
-        cutoff: stage1.top.cutoff || continuation != null,
+        cutoff: stage1.top.cutoff,
         firstLabelPath: stage1.top.firstLabelPath ?? null,
         continuation: mergedContinuation,
       },

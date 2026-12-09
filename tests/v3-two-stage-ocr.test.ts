@@ -346,7 +346,7 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     ]);
   });
 
-  it("keeps only the first unlabeled content entity (one null stage-2 slot)", () => {
+  it("merges every unlabeled content entity into the single null stage-2 slot", () => {
     const ambiguous = stage1({
       pageNo: 1,
       isRelevant: true,
@@ -373,7 +373,7 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     });
 
     expect(collectStage2Entities(ambiguous)).toEqual([
-      { path: null, questionText: "q1" },
+      { path: null, questionText: "q1\nq2" },
     ]);
   });
 
@@ -522,7 +522,7 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     expect(merged.entities[0].question?.figures).toEqual([unitBox]);
   });
 
-  it("keeps two unlabeled entities when stage 2 reports nothing (no false failures)", () => {
+  it("merges two unlabeled entities and reports no false failures", () => {
     // Only the FIRST pathless entity is sent to stage 2. With no stage-2
     // items at all there is no verdict to record — the page never fails and
     // neither entity is marked unresolved.
@@ -552,16 +552,16 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     });
 
     const merged = mergeStage1AndStage2(s1, { items: [] });
-    // The first pathless entity becomes the page-top continuation; the second
-    // is noise that stays put (only ONE continuation can be addressed).
-    expect(merged.boundary.top.continuation?.question?.text).toBe("q1");
+    // Both pathless blocks are the page-top continuation, so they are folded
+    // into the ONE slot stage 2 can address: nothing is dropped, and no
+    // unidentifiable entity is left behind in "entities".
+    expect(merged.boundary.top.continuation?.question?.text).toBe("q1\nq2");
     expect(merged.boundary.top.continuation?.question?.figures).toEqual([]);
-    expect(merged.entities).toHaveLength(1);
-    expect(merged.entities[0].question?.figures).toEqual([]);
-    expect(merged.entities[0].figureNotFound).toBeUndefined();
+    expect(merged.boundary.top.continuation?.figureNotFound).toBeUndefined();
+    expect(merged.entities).toEqual([]);
   });
 
-  it("binds one unlabeled stage-2 item to the first pathless entity only", () => {
+  it("binds the single null stage-2 item to the merged continuation", () => {
     const s1 = stage1({
       pageNo: 1,
       isRelevant: true,
@@ -595,12 +595,12 @@ describe("v3 two-stage OCR: collectStage2Entities", () => {
     ]);
 
     const merged = mergeStage1AndStage2(s1, s2);
-    // The null item binds deterministically to the continuation; the leftover
-    // pathless entity must not inherit the same boxes.
+    // The null item binds to the merged continuation — the only block it can
+    // address — and no second pathless block survives to inherit its boxes.
     expect(merged.boundary.top.continuation?.question?.figures).toEqual([
       unitBox,
     ]);
-    expect(merged.entities[0].question?.figures).toEqual([]);
+    expect(merged.entities).toEqual([]);
   });
 });
 
