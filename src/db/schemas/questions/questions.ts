@@ -39,12 +39,11 @@ export const questionDifficutlyEnum = pgEnum("question_difficulty_enum", [
  *                      could not reconstruct it)
  */
 export const FAILURE_REASONS = [
-  "missing question",
-  "missing option",
-  "missing solution",
-  "missing answer key",
-  "figure_unresolved",
-  "incomplete_text",
+  "incomplete_question", // When question text is missing/incomplete
+  "incomplete_option", // When options are less than 4, is missing
+  "incomplete_solution", // When solution incomplete/missing
+  "missing_answer_key", // When no answer key or correct option is there
+  "figure_unresolved", // When figure is unresolved.
 ] as const;
 
 export type QuestionFailureReason = (typeof FAILURE_REASONS)[number];
