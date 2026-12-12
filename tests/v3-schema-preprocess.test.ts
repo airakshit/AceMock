@@ -12,14 +12,13 @@ import { parsePartialStructuredOCR } from "../src/inngest/functions/v3/ocr-page/
  */
 describe("v3 schema preprocessing (ported from v2)", () => {
   const basePage = {
-    pageNo: 1,
     isRelevant: true,
     hasAnyFigure: false,
-    top: { cutoff: false, firstLabelPath: null },
+    top: { firstLabelPath: null },
     bottom: { lastLabelPath: null, lastPieceCutOff: false },
   };
 
-  it("normalizes option keys: (a)/a./b) -> A/B, numeric (1)..(4) -> A..D", () => {
+  it("cleans printed option labels: (a) -> A, text order kept", () => {
     const parsed = pageSchema.parse({
       ...basePage,
       entities: [
@@ -30,18 +29,17 @@ describe("v3 schema preprocessing (ported from v2)", () => {
             needsFigure: false,
             isStandalone: true,
           },
-          options: {
-            "(a)": { text: "one", needsFigure: false },
-            "2": { text: "two", needsFigure: false },
-          },
+          options: [
+            { label: "(a)", text: "one" },
+            { label: "2", text: "two" },
+          ],
         },
       ],
     });
 
     const options = parsed.entities[0].options!;
-    expect(Object.keys(options).sort()).toEqual(["A", "B"]);
-    expect(options.A?.text).toBe("one");
-    expect(options.B?.text).toBe("two");
+    expect(options.map((option) => option.text)).toEqual(["one", "two"]);
+    expect(options[0]?.label).toBe("A");
   });
 
   it("cleans answerKey decorations and uppercases", () => {
@@ -217,7 +215,6 @@ describe("v3 schema preprocessing (ported from v2)", () => {
 
   it("coerces the page boundary and defaults a missing one", () => {
     const page = (overrides: Record<string, unknown>) => ({
-      pageNo: 1,
       isRelevant: true,
       hasAnyFigure: false,
       sections: null,
@@ -227,14 +224,14 @@ describe("v3 schema preprocessing (ported from v2)", () => {
 
     const parsed = pageSchema.parse(
       page({
-        top: { cutoff: "true", firstLabelPath: "4.ii" },
+        top: { firstLabelPath: "4.ii" },
         bottom: { lastLabelPath: [4, "ii", null, ""], lastPieceCutOff: 1 },
       }),
     );
     expect(parsed.top).toEqual({
-      cutoff: true,
       firstLabelPath: ["4.ii"],
       continuation: null,
+      cutoff: false,
     });
     expect(parsed.bottom).toEqual({
       lastLabelPath: ["4", "ii"],
@@ -243,10 +240,17 @@ describe("v3 schema preprocessing (ported from v2)", () => {
 
     const clean = pageSchema.parse(page({}));
     expect(clean.top).toEqual({
-      cutoff: false,
       firstLabelPath: null,
       continuation: null,
+      cutoff: false,
     });
+
+    // `cutoff` is derived from the continuation, never supplied by the model.
+    expect(
+      pageSchema.safeParse(
+        page({ top: { cutoff: true, firstLabelPath: null } }),
+      ).success,
+    ).toBe(false);
     expect(clean.bottom).toEqual({
       lastLabelPath: null,
       lastPieceCutOff: false,
@@ -255,7 +259,7 @@ describe("v3 schema preprocessing (ported from v2)", () => {
     // Garbage paths collapse to null, never inferred.
     const noisy = pageSchema.parse(
       page({
-        top: { cutoff: false, firstLabelPath: { nested: true } },
+        top: { firstLabelPath: { nested: true } },
         bottom: { lastLabelPath: "null", lastPieceCutOff: false },
       }),
     );
@@ -370,7 +374,9 @@ describe("v3 schema preprocessing (ported from v2)", () => {
     expect(item.figures).toEqual([
       { kind: "question", boundingBox: { xMin: 100, yMin: 200, xMax: 300, yMax: 400 } },
     ]);
-    expect(item.optionFigures?.A).toEqual({
+    // The key stays as the model printed it; the merge resolves it to the
+    // option that printed that marker (see mergeOptions).
+    expect(item.optionFigures?.["(a)"]).toEqual({
       xMin: 10,
       yMin: 20,
       xMax: 30,

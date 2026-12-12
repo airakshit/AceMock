@@ -148,7 +148,7 @@ What `preparePage` does:
 
 - Cache key: `extraction_steps` row with
   `stepName = "preprocess-page"`, `pageId`, `fileId`,
-  `fnVersion = V3_FN_VERSION` (3), and `pipelineVersion = "v3"`.
+  `fnVersion = V3_FN_VERSION` (4), and `pipelineVersion = "v3"`.
 - If the cache row exists, the versions match and the object still exists in
   storage, it returns the cached metadata without downloading or rendering.
 - Otherwise it downloads the original, calls `preparePage(source, pageNo - 1)`,
@@ -166,7 +166,7 @@ V3 has **one version identity**, in `v3/version.ts`:
 | Constant | Value | Stored as |
 | --- | --- | --- |
 | `V3_PIPELINE_VERSION` | `"v3"` | `pipelineVersion` on every preprocess result / cache row |
-| `V3_FN_VERSION` | `3` | `extraction_steps.fn_version` and `file_pages.fn_version` |
+| `V3_FN_VERSION` | `4` | `extraction_steps.fn_version` and `file_pages.fn_version` |
 
 Every v3 step (preprocess-page, ocr-page, merge-entities) imports these; do not
 reintroduce per-step counters. Bump `V3_FN_VERSION` to invalidate all v3 caches
@@ -208,18 +208,15 @@ time**.
 
 - `ocr-page` writes cleaned `ocrText`, `ocrStatus`, `survivedValidation`,
   `isRelevant`, `fnVersion` to `file_pages`.
-- Stage 1 also emits an edge-only `edgeCheck`, carried on the page result as
-  `hints`. It is corroboration only: `stitch/profile.ts` flags
-  `boundary-hint-disagreement` for a structurally uncertain edge; it never
-  overrides `top`/`bottom`.
 - Stage-1 `pageMeta { layout, columnCount, readingOrder }` is filled FIRST,
   before any transcription: the model commits to the page's layout and to the
   order its regions are read, and `entities` must follow that order (columns
   end-to-end, tables row by row). It is required in the JSON schema and carried
   through the merge into the page result; Zod stays tolerant (missing/garbage
   degrades to single-column / 1 / `[]`) so a non-compliant page still parses.
-- Boundary contract: `top { cutoff, firstLabelPath, continuation }` and
-  `bottom { lastLabelPath, lastPieceCutOff }`. Unlabelled page-top content is
+- Boundary contract: the model emits `top { firstLabelPath, continuation }`
+  and `bottom { lastLabelPath, lastPieceCutOff }`. `top.cutoff` is DERIVED
+  (`continuation != null`) and is never accepted from the model. Unlabelled page-top content is
   `top.continuation` — the entity shape MINUS `path` — and must never appear in
   `entities`; a labelled continuation is an ordinary entity. The bottom edge
   carries no content of its own.

@@ -31,10 +31,13 @@ import {
   OcrPageFailedError,
   OCR_FN_VERSION,
   OCR_PAGE_STEP_NAMES,
-  hintsFromPartial,
 } from "../ocr-page";
 import type { ExtractedFigure } from "../ocr-page/types";
-import type { PartialPageParseResult } from "../ocr-page/partial-schemas";
+import {
+  canonicalizeOptions,
+  type OptionSlot,
+  type PartialPageParseResult,
+} from "../ocr-page/partial-schemas";
 import {
   EMPTY_PAGE_BOUNDARY,
   type StructuredPageParseResult,
@@ -47,6 +50,12 @@ import {
   mapExtractedFiguresToQuestions,
 } from "./figures";
 import { rawTextKey, resolveUnresolvedEntities } from "./resolver";
+import {
+  buildReadiness,
+  deriveFigureFailureReason,
+  hasQuestionTextIssue,
+  hasSolutionTextIssue,
+} from "./readiness";
 import {
   applyContextPass,
   collectParentFigureCandidates,
@@ -334,9 +343,6 @@ export const mergeEntities = inngest.createFunction(
           page.survivedValidation ?? (cachedMerged != null),
         isRelevant: page.isRelevant,
         boundary: cachedMerged?.boundary ?? EMPTY_PAGE_BOUNDARY,
-        // Stage 1's edge check is cached inside its parsed output, so a page
-        // rebuilt from DB keeps the same corroboration a fresh run has.
-        hints: hintsFromPartial(stage1Out?.parsed),
         parsedData: cachedMerged,
         extractedFigures: cachedFigures,
       };
@@ -422,8 +428,6 @@ export const mergeEntities = inngest.createFunction(
 
     // -----------------------------------------------------------------------
     // STITCH COMPLEXITY PROBE
-    // Page edge checks (`hints`) are produced by stage 1 with the transcription
-    // and carried on every OCR result, so no extra LLM call is needed here.
     // The probe measures how hard this document is and selects the stitch
     // tier. Both are stored on the run artifact; neither changes OCR output.
     // -----------------------------------------------------------------------
@@ -432,8 +436,6 @@ export const mergeEntities = inngest.createFunction(
       const files = docData.files.map((file) => file.fileId);
       const profiles = buildPageProfiles({
         files,
-        // `toPageProfileInput` reads the page's own `hints` when no override
-        // is supplied, so the stage-1 edge check flows through unchanged.
         pages: allOcrResults.map((page) => toPageProfileInput(page)),
       });
       const streams = buildStreamInputs(profiles);
@@ -462,9 +464,6 @@ export const mergeEntities = inngest.createFunction(
               pageNos: stream.pages.map((page) => page.pageNo),
               cutBoundaries: stream.cutBoundaries,
             })),
-            hints: allOcrResults
-              .filter((page) => page.hints)
-              .map((page) => ({ pageId: page.pageId, hints: page.hints })),
           },
         });
       } catch (err) {
@@ -752,7 +751,7 @@ export const mergeEntities = inngest.createFunction(
     // -----------------------------------------------------------------------
     // CONTEXT PASS — every page has been OCR'd, stitched and figure-merged.
     // Questions that still carry `missing_figure` (the diagram may live with
-    // the parent stem) or `incomplete_text` are re-examined with TEXT ONLY:
+    // the parent stem) or a question-text issue are re-examined with TEXT ONLY:
     // the parent stem, stage-2 figure DESCRIPTIONS and neighbouring questions.
     // The model must state whether a parent figure is required and, for
     // incomplete text, whether the question is now resolved or unresolved.
@@ -1046,11 +1045,39 @@ export const mergeEntities = inngest.createFunction(
 
           // Option diagrams come from the cropped figure paths; option text
           // stays null when absent (never "").
-          const options: QuestionOptionData[] = q.options.map((opt) => ({
-            key: opt.key,
-            text: opt.text ?? null,
-            diagram: diagrams?.optionDiagrams[opt.key] ?? null,
-          }));
+          // The database stores A-D only: renumber in print order and keep
+          // each option's diagram bound to the option it belongs to.
+          const canonical = canonicalizeOptions(
+            q.options.map((opt) => ({
+              key: opt.key as OptionSlot,
+              text: opt.text ?? null,
+              diagram: diagrams?.optionDiagrams[opt.key] ?? null,
+            })),
+            q.correctOption,
+          );
+          const options: QuestionOptionData[] = canonical.options;
+
+          // Readiness is derived once here, from the row that is actually
+          // saved (option diagrams are bound by now). Both columns come from
+          // this one call, so an unready row always carries a reason.
+          const readiness = buildReadiness(
+            {
+              question: questionText || null,
+              questionFigureCount: q.questionFigures?.length ?? 0,
+              questionTextIncomplete: hasQuestionTextIssue(q.issues),
+              hasOptions: options.length > 0 || canonical.correctOption != null,
+              optionCount: options.length,
+              completeOptionCount: options.filter(
+                (option) =>
+                  Boolean(option.text?.trim()) || Boolean(option.diagram),
+              ).length,
+              solution: q.solution ?? null,
+              solutionTextIncomplete: hasSolutionTextIssue(q.issues),
+              answerKey: canonical.correctOption,
+              answerValue: q.answerValue ?? null,
+            },
+            deriveFigureFailureReason({ figureNotFound: q.figureNotFound }),
+          );
 
           if (q.needsReview) {
             logger.info(
@@ -1071,15 +1098,15 @@ export const mergeEntities = inngest.createFunction(
             fileId: q.fileId,
             question: questionText || null,
             options,
-            correctOption: q.correctOption,
+            correctOption: canonical.correctOption,
             marks: q.marks,
 
             questionDiagram: diagrams?.questionDiagram ?? null,
             hint: q.hint ?? null,
             solution: q.solution ?? null,
             solutionDiagram: diagrams?.solutionDiagram ?? null,
-            failureReasons: q.failureReasons ?? [],
-            isReady: q.isReady ?? false,
+            failureReasons: readiness.failureReasons,
+            isReady: readiness.isReady,
           });
         }
 

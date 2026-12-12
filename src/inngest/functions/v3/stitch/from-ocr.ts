@@ -6,7 +6,7 @@
  * page shape and complexity. Keeping the projection in one function means the
  * probe never reads an OCR schema and the OCR code never reads stitch types.
  */
-import type { OcrPageResult, PageHints } from "../ocr-page/types";
+import type { OcrPageResult } from "../ocr-page/types";
 import type { SuperEntity } from "../ocr-page/super-schema";
 import type {
   PageProfileInput,
@@ -41,7 +41,6 @@ export function entityParts(entity: SuperEntity): ProfileEntityPart[] {
 export function toPageProfileInput(
   result: OcrPageResult,
   options: {
-    hints?: PageHints | null;
     streamHint?: string;
     answerSourceId?: string | null;
   } = {},
@@ -79,7 +78,6 @@ export function toPageProfileInput(
       parts: entityParts(entity),
     })),
     answerSourceId: options.answerSourceId ?? null,
-    hints: options.hints ?? result.hints ?? null,
     streamHint: options.streamHint,
   };
 }

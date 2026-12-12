@@ -10,10 +10,9 @@ function page(raw: unknown) {
 
 function rawPage(overrides: Record<string, unknown>) {
   return {
-    pageNo: 2,
     isRelevant: true,
     hasAnyFigure: false,
-    top: { cutoff: false, firstLabelPath: null },
+    top: { firstLabelPath: null },
     bottom: { lastLabelPath: null, lastPieceCutOff: false },
     sections: null,
     entities: [],
@@ -40,10 +39,9 @@ describe("v3 top edge: one placement rule", () => {
     const parsed = page(
       rawPage({
         top: {
-          cutoff: true,
           firstLabelPath: null,
           continuation: {
-            continues: "solution-text",
+            continues: ["solution-text"],
             ...fragment({ solution: { text: "first half." } }),
           },
         },
@@ -69,7 +67,7 @@ describe("v3 top edge: one placement rule", () => {
       "first half.\nsecond half.",
     );
     expect(parsed.top.continuation?.question?.text).toBe("and y.");
-    expect(parsed.top.continuation?.continues).toBe("solution-text");
+    expect(parsed.top.continuation?.continues).toEqual(["solution-text"]);
     expect(parsed.top.cutoff).toBe(true);
   });
 
@@ -111,10 +109,9 @@ describe("v3 top edge: one placement rule", () => {
       rawPage({
         top: {
           // The model said the page opens cleanly but transcribes a fragment.
-          cutoff: false,
           firstLabelPath: ["4"],
           continuation: {
-            continues: "question-text",
+            continues: ["question-text"],
             ...fragment({ question: { text: "more of question 4." } }),
           },
         },
@@ -125,15 +122,17 @@ describe("v3 top edge: one placement rule", () => {
     expect(parsed.top.cutoff).toBe(true);
   });
 
-  it("keeps cutoff true when the label was re-printed and there is no fragment", () => {
+  it("reports no cut when the label was re-printed and there is no fragment", () => {
     const parsed = page(
       rawPage({
-        top: { cutoff: true, firstLabelPath: ["4"], continuation: null },
+        top: { firstLabelPath: ["4"], continuation: null },
       }),
     );
 
     expect(parsed.top.continuation).toBeNull();
-    expect(parsed.top.cutoff).toBe(true);
+    // The cut is derived from the fragment only: a re-printed label starts
+    // fresh content, so the page does not open mid-content.
+    expect(parsed.top.cutoff).toBe(false);
   });
 });
 
@@ -143,10 +142,9 @@ describe("v3 continuation fragments: option text vs working", () => {
     const parsed = page(
       rawPage({
         top: {
-          cutoff: true,
           firstLabelPath: ["76"],
           continuation: {
-            continues: "option-text",
+            continues: ["option-text"],
             ...fragment({
               options: [
                 {
@@ -161,14 +159,14 @@ describe("v3 continuation fragments: option text vs working", () => {
     );
     warn.mockRestore();
 
-    expect(parsed.top.continuation?.options?.A?.text).toBe(
+    expect(parsed.top.continuation?.options?.[0]?.text).toBe(
       "$\\frac{8}{3}\\text{ sq. units}$",
     );
     expect(parsed.top.continuation?.solution?.text).toBe(
       "**Hints:** It is area enclosed by the parabola.",
     );
     // The option is complete and the working follows it: not a mid-option cut.
-    expect(parsed.top.continuation?.continues).toBe("more-options");
+    expect(parsed.top.continuation?.continues).toEqual(["more-options"]);
   });
 
   it("re-reads a multi-option fragment claimed as option-text as more-options", () => {
@@ -176,10 +174,9 @@ describe("v3 continuation fragments: option text vs working", () => {
     const parsed = page(
       rawPage({
         top: {
-          cutoff: true,
           firstLabelPath: ["62"],
           continuation: {
-            continues: "option-text",
+            continues: ["option-text"],
             ...fragment({
               options: [
                 { label: null, text: "to provide light" },
@@ -193,18 +190,17 @@ describe("v3 continuation fragments: option text vs working", () => {
     warn.mockRestore();
 
     // Two whole options can never be one option's sentence tail.
-    expect(parsed.top.continuation?.continues).toBe("more-options");
-    expect(parsed.top.continuation?.options?.B?.text).toBe("Both (a) and (b)");
+    expect(parsed.top.continuation?.continues).toEqual(["more-options"]);
+    expect(parsed.top.continuation?.options?.[1]?.text).toBe("Both (a) and (b)");
   });
 
   it("keeps a single clean option tail as option-text", () => {
     const parsed = page(
       rawPage({
         top: {
-          cutoff: true,
           firstLabelPath: ["5"],
           continuation: {
-            continues: "option-text",
+            continues: ["option-text"],
             ...fragment({
               options: [{ label: null, text: "of the same sentence." }],
             }),
@@ -213,7 +209,7 @@ describe("v3 continuation fragments: option text vs working", () => {
       }),
     );
 
-    expect(parsed.top.continuation?.continues).toBe("option-text");
+    expect(parsed.top.continuation?.continues).toEqual(["option-text"]);
   });
 
   it("moves a hint out of an entity's option text into its solution", () => {
@@ -232,7 +228,7 @@ describe("v3 continuation fragments: option text vs working", () => {
     );
     warn.mockRestore();
 
-    expect(parsed.entities[0].options?.A?.text).toBe("$2$");
+    expect(parsed.entities[0].options?.[0]?.text).toBe("$2$");
     expect(parsed.entities[0].solution?.text).toBe("**Hints:** divide by 2");
   });
 });
@@ -249,6 +245,13 @@ describe("v3 stage-1 prompt: top edge contract", () => {
     expect(prompt).not.toContain("top.cutoff");
   });
 
+  it("asks for one boundary report and no second edge check", () => {
+    expect(prompt).not.toContain("edgeCheck");
+    expect(prompt).toContain("SCAN THE WHOLE PAGE FIRST");
+    expect(prompt).toContain("NEVER put a path-labelled entity in a continuation object");
+    expect(prompt).toContain("These two objects are the ONLY boundary report");
+  });
+
   it("asks for the top edge before anything is transcribed", () => {
     const step0 = prompt.indexOf("## STEP 0 — THE TOP EDGE");
     expect(step0).toBeGreaterThan(-1);
@@ -261,7 +264,7 @@ describe("v3 stage-1 prompt: top edge contract", () => {
   it("warns that the top band can drift across items without a new label", () => {
     expect(prompt).toContain("A band can DRIFT");
     expect(prompt).toContain("never split it");
-    expect(prompt).toContain("the drift does not change it");
+    expect(prompt).toContain("a drift adds that element's kind");
   });
 
   it("keeps unlabelled and picture-only options inside the options list", () => {

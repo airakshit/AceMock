@@ -102,9 +102,9 @@ All v3 tests pass: **152 passed across 13 files**. Full suite: **215 passed / 4 
 | Unresolved answer rows | 1 |
 
 Remaining not-ready:
-- `13` — `['missing solution', 'missing answer key']` (source answer cell genuinely blank)
-- `28(VI)(ii)` — `['missing solution', 'missing answer key', 'figure_unresolved']` (figure now linked to `28(VI)(i)`; answer remains missing)
-- `28(VIII)` — `['missing solution', 'missing answer key']` (source prints `(vii)a` again instead of `(viii)a`)
+- `13` — `['incomplete_solution', 'missing_answer_key']` (source answer cell genuinely blank)
+- `28(VI)(ii)` — `['incomplete_solution', 'missing_answer_key', 'figure_unresolved']` (figure now linked to `28(VI)(i)`; answer remains missing)
+- `28(VIII)` — `['incomplete_solution', 'missing_answer_key']` (source prints `(vii)a` again instead of `(viii)a`)
 
 Ready questions (e.g. `28(I)` with answer key `C`) correctly have empty reasons.
 

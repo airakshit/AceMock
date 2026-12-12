@@ -233,7 +233,7 @@ describe("stitch pairing: question paper <-> solutions paper", () => {
     expect(result.questions.every((question) => question.isReady)).toBe(false);
     expect(
       result.questions.flatMap((question) => question.failureReasons ?? []),
-    ).toContain("missing solution");
+    ).toContain("incomplete_solution");
   });
 
   it("drops a solution whose path is missing from the question paper", () => {

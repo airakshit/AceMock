@@ -8,15 +8,15 @@
  *     figure, but no diagram was localized for it. A sub-question often
  *     depends on the figure printed with its PARENT stem (the parent owns
  *     the diagram; the child only refers back to it).
- *  2. `incomplete_text` — the extracted text reads as cut off or lacking a
- *     premise (a mangled cross-page join, a stem that starts mid-sentence).
+ *  2. a question-text issue — the extracted text reads as cut off or lacking
+ *     a premise (a mangled cross-page join, a stem that starts mid-sentence).
  *
  * This pass sends an LLM only TEXT: the question, its issues, the nearest
  * parent stem, stage-2 figure DESCRIPTIONS (never an image) and the
  * neighbouring questions. It asks two things per entry:
  *
  *  - does the child require the parent's figure?
- *  - for `incomplete_text`, can the text now be completed? The model MUST
+ *  - for a question-text issue, can the text now be completed? The model MUST
  *    state resolved or unresolved — a silent "keep as is" is not accepted.
  *
  * Nothing here invents content: a wrong "resolved" or a wrong parent-figure
@@ -29,10 +29,11 @@ import { extractJsonPayload, tryParseJson } from "../ocr-page/utils";
 import { pathKey } from "../ocr-page/path-utils";
 import type { BoundingBox, EntityIssue } from "../ocr-page/super-schema";
 import {
-  buildFailureReasons,
+  buildReadiness,
   deriveFigureFailureReason,
-  deriveReadiness,
-  deriveTextFailureReason,
+  hasQuestionTextIssue,
+  hasSolutionTextIssue,
+  QUESTION_TEXT_ISSUES,
 } from "./readiness";
 import type { ResolvedQuestion } from "./types";
 
@@ -237,11 +238,11 @@ Echo the exact pathKey of the ONE candidate figure the entry needs:
 - If none of the candidates can be the figure, set null.
 Never output a pathKey that is not in the entry's candidate list.
 
-## 3. Text status (only when the issues contain "incomplete_text")
+## 3. Text status (only when the issues contain "missing_question_text" or "incomplete_question_text")
 Redo the question text using the entry's fragments plus the supplied context, and state one of:
 - "resolved" + "resolvedText": the text is now a COMPLETE, faithful question. Fix split joins, restore a premise the context supplies explicitly, and keep every number, option and formula exactly as extracted. Never invent content.
 - "unresolved": the context is still not enough to reconstruct the text. Leave the text unchanged and set resolvedText null.
-- "not_applicable": the entry has no "incomplete_text" issue.
+- "not_applicable": the entry has no question-text issue.
 A false "resolved" is worse than leaving the issue standing.
 
 ## 4. notes
@@ -498,26 +499,35 @@ function refreshReadiness(question: ResolvedQuestion): void {
   question.figureNotFound =
     question.issues?.includes("missing_figure") || undefined;
 
-  const readiness = deriveReadiness({
-    question: question.question,
-    questionFigureCount: question.questionFigures?.length ?? 0,
-    hasOptions: question.options.length > 0 || question.correctOption != null,
-    optionCount: question.options.length,
-    solution: question.solution ?? null,
-    answerKey: question.correctOption,
-    answerValue: question.answerValue ?? null,
-  });
-
-  // An unresolved `incomplete_text` is persisted on the row (not just
-  // logged): it lands in `not_ready_reason` and keeps the question unready.
-  const incompleteText = question.issues?.includes("incomplete_text") === true;
-
-  question.isReady = readiness.isReady && !incompleteText;
-  question.failureReasons = buildFailureReasons(
-    readiness.reasons,
+  // An option is complete when it carries readable text or its own cropped
+  // diagram. At this stage a diagram lives in `optionFigures`, not on the
+  // option entry, so checking `option.diagram` would flag a complete
+  // diagram-only option as missing.
+  const readiness = buildReadiness(
+    {
+      question: question.question,
+      questionFigureCount: question.questionFigures?.length ?? 0,
+      questionTextIncomplete: hasQuestionTextIssue(question.issues),
+      hasOptions: question.options.length > 0 || question.correctOption != null,
+      optionCount: question.options.length,
+      completeOptionCount: question.options.filter(
+        (option) =>
+          Boolean(option.text?.trim()) ||
+          Boolean(question.optionFigures?.[option.key]),
+      ).length,
+      solution: question.solution ?? null,
+      solutionTextIncomplete: hasSolutionTextIssue(question.issues),
+      answerKey: question.correctOption,
+      answerValue: question.answerValue ?? null,
+    },
     deriveFigureFailureReason({ figureNotFound: question.figureNotFound }),
-    deriveTextFailureReason(incompleteText),
   );
+
+  // An unresolved text issue keeps `incomplete_question` in the persisted
+  // `not_ready_reason` array. `is_ready` is false exactly when a code is
+  // present, so an unready row always says why.
+  question.failureReasons = readiness.failureReasons;
+  question.isReady = readiness.isReady;
 }
 
 export function applyContextPass(
@@ -573,12 +583,12 @@ export function applyContextPass(
 
     // 2. Incomplete text: only an explicit "resolved" verdict with actual
     //    text rewrites the stem; "unresolved" is recorded for review.
-    if (question.issues?.includes("incomplete_text")) {
+    if (question.issues && hasQuestionTextIssue(question.issues)) {
       const resolvedText = verdict.resolvedText?.trim();
       if (verdict.textStatus === "resolved" && resolvedText) {
         question.question = resolvedText;
         question.issues = question.issues.filter(
-          (issue) => issue !== "incomplete_text",
+          (issue) => !QUESTION_TEXT_ISSUES.includes(issue),
         );
         applied.textsResolved += 1;
       } else if (verdict.textStatus === "unresolved") {
@@ -587,7 +597,7 @@ export function applyContextPass(
         question.reviewReasons = Array.from(
           new Set([
             ...(question.reviewReasons ?? []),
-            `incomplete_text_unresolved${verdict.notes ? `:${verdict.notes}` : ""}`,
+            `incomplete_question_text_unresolved${verdict.notes ? `:${verdict.notes}` : ""}`,
           ]),
         );
         applied.textsUnresolved += 1;

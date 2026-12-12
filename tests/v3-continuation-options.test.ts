@@ -184,7 +184,7 @@ describe("stitcher: continuation cut mode (continues)", () => {
       page(2, [question(["2"], "Unrelated.")], {
         topCutoff: true,
         continuation: {
-          continues: "option-text",
+          continues: ["option-text"],
           options: { A: { text: "then the rest of it." } },
           issues: [],
         },
@@ -218,7 +218,7 @@ describe("stitcher: continuation cut mode (continues)", () => {
       page(2, [question(["2"], "Unrelated.")], {
         topCutoff: true,
         continuation: {
-          continues: "more-options",
+          continues: ["more-options"],
           options: { A: { text: "plus one more line" } },
           issues: [],
         },
@@ -242,7 +242,7 @@ describe("stitcher: continuation cut mode (continues)", () => {
       page(2, [], {
         topCutoff: true,
         continuation: {
-          continues: "question-text",
+          continues: ["question-text"],
           question: { text: "a sentence with no label of its own." },
         },
       }),
@@ -263,7 +263,7 @@ describe("stitcher: continuation cut mode (continues)", () => {
       page(2, [], {
         topCutoff: true,
         continuation: {
-          continues: "solution-text",
+          continues: ["solution-text"],
           solution: { text: "the rest of the working." },
         },
       }),
@@ -284,7 +284,7 @@ describe("stitcher: continuation cut mode (continues)", () => {
       page(2, [], {
         topCutoff: true,
         continuation: {
-          continues: "solution-text",
+          continues: ["solution-text"],
           solution: { text: "the rest of the working." },
         },
       }),
@@ -300,15 +300,13 @@ describe("stage 1: continuation cut mode is part of the contract", () => {
   it("parses 'continues', normalizes aliases, and never puts it on an entity", () => {
     const parsed = parsePartialStructuredOCR(
       JSON.stringify({
-        pageNo: 4,
         isRelevant: true,
         hasAnyFigure: false,
         pageKind: ["questions"],
         top: {
-          cutoff: true,
           firstLabelPath: null,
           continuation: {
-            continues: "option text",
+            continues: ["option text"],
             passage: null,
             question: null,
             solution: null,
@@ -326,18 +324,30 @@ describe("stage 1: continuation cut mode is part of the contract", () => {
     );
 
     expect(parsed.survivedValidation).toBe(true);
-    expect(parsed.parsedStructuredData?.top.continuation?.continues).toBe(
+    expect(parsed.parsedStructuredData?.top.continuation?.continues).toEqual([
       "option-text",
-    );
+    ]);
     // An entity starts content; it must never carry the cut mode.
     expect(parsed.parsedStructuredData?.entities[0]).not.toHaveProperty(
       "continues",
     );
 
-    const continuation =
-      partialOCRJsonSchema.schema.properties.top.properties.continuation;
+    const continuation = (
+      partialOCRJsonSchema.schema as {
+        properties: {
+          top: {
+            properties: {
+              continuation: {
+                required: string[];
+                properties: { continues: { items: { enum: string[] } } };
+              };
+            };
+          };
+        };
+      }
+    ).properties.top.properties.continuation;
     expect(continuation.required).toContain("continues");
-    expect(continuation.properties.continues.enum).toEqual([
+    expect(continuation.properties.continues.items.enum).toEqual([
       "question-text",
       "solution-text",
       "option-text",
@@ -352,12 +362,10 @@ describe("stage 1: continuation content is accepted as a fragment", () => {
   it("parses top.continuation options with printed labels", () => {
     const parsed = parsePartialStructuredOCR(
       JSON.stringify({
-        pageNo: 4,
         isRelevant: true,
         hasAnyFigure: false,
         pageKind: ["questions"],
         top: {
-          cutoff: true,
           firstLabelPath: null,
           continuation: {
             passage: null,
@@ -375,7 +383,7 @@ describe("stage 1: continuation content is accepted as a fragment", () => {
     );
 
     expect(parsed.survivedValidation).toBe(true);
-    expect(parsed.parsedStructuredData?.top.continuation?.options?.D?.text).toBe(
+    expect(parsed.parsedStructuredData?.top.continuation?.options?.[0]?.text).toBe(
       "fourth",
     );
   });

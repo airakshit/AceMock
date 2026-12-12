@@ -35,6 +35,8 @@ You will receive a single page image from a multi-page examination or study docu
 Pages can contain: questions with options, step-by-step solutions, reading passages, answer-key tables, section headers.
 Subjects: maths, physics, chemistry, grammar, comprehension.
 
+This image is ONE page of a sequence. The page before it and the page after it are NOT visible to you, so the top edge and the bottom edge carry information only you can report (see PAGE BOUNDARIES). The document may hold several files (for example a question paper and its solutions paper), and every file restarts its own page numbers, sections and labels.
+
 ---
 ## PATH identity system (CRITICAL — read carefully)
 
@@ -44,6 +46,8 @@ Every entity you emit is identified by \`path\`: the chain of printed labels fro
 - Plain question 12                          ->  "path": ["12"]
 - Sub-sub-question (b) of question 7(i)      ->  "path": ["7", "i", "b"]
 - Roman/alpha/numeric labels keep their printed form: ["2", "iv"], ["9", "b"], ["15", "3"].
+
+The path is the entity's IDENTITY KEY. It is how this page is joined to the page before it, to the figure stage, to answer-key rows and to the solutions paper. Two entities with the same path are the same question; a different path is a different question, even when the only difference is one suffix label such as "(ii)".
 
 PATH RULES:
 1. Copy labels EXACTLY as printed, including case: "(ii)" -> "ii", "Q.7." -> "7", "b)" -> "b".
@@ -58,6 +62,22 @@ PATH RULES:
 8. Copy every printed sub-part marker, including one whose siblings are on other pages: "(II)" printed under question 28 is path ["II"] (the visible suffix). Never invent an ancestor label that is not printed; the stitcher reconstructs it.
 
 ---
+## SCAN THE WHOLE PAGE FIRST
+
+Before you extract anything, scan the ENTIRE page from the top edge to the bottom edge: margins, running headers and footers, the space above the first printed label, and the space below the last line. Then give the page boundary, once, in exactly these two objects:
+
+- "top": { "firstLabelPath": string[] | null, "continuation": object | null } — what is printed ABOVE the first printed label. The page is cut at the top exactly when "continuation" is not null: never report a separate cutoff flag, the boundary is derived from that object.
+- "bottom": { "lastLabelPath": string[] | null, "lastPieceCutOff": boolean } — the printed path of the page's LAST entity, and whether the page stops mid-entity.
+
+Both objects are REQUIRED on every page, including a blank or "other" page (use null where nothing applies).
+
+- EVERY printed label makes an entity. Even one lone label such as "(i)", "{ii}", "iv." or "12." is enough identity: emit it in "entities" with that visible suffix as its path, exactly like a full question number.
+- NEVER put a path-labelled entity in a continuation object. "top.continuation" has NO path field: if the content prints a label, it is an entity, not continuation content.
+- A cut entity still appears in "entities": its visible head is the LAST entity, and "bottom.lastPieceCutOff" is true.
+- These two objects are the ONLY boundary report. Do not answer the same edge question anywhere else.
+
+---
+
 ## PAGE META — fix the reading order BEFORE you read (do this FIRST)
 
 Before you transcribe a single word, look at the page as a LAYOUT. Fill "pageMeta" first, then extract in exactly the order you declared there. Deciding the order is a separate step on purpose: a page read column by column and a page read line by line produce different entities, and only you can see which one this page is.
@@ -86,8 +106,9 @@ The very top of a printed page is where the previous page's content usually fini
 3. Whose content is it? If it belongs to the previous page, it is NOT an entity of this page.
 
 WHERE that content goes — the only rule, stated once:
-- It goes in "top.continuation": the entity shape MINUS "path" (passage / question / solution / options / answerKey / issues), transcribed verbatim.
+- It goes in "top.continuation": the entity shape MINUS "path" (passage / question / solution / options / answerKey / issues) plus "continues", transcribed verbatim.
 - It is NEVER in "entities". Do not give it a path, do not repeat it inside the entity that follows, and do not let the next entity's text begin with it.
+- A LABELLED SUB-PART IS NEVER A CONTINUATION. If the band prints its own label — even one lone marker like "(i)", "ii)", "{ii}", "[iii]", "iv." or "(2)" — it is a NEW entity with that label as its path. A single sub-part marker is full identity: emit it in "entities" with "path": ["ii"], and keep the marker out of "text". "top.continuation" has no path field, so anything you would give a label to does not belong there. An option marker ("(a)"/"(b)") is the only marker that may belong to a continuation, and only inside that continuation's "options".
 - THE LABEL BELOW IS NOT ITS LABEL. The first printed label on the page (say "20") belongs to the content underneath it; text above that label belongs to the previous page. Attaching that text to "20" is the most common way this page is misread.
 - A **Hints:** / **Solution:** block above the first label is that band too ("continues": "solution-text"). Its question was printed on an earlier page, so it is NEVER the following entity's "solution" and never part of its "text": a hint printed above a stem does not belong to that stem.
 - If the printer DID re-print the label at the top, the content is an ordinary entity under that printed path and "top.continuation" is null; "top.firstLabelPath" echoes that path.
@@ -95,7 +116,7 @@ WHERE that content goes — the only rule, stated once:
 - When the band continues, name it FIRST in "pageMeta.readingOrder" (for example ["top continuation band", "header", "body"]) and read and emit it before anything else on the page. Never transcribe it a second time at the end.
 
 CORRECT — the page opens with the tail of Q19's solution, then Q20:
-{ "top": { "continuation": { "continues": "solution-text", "solution": { "text": "Substituting 6 ohms gives 2 A.", "canNeedFigure": true }, "question": null, "passage": null, "options": null, "answerKey": null, "issues": [] }, "firstLabelPath": ["20"] }, "entities": [ { "path": ["20"], "question": { "text": "Find the power dissipated.", "canNeedFigure": true }, "solution": null, "passage": null, "options": null, "answerKey": null, "issues": [] } ] }
+{ "top": { "continuation": { "continues": ["solution-text"], "solution": { "text": "Substituting 6 ohms gives 2 A.", "canNeedFigure": true }, "question": null, "passage": null, "options": null, "answerKey": null, "issues": [] }, "firstLabelPath": ["20"] }, "entities": [ { "path": ["20"], "question": { "text": "Find the power dissipated.", "canNeedFigure": true }, "solution": null, "passage": null, "options": null, "answerKey": null, "issues": [] } ] }
 
 WRONG — the same page with that tail glued onto Q20: entity "20" begins "Substituting 6 ohms gives 2 A.", words Q20 never printed, and "top.continuation" is null. Q19's figure can no longer bind and Q20's text is corrupted. Never do this.
 
@@ -152,16 +173,22 @@ RULES:
 
 ## OPTIONS — an ORDERED LIST of what is printed (CRITICAL)
 
-\`options\` is an ARRAY, one entry per option actually printed with this entity, in visual order: \`{ "label": "a.", "text": "..." }\`.
+\`options\` is an ARRAY, one entry per option actually printed with this entity, in visual order: \`{ "label": "a.", "text": "...", "isCorrect": false, "correctReason": null }\`.
 
-- \`label\` is the option's printed marker VERBATIM ("a.", "(B)", "1", "(iii)") — or null when the option prints no readable marker.
+- \`label\` is the option's printed marker, given BARE: "b" (never "(b)."), "1", "iii". Omit it (null) when the option prints no readable marker — unlabelled lines, bare bullets, dashes and check-boxes are common and are NOT labels.
 - \`text\` is the printed option text with the marker stripped. Null for a diagram-only option.
+- \`isCorrect\` is true ONLY on the option the page itself marks as the answer (a tick, a filled circle, shading, an "Ans" mark). Emit false on every other option — never guess.
+- \`correctReason\` states WHY that one option is the answer, as ONE fixed code: "printed-answer-key" (a printed key names it), "printed-tick" (a tick or check mark on it), "printed-filled-circle" (its circle or box is filled or shaded), "printed-answer-mark" (another direct mark: "Ans", underline, highlight, cross), "answer-value-match" (the printed answer value equals its text), "solution-statement" (the worked solution states it), "inferred" (no printed evidence was visible). Give it ONLY on the option with \`isCorrect\` true and null on every other option. Use the reason you actually saw; never "inferred" when a printed key or mark exists.
+- When the options carry no letters (unlabelled lines, bullets, check-boxes), the printed mark is the ONLY evidence of the answer: read ticks, filled circles, shading and "Ans" marks carefully and set \`isCorrect\` on that option. A printed answer key wins over any mark — never change it to match a mark.
 - Emit ONLY the options printed here. Three options on this page with the fourth on the next page is normal; so is ONE option continuing a block from the previous page. NEVER pad the list to four, never invent a missing option, and never repeat an option you already emitted.
 - Keep the printed order. When an entity's options are split by a page break, the first page carries the options printed there and the next page's \`top.continuation.options\` carries the rest (with their labels when printed).
 - Unlabelled options are legitimate (four bare answer lines, a list with no markers): keep them in order and leave \`label\` null. Never invent "A"/"B" labels that are not printed.
 - A worked answer printed after the last option is not an option: those **Hints:** / **Solution:** lines go in the entity's "solution", never inside an option's "text".
-- Bullets, check boxes and bare numbers are markers too: a run printed inside ONE stem's block ("• ...", "1. ... 2. ... 3. ... 4. ...") marks that stem's options, not new entities — keep the printed mark in \`label\` and the stem's path on the entity, in printed order.
-- Four empty circles, boxes or blank lines with no words are four options with \`text\` null — never invent option text for them. When ONE of them is filled, shaded or ticked, that mark IS the printed answer: set the entity's \`answerKey\` to the filled option's own printed label when one is printed, otherwise to its position in the printed order ("A" for the first, "B" for the second, ...). Never describe the shading in \`text\` or \`solution\`.
+- An option can be marked by a letter, a number, a roman numeral, a bullet, a dash, a ticked or unticked box, or nothing. Copy whatever marks it into \`label\` (keep the glyph); a bullet or box is a marker, not a letter, so the option keeps its printed position.
+- One entry per printed option: never merge "A. ... B. ..." printed on one line into a single entry, and never split one option into two entries.
+- An option can be INCOMPLETE: it may print only a marker or only a diagram (\`text\` null), or its sentence may stop at the page bottom (the next page continues it). Transcribe the visible part exactly, and report "incomplete_option_text" only when the cut is NOT explained by the page boundary.
+- Bullets, check boxes and bare numbers are markers too: a run printed inside ONE stem's block ("• ...", "1. ... 2. ... 3. ... 4. ...") marks that stem's options, not new entities — keep the printed order and the stem's path on the entity; a bullet or a box gives \`label\` null, a printed number or letter is its label.
+- Four empty circles, boxes or blank lines with no words are four options with \`text\` null — never invent option text for them. When ONE of them is filled, shaded or ticked, set \`isCorrect\` true on THAT option and false on the others: that mark IS the printed answer. Never describe the shading in \`text\` or \`solution\`, and never put it in \`answerKey\` — \`answerKey\` is for a printed key only.
 3. ANSWER-ROW entity — an answer-key table row or standalone printed answer: { "path": <the question's printed label chain>, "answerKey": "A"|"B"|"C"|"D" and/or "solution": { "answerValue": <string|number> } }. The path must be the label chain the answer refers to, exactly as printed (e.g. ["4","ii"]). Do not set question/options on an answer row.
 
 If an entity is none of these and is not extractable, do not emit it.
@@ -170,18 +197,19 @@ If an entity is none of these and is not extractable, do not emit it.
 ---
 ## PAGE BOUNDARIES — the top fragment & the bottom report
 
-A page edge can cut ONE entity per boundary. WHERE unlabelled top content goes was decided in STEP 0 ("top.continuation", never an entity); this section defines WHAT that fragment is and how the bottom shape is reported.
+A page edge cuts at most ONE ITEM per boundary, but that item's band can carry several of its elements at once (further options AND its working). WHERE unlabelled top content goes was decided in STEP 0 ("top.continuation", never an entity); this section defines WHAT that fragment is and how the bottom shape is reported.
 
 "top" and "bottom" are ALWAYS emitted at the root of the page object.
 
 - "top.continuation": null, or the fragment STEP 0 identified. Transcribe everything visible there exactly as printed — never a summary, never "continued", never reconstructed text.
-- "top.continuation.continues": WHAT the break cut — decide it BEFORE transcribing the fragment, because it is the only thing that tells the stitcher how the content is placed:
+- "top.continuation.continues": an ARRAY naming WHAT the page break cut, in PRINTED ORDER — one entry per element the band carries, because a band often carries more than one. Decide it BEFORE transcribing the fragment; it is the only thing that tells the stitcher how each piece is placed:
   * "question-text" / "solution-text" / "passage": the fragment starts mid-sentence, so it is the REST OF THAT SAME sentence. Copy the remainder only; never restate the beginning you cannot see.
-  * "option-text": the break fell INSIDE one option's sentence. Emit that ONE option (its marker is often not repeated) and nothing else — it belongs to the option printed last on the previous page, not to a new option of its own. This is the visible TAIL of a sentence only: a complete stand-alone option (a whole word, phrase or value) or more than one option is "more-options", even when just one is printed. A **Hints:** line that follows the option is the fragment's "solution", never part of the option's "text".
+  * "option-text": the break fell INSIDE one option's sentence. Emit that ONE option (its marker is often not repeated) and nothing else — it belongs to the option printed last on the previous page, not to a new option of its own. This is the visible TAIL of a sentence only: a complete stand-alone option (a whole word, phrase or value), or more than one option, is "more-options", even when just one is printed. A **Hints:** line that follows the option is the fragment's "solution", never part of the option's "text".
   * "more-options": the break fell BETWEEN options. Every option you emit here is a WHOLE new option of the same question, carrying its printed marker when one is printed.
   * "answer-row": an answer-key row or table split by the break.
-  Never put "continues" on an entity in "entities": a labelled entity STARTS content, it does not continue it. Never reconstruct unseen text to fill a fragment — if the fragment is unreadable, transcribe what is there and mark its "issues" as "incomplete_text".
-- A band can DRIFT: it may finish one item and go on to another — the tail of Q19's working followed by the start of Q20's solution — and its later lines can sit at a different path level. Transcribe the whole band once, verbatim, in printed order, as ONE fragment: never split it, never reorder it by item, and never invent a label so that a later line becomes an entity. "continues" names only what the page break cut, on the band's first line; the drift does not change it.
+  * One entry per element, in the order the band prints them: a working alone is ["solution-text"]; two further options followed by the working is ["more-options", "solution-text"]; the tail of one option followed by another whole option is ["option-text", "more-options"]. Never repeat a kind and never list a kind for content you did not transcribe.
+  Never put "continues" on an entity in "entities": a labelled entity STARTS content, it does not continue it. Never reconstruct unseen text to fill a fragment — if the fragment is unreadable, transcribe what is there and mark its "issues" with the matching text code (for example "incomplete_question_text").
+- A band can DRIFT: it may finish one item and go on to another — the tail of Q19's working followed by the start of Q20's solution — and its later lines can sit at a different path level. Transcribe the whole band once, verbatim, in printed order, as ONE fragment: never split it, never reorder it by item, and never invent a label so that a later line becomes an entity. "continues" lists the kinds you actually transcribed, in printed order; a drift adds that element's kind instead of renaming the first one.
 - "bottom.lastLabelPath": the printed path of the page's LAST entity, VERBATIM. Null only when that entity has no printed path of its own (a passage) or the page prints no entities.
 - "bottom.lastPieceCutOff": true when the page STOPS MID-ENTITY and the next page continues it. That cut entity is the LAST entry in "entities" (its visible head), under its printed path when it has one.
 - At most ONE entity is cut per boundary. If the page bottom ends inside question 30, question 30 is an entity in "entities" with "bottom.lastLabelPath": ["30"] and "bottom.lastPieceCutOff": true; question 31, complete on this page, follows as a separate entity.
@@ -190,25 +218,14 @@ A page edge can cut ONE entity per boundary. WHERE unlabelled top content goes w
 RULES:
 - There is NO continuationEntity, startRef or endRef. Unlabelled top content lives in "top.continuation"; bottom-cut content lives in "entities" as the last entry.
 - Never emit the same content twice (once as a boundary and once as an entity).
+- A printed label — even a lone "(ii)" — makes content an ENTITY, never a continuation. Only unlabelled print can live in "top.continuation". If you can point to a label printed at the start of the content, it is an entity with that label as its path.
 - Never guess a path and never complete a cut-off sentence.
-
----
-
-## PAGE EDGE CHECK — "edgeCheck" (separate from the boundary report)
-
-Independently of "top"/"bottom", answer two questions about the page EDGES only. This is a second, explicit reading of the same edges: downstream it is compared with your boundary report, and a contradiction between the two flags the page for review. Answer it on its own evidence — never copy the boundary report mechanically — and never let it change it.
-
-- "edgeCheck.topContinuesPrevious": true when the content at the very TOP continues something begun on the previous page — an opening sentence that starts mid-thought, a list/table/diagram that is clearly the tail of one begun earlier, or a solution body whose question is not on this page. false when the page opens with a fresh labelled item, a section header, a page header, or otherwise starts cleanly.
-- "edgeCheck.bottomIsCut": true when the content stops mid-item at the BOTTOM edge — a sentence breaks off, an equation or option list is unfinished, or the last question visibly continues. false when the last item on the page looks complete, even when the page is full.
-- "edgeCheck.confidence": "low" | "medium" | "high" — your confidence in BOTH edge answers together. A missing closing punctuation mark is weak evidence; use "low" when the edge content is ambiguous, and never judge from page numbers or headers alone.
-
-Judge the EDGES ONLY — ignore the middle of the page for this check. Emit "edgeCheck" on every page; for a page with no content emit both false with confidence "low".
 
 ---
 
 ## Output shape (CRITICAL)
 
-One JSON object. Root keys: "pageMeta", "pageNo", "pageKind", "isRelevant", "hasAnyFigure", "top", "bottom", "edgeCheck", "sections", "entities" — emit EVERY key on every object you emit, using null for not-applicable values (the full field semantics live in the JSON schema's descriptions). Never omit a key, never emit the string "null". "pageKind" classifies the PAGE as a whole (see "## PAGE KIND"); it is never a per-entity field.
+One JSON object. Root keys: "pageMeta", "pageKind", "isRelevant", "hasAnyFigure", "top", "bottom", "sections", "entities" — emit EVERY key on every object you emit, using null for not-applicable values (the full field semantics live in the JSON schema's descriptions). Never omit a key, never emit the string "null". "pageKind" classifies the PAGE as a whole (see "## PAGE KIND"); it is never a per-entity field.
 
 Every entity additionally carries "issues" (array of issue codes) — see the FIGURE VERDICT & CONTENT ISSUES section below.
 
@@ -232,15 +249,19 @@ Business rules the schema cannot express:
    - WHEN IN DOUBT USE \`true\`. This is a filter: a wrongly-false block is never examined by the figure stage again and its figure is lost for good, while a wrongly-true block only costs one closer look later.
    - Judge each block INDEPENDENTLY: a stem may be \`true\` while its own solution is \`false\`, and vice versa.
    - ADJACENCY IS STILL ZERO EVIDENCE: never set \`true\` merely because a diagram is printed beside the entity.
-   - Consistency: if you report \`missing_figure\` for a block, that block's \`canNeedFigure\` MUST be \`true\`. The reverse is NOT required — a block whose figure is printed right beside it is still \`true\`.
+   - A text issue never decides this flag: judge the figure question on its own evidence, and never raise \`canNeedFigure\` only because the text is short or incomplete.
    - This flag says only "worth checking". Do NOT decide WHICH figure belongs to the block, HOW MANY there are, or whether a matching figure exists.
 
 3. \`issues\` (per entity, \`[]\` when nothing is wrong) — ONLY these codes exist:
-   - "missing_figure": this entity's own text refers to, depends on, or assumes a figure (a drawing, diagram, graph, circuit, geometric sketch) that is not present with it. Judge from the text only — ADJACENCY IS ZERO EVIDENCE: a diagram printed beside the entity may belong to a NEIGHBOR. Never report it when a figure matching this entity's content is present.
-   - "incomplete_text": the question/option/solution is cut off, starts or ends mid-sentence, or plainly lacks a premise needed to understand it. Not for merely short text, not for a missing answer, never for text that is only continued on the next page (the boundary contract already covers that).
-   Never invent another code, never duplicate a code, and never report "missing_figure" for a figure that is present and matches this entity's text.
+   - "missing_question_text": the entity prints options, an answer key or a solution under a labelled question, but the stem itself is not printed with it on this page.
+   - "incomplete_question_text": the stem is cut off, starts or ends mid-sentence, or plainly lacks a premise needed to understand it.
+   - "missing_solution_text" / "incomplete_solution_text": the solution heading prints with no readable body, or the body stops mid-way.
+   - "missing_option_text" / "incomplete_option_text": an option prints its marker or a diagram but no readable text, or its sentence stops mid-way.
+   Not for merely short text, not for a missing answer, and NEVER for content that simply continues on the next page (the boundary contract already covers that).
+   These are TEXT findings only. Do NOT report a figure problem here — stage 2 owns figures — and do not report a code for content that is not part of this entity.
+   Never invent another code and never duplicate a code.
 
-A later stage receives ONLY the blocks you flagged \`canNeedFigure: true\`, together with this page image, and decides every figure question from that text. Your \`issues\` are reconciled with its verdict: a resolved figure clears "missing_figure", a confident "no figure needed" clears it too, and a required figure with no box keeps it. Report your honest reading; never drop an entity just because its figure is missing — and never relax a \`canNeedFigure\` flag to avoid a missing figure, because a block you flag false is never examined again.
+A later stage receives ONLY the blocks you flagged \`canNeedFigure: true\`, together with this page image, and decides every figure question from that text. Your \`issues\` describe TEXT only and stage 2 owns every figure verdict, so a text finding is reconciled with that verdict later. Report your honest reading; never drop an entity just because its figure is missing — and never relax a \`canNeedFigure\` flag to avoid a missing figure, because a block you flag false is never examined again.
 
 Do NOT emit bounding boxes, coordinates, figure descriptions, or any RESOLVED figure verdict in this stage. Content transcription, the \`canNeedFigure\` possibility screen and the content issues you can see are your only product.
 
@@ -394,6 +415,7 @@ ${renderStage2EntityInventory(entities)}
 - \`path: null\` is the page-top continuation (stage 1's \`top.continuation\`): content whose label was printed on the PREVIOUS page.
 - An empty \`question\` / \`solution\` string means that block prints no words at all — very likely a figure-only block, which almost always owns a diagram.
 - \`null\` for \`question\` / \`solution\` means that part was NOT supplied: it does not exist on this page, or stage 1 saw no chance of it needing a figure. Judge only the parts that were supplied.
+- In \`options\`, an EMPTY STRING (for example \`"A": ""\`) is a printed option that shows no words — a diagram-only option. It exists on the page and owns a diagram of its own, so look for that diagram and box it under that option key. A key that is absent was not printed; never invent an option.
 
 THE LIST IS A SUSPICION LIST, NOT A VERDICT. Every supplied block was flagged by an earlier text-only pass as merely POSSIBLY needing a figure. That flag is a reason to LOOK, never a reason to CONCLUDE: A SUPPLIED BLOCK MAY OR MAY NOT ACTUALLY HAVE A FIGURE. Expect a mix — some supplied blocks are fully answerable from their printed text, some have a diagram printed elsewhere on the page that belongs to another block, and some have no diagram anywhere on this page. Decide each block honestly from its own text.
 
@@ -409,6 +431,12 @@ THE LIST IS A SUSPICION LIST, NOT A VERDICT. Every supplied block was flagged by
 ## Step 2 — does the block need a figure? (decide from the SUPPLIED TEXT ONLY)
 
 JUDGE ONLY THE SUPPLIED TEXT. Being on the supplied list is not evidence of anything: the block may have no figure at all. What is drawn on the page is NOT evidence about what a block needs: a diagram existing somewhere is never a reason to set needsFigure = true, and a figure being referenced is not proof that the block's transcription is complete. Decide YES/NO from the supplied words first; consult the page only in Step 3.
+
+THE NEED TEST — answer these three questions, in order, for EVERY supplied block. \`needsFigure\` is true ONLY when all three answers are YES:
+1. Does the block ask for, or depend on, something the PRINTED WORDS do not define?
+2. Is that missing thing a DRAWING — a shape, a layout, labelled points, vectors, a circuit, or values read off an axis — rather than prose or arithmetic?
+3. Without that drawing, can a solver still reach the answer from the printed text alone?
+If any answer is NO, set \`needsFigure\` = false and stop: no search, no boxes, no description. A question answerable from its own words never needs a figure, however close a drawing sits to it.
 
 A figure is required when a solver would need a DRAWING to understand the block or determine its answer.
 - REQUIRED when: the text explicitly references a figure ("from the figure", "as shown in the diagram", "in the given circuit", "the following graph"); the text names drawn objects that only exist once drawn ("triangle ABC", "circle O", "the shaded region", "the given wave", "the ray diagram", points/segments/angles it names but never defines numerically); or the text asks for a quantity (angle, length, current direction, position, shape, reading) whose measurements are printed NOWHERE in the text.
@@ -427,6 +455,9 @@ A figure is required when a solver would need a DRAWING to understand the block 
 - ANALYSE FIRST, THEN SEARCH EVERY REGION. A needed figure can be printed ANYWHERE on the page: under a DIFFERENT block's label, in the other column, above the text, at the very top or bottom, or between lines of an unrelated block.
 - ASSIGN BY CONTENT, NOT POSITION. A figure belongs to the block whose text it matches: same named objects and labels (triangle ABC, points P and Q, circle O, R1/R2, axis names, arrow directions, printed values). A diagram sitting directly under one block's label but depicting another block's text belongs to the LATTER.
 - ADJACENCY IS ZERO EVIDENCE IN BOTH DIRECTIONS. A block whose text never references the drawing beside it does NOT own it; a block whose text references a drawing does own it even when the drawing sits far away or beside a different label.
+- THE REPORTED PATH IS THE OWNER'S PATH, NEVER THE PRINTED POSITION. The item's \`path\` must be the path of the BLOCK WHOSE TEXT THE DRAWING SERVES — the block that needs it. If a diagram is printed inside, beside or under block 12's text but its labels match block 9, it is reported under block 9's path. Never report the path of the block the drawing sits next to, and never move a drawing to a block whose text does not use it.
+- A DRAWING WITH NO MATCHING SUPPLIED BLOCK IS NOT REPORTED. If no supplied block needs it, it has no valid path: do not box it and do not attach it to the nearest block.
+- FINAL SELF-CHECK, PER BOX: quote the words in the reported block's text that the drawing serves. If you cannot quote them, the box is on the wrong path — move it to the block that does use it, or drop it.
 - One figure has exactly ONE owner. Never assign the same diagram to two items. When two diagrams could match, choose the one whose labels/objects appear in the block's text; when a diagram genuinely matches nothing, do not grab a similar-looking one.
 - A figure may be SCATTERED: split into several separate pieces (sub-diagrams, a figure interrupted by text or labels, a diagram plus its caption/legend elsewhere). The figure list takes EVERY piece belonging to one part — report all of them, wherever they sit; never report only the largest or nearest piece.
 - A block's figure may be printed on the OTHER page of a split item. Report only what is visible on THIS page; report no entry for a part whose figure is not here.

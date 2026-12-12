@@ -27,6 +27,29 @@ export function canonicalizeSegment(raw: string): string {
 }
 
 /**
+ * A printed label at the very START of a text block: "(ii) The past tense",
+ * "{iii} working", "iv) reason", "[2] find x", "12. Find x". Only roman and
+ * arabic markers count, because a printed "(a)" can also be an answer key.
+ *
+ * Such a marker is IDENTITY, not continuation text: content that prints one
+ * opens its own labelled entity.
+ */
+const LEADING_PRINTED_LABEL_RE =
+  /^\s*(?:\(\s*((?:[ivx]{1,6})|\d{1,3})\s*\)|\[\s*((?:[ivx]{1,6})|\d{1,3})\s*\]|\{\s*((?:[ivx]{1,6})|\d{1,3})\s*\}|((?:[ivx]{1,6})|\d{1,3})\s*[).:])\s+/i;
+
+/** Splits "(ii) The past tense" into its printed label and the rest. */
+export function splitLeadingPrintedLabel(
+  text: string | null | undefined,
+): { label: string; rest: string } | null {
+  if (typeof text !== "string") return null;
+  const match = LEADING_PRINTED_LABEL_RE.exec(text);
+  if (!match) return null;
+  const raw = match[1] ?? match[2] ?? match[3] ?? match[4];
+  if (!raw) return null;
+  return { label: raw.toLowerCase(), rest: text.slice(match[0].length).trim() };
+}
+
+/**
  * Canonical identity key of a path (stable join key across stages, pages,
  * figures and answer rows). Empty/missing paths share the "" key — that's
  * the "unlabeled continuation entity" slot, and callers MUST treat it as

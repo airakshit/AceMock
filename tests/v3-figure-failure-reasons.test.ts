@@ -6,10 +6,8 @@ import {
 import {
   buildFailureReasons,
   deriveFigureFailureReason,
-  deriveTextFailureReason,
   FIGURE_FAILURE_REASONS,
   READINESS_REASONS,
-  TEXT_FAILURE_REASONS,
 } from "../src/inngest/functions/v3/merge-entities/readiness";
 
 /**
@@ -20,11 +18,7 @@ import {
  */
 describe("failure reasons: pipeline <-> db enum sync", () => {
   it("readiness + figure + text groups exactly partition the canonical list", () => {
-    const union = [
-      ...READINESS_REASONS,
-      ...FIGURE_FAILURE_REASONS,
-      ...TEXT_FAILURE_REASONS,
-    ].sort();
+    const union = [...READINESS_REASONS, ...FIGURE_FAILURE_REASONS].sort();
     expect(union).toEqual([...FAILURE_REASONS].sort());
   });
 
@@ -36,20 +30,11 @@ describe("failure reasons: pipeline <-> db enum sync", () => {
 
   it("buildFailureReasons combines readiness + figure codes", () => {
     expect(
-      buildFailureReasons(["missing solution", "missing answer key"], null),
-    ).toEqual(["missing solution", "missing answer key"]);
+      buildFailureReasons(["incomplete_solution", "missing_answer_key"], null),
+    ).toEqual(["incomplete_solution", "missing_answer_key"]);
     expect(buildFailureReasons([], "figure_unresolved")).toEqual([
       "figure_unresolved",
     ]);
-    expect(buildFailureReasons([], null, "incomplete_text")).toEqual([
-      "incomplete_text",
-    ]);
-  });
-
-  it("derivation: unresolved incomplete text -> incomplete_text", () => {
-    expect(deriveTextFailureReason(true)).toBe("incomplete_text");
-    expect(deriveTextFailureReason(false)).toBeNull();
-    expect(deriveTextFailureReason(undefined)).toBeNull();
   });
 
   it("derivation: figureNotFound true -> figure_unresolved", () => {

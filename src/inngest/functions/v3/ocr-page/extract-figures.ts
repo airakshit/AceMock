@@ -5,6 +5,7 @@ import {
 } from "@/lib/supabase/storage-paths";
 import type { BoundingBox, StructuredPageParseResult } from "./super-schema";
 import { boxesOverlap, computeCropRegion } from "./crop-region";
+import { OPTION_SLOTS, optionSlotIndexes } from "./partial-schemas";
 import {
   START_FRAGMENT_SLOT,
   pathKey,
@@ -258,8 +259,12 @@ export async function extractFiguresFromPage(
 
     // Option figures
     if (holder.options) {
-      for (const optionKey of ["A", "B", "C", "D"] as const) {
-        const bbox = holder.options[optionKey]?.figure;
+      const optionSlots = optionSlotIndexes(holder.options);
+      for (const [index, option] of holder.options.entries()) {
+        const slot = optionSlots[index];
+        if (slot < 0 || slot >= OPTION_SLOTS.length) continue;
+        const optionKey = OPTION_SLOTS[slot];
+        const bbox = option.figure;
         if (!bbox) continue;
         if (hasDuplicateCrop(bbox, "option", optionKey)) continue;
 
@@ -300,17 +305,6 @@ export async function extractFiguresFromPage(
   const continuation = parsedData.boundary.top.continuation;
   if (continuation) {
     await extractHolderFigures(continuation, [START_FRAGMENT_SLOT]);
-  }
-
-  // Legacy/degraded input: a pathless first entity is the same continuation
-  // reported the old way. Crops already taken above are skipped by bbox.
-  const firstEntity = parsedData.entities?.[0];
-  if (
-    parsedData.boundary.top.cutoff &&
-    firstEntity &&
-    (!firstEntity.path || firstEntity.path.length === 0)
-  ) {
-    await extractHolderFigures(firstEntity, [START_FRAGMENT_SLOT]);
   }
 
   return extractedFigures;

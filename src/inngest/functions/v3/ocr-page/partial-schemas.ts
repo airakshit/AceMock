@@ -3,44 +3,6 @@ import type { StructuredJsonOptions } from "@/services/llm/base";
 
 
 /**
- * Removes symbols from option keys and uppercases them, exactly like v2:
- * "(a)" / "a." / "b)" -> "A"/"B". Additionally accept numeric labels
- * "(1)".."(4)" mapped by visual order to A..D (the prompt asks for letters
- * but some providers echo the printed numeric labels).
- */
-export const optionsSchemaPreprocessCb = (value: unknown) => {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return value;
-  }
-
-  const normalized: Record<string, unknown> = {
-    ...(value as Record<string, unknown>),
-  };
-
-  for (const key of Object.keys(normalized)) {
-    const trimmed = key.trim();
-    let cleanedKey = trimmed.replace(
-      /^\(?([a-d])\)?\.?$/i,
-      (_, letter: string) => letter.toUpperCase(),
-    );
-
-    const numericMatch = trimmed.match(/^\(?([1-4])\)?\.?$/);
-    if (numericMatch) {
-      cleanedKey = ["A", "B", "C", "D"][Number(numericMatch[1]) - 1];
-    }
-
-    if (cleanedKey !== key) {
-      // Existing canonical key wins (v2 semantics).
-      if (normalized[cleanedKey] === undefined) {
-        normalized[cleanedKey] = normalized[key];
-      }
-      delete normalized[key];
-    }
-  }
-  return normalized;
-};
-
-/**
  * PAGE KIND — the page-level classification the model emits before it extracts
  * entities. It is now an ARRAY because a single page can mix printed layouts
  * (e.g. a page that prints both question stems and worked solutions).
@@ -99,24 +61,75 @@ const subjectEnum = z.enum([
 ]);
 
 /**
- * Per-entity CONTENT ISSUES. Stage 1 transcribes the page and reports, for
- * each entity, whether its content is perceptibly broken:
+ * Per-entity TEXT issues stage 1 may report — the problems it can actually see
+ * in the transcription, one code per content part:
  *
- *  - `missing_figure`: the text needs a figure to be understood, but no
- *    figure is present with it. Stage 2 corroborates or refutes this (see
- *    mergeStage1AndStage2): a stage-2 "needs no figure" verdict clears it, a
- *    stage-2 "needs a figure" verdict without a box sets it, and a resolved
- *    box clears it.
- *  - `incomplete_text`: the question/options/solution read as cut off or
- *    lacking context (a mangled cross-page join, a stem that starts
- *    mid-sentence, missing premises). These are re-tried after stitching by
- *    the context pass, which must state resolved or unresolved.
+ *  - `missing_question_text`: the entity prints options / an answer key / a
+ *    solution under a labelled question, but the stem itself is absent.
+ *  - `incomplete_question_text`: the stem reads as cut off, starts or ends
+ *    mid-sentence, or plainly lacks a premise (a mangled cross-page join).
+ *  - `missing_solution_text` / `incomplete_solution_text`: the same two
+ *    readings for the solution body.
+ *  - `missing_option_text` / `incomplete_option_text`: the same two readings
+ *    for an option (a printed marker with no readable text, or a sentence
+ *    that stops mid-way).
+ *
+ * Figure problems are NOT stage-1 issues: stage 1 screens figures with
+ * `canNeedFigure` and stage 2 decides them, writing `missing_figure` itself
+ * (see mergeStage1AndStage2). The text codes survive to the post-stitch
+ * context pass, which re-tries the ones it can repair.
  */
-export const ENTITY_ISSUES = ["missing_figure", "incomplete_text"] as const;
+export const STAGE1_ISSUES = [
+  "missing_question_text",
+  "incomplete_question_text",
+  "missing_solution_text",
+  "incomplete_solution_text",
+  "missing_option_text",
+  "incomplete_option_text",
+] as const;
 
-export const entityIssueSchema = z.enum(ENTITY_ISSUES);
+export type Stage1Issue = (typeof STAGE1_ISSUES)[number];
+
+/**
+ * The internal issue union the merge and stitch stages use: the six stage-1
+ * text codes plus `missing_figure`, which stage 2 writes when a required
+ * figure was found nowhere on the page. There is no other code.
+ */
+export const ENTITY_ISSUES = [
+  ...STAGE1_ISSUES,
+  "missing_figure",
+] as const;
 
 export type EntityIssue = (typeof ENTITY_ISSUES)[number];
+
+/** Question-text codes: the ones the context pass can rewrite. */
+export const QUESTION_TEXT_ISSUES = [
+  "missing_question_text",
+  "incomplete_question_text",
+] as const;
+
+/** Common non-canonical spellings a model produces for an issue code. */
+const ISSUE_ALIASES: Record<string, EntityIssue> = {
+  missing_text: "missing_question_text",
+  incomplete_question: "incomplete_question_text",
+  missing_question: "missing_question_text",
+  question_text_missing: "missing_question_text",
+  question_text_incomplete: "incomplete_question_text",
+  missing_solution: "missing_solution_text",
+  solution_text_missing: "missing_solution_text",
+  solution_text_incomplete: "incomplete_solution_text",
+  missing_option: "missing_option_text",
+  option_text_missing: "missing_option_text",
+  option_text_incomplete: "incomplete_option_text",
+};
+
+/** Case/space tolerant, alias-aware, never fatal: unknown codes are dropped. */
+export const entityIssueSchema = z.preprocess((value) => {
+  if (typeof value !== "string") return value;
+  const key = value.trim().toLowerCase().replace(/[\s_-]+/g, "_");
+  if ((ENTITY_ISSUES as readonly string[]).includes(key)) return key;
+  return ISSUE_ALIASES[key];
+}, z.enum(ENTITY_ISSUES));
 
 /**
  * The strict JSON schema expresses "absent" with the STRING "null" for
@@ -137,19 +150,14 @@ const numberSchema = z.preprocess(
 
 const answerKeyEnum = z.enum(["A", "B", "C", "D"]);
 
-/** v2 semantics: strip "."/"("/") decorations and uppercase before enum. */
+/**
+ * Printed MCQ answer key -> canonical slot. Case- and decoration-insensitive
+ * ("(b).", "option C", "Ans: d", "2"), and a garbled value degrades to
+ * absent instead of failing the page.
+ */
 const answerKeySchema = z.preprocess(
-  nullableToUndefined,
-  z
-    .string()
-    .transform((value) =>
-      value
-        .toUpperCase()
-        .replace(/[.()\s]/g, "")
-        .trim(),
-    )
-    .pipe(answerKeyEnum)
-    .optional(),
+  (value) => normalizeAnswerKey(nullableToUndefined(value)),
+  answerKeyEnum.optional(),
 );
 
 /** Boolean coercion (v2 semantics): booleans may arrive as true/false,
@@ -256,6 +264,10 @@ const passageSchema = z.object({
 /** Canonical option slots. An MCQ block prints at most four options. */
 export const OPTION_SLOTS = ["A", "B", "C", "D"] as const;
 
+/** Marker glyphs (bullets, boxes, dashes): a marker, but never a slot. */
+const OPTION_BULLET_RE =
+  /^[\u2022\u2023\u2043\u2219\u25aa\u25ab\u25cf\u25cb\u25a0\u25a1\u25e6\u25c6\u25c7\u25b6\u25ba\u2605\u2606*\-\u2013\u2014\u00b7\u2713\u2714\u2610\u2611\u2612]+$/u;
+
 const ROMAN_OPTION_LABELS: Record<string, number> = {
   i: 0,
   ii: 1,
@@ -276,9 +288,13 @@ export function optionLabelIndex(label: unknown): number | null {
   const normalized = label
     .trim()
     .toLowerCase()
-    .replace(/^[\(\[]+|[\).\]:]+$/g, "")
+    .replace(/^option\s+/, "")
+    .replace(/^[\(\[{\u25cb]+|[\])}.+:]+$/g, "")
     .trim();
   if (normalized.length === 0) return null;
+  // A bullet / box / tick is a MARKER but not an identity: the option takes
+  // the next positional slot, exactly like an unlabelled one.
+  if (OPTION_BULLET_RE.test(label.trim())) return null;
   if (/^[a-d]$/.test(normalized)) return normalized.charCodeAt(0) - 97;
   if (/^[1-4]$/.test(normalized)) return Number(normalized) - 1;
   if (normalized in ROMAN_OPTION_LABELS) return ROMAN_OPTION_LABELS[normalized];
@@ -286,73 +302,397 @@ export function optionLabelIndex(label: unknown): number | null {
 }
 
 /**
- * OPTIONS — an ORDERED list of what the page actually prints, each entry with
- * its printed marker (or null when it prints none).
+ * WHERE each printed option belongs in the canonical A-D order — the one
+ * mapping the whole pipeline shares (page merge, stage-2 figure binding and
+ * the stitcher).
  *
- * The model never pads the list to four and never invents a missing option:
- * three options on this page with the fourth on the next page is normal, and a
- * single unlabelled option continuing a block is normal. This preprocess turns
- * the list into the canonical A-D slots the rest of the pipeline uses:
- *   1. an entry whose printed marker identifies a slot takes THAT slot (so a
- *      lone "(d)" continuation is D, not A);
- *   2. the remaining entries fill the lowest free slots in printed order;
- *   3. anything beyond four slots is dropped with a warning.
+ * The rule is positional, never a hardcoded letter:
+ *   1. an option whose PRINTED marker identifies a slot keeps THAT slot, so a
+ *      lone "(d)" continuation is the fourth option and not the first;
+ *   2. every other option (unlabelled, bulleted, boxed, or marked in a way this
+ *      build does not recognise) fills the lowest free slot in printed order;
+ *   3. an option beyond the fourth gets an index >= OPTION_SLOTS.length: it
+ *      has no persisted slot and is carried for review, never dropped.
  *
- * A legacy letter-keyed object (older cached pages, hand-built fixtures) is
- * still accepted and normalized the same way.
+ * Returns one slot index per input entry, in the same order.
  */
-function normalizeOptionsInput(value: unknown): unknown {
-  if (value == null) return undefined;
-  if (!Array.isArray(value)) return optionsSchemaPreprocessCb(value);
+export function optionSlotIndexes(
+  entries: ReadonlyArray<{ label?: string | null }> | null | undefined,
+): number[] {
+  const list = entries ?? [];
+  const assigned = new Array<number>(list.length).fill(-1);
+  const taken = new Set<number>();
 
-  const entries = value.map((entry) =>
-    typeof entry === "string" ? { label: null, text: entry } : entry,
-  );
-  const slots: Array<unknown> = [undefined, undefined, undefined, undefined];
-  const positional: unknown[] = [];
-
-  for (const entry of entries) {
-    const record =
-      entry && typeof entry === "object" && !Array.isArray(entry)
-        ? (entry as Record<string, unknown>)
-        : null;
-    const index = optionLabelIndex(record?.label);
-    if (index !== null && slots[index] === undefined) {
-      slots[index] = entry;
-    } else {
-      positional.push(entry);
+  list.forEach((entry, index) => {
+    const claimed = optionLabelIndex(entry.label);
+    if (
+      claimed !== null &&
+      claimed < OPTION_SLOTS.length &&
+      !taken.has(claimed)
+    ) {
+      taken.add(claimed);
+      assigned[index] = claimed;
     }
-  }
+  });
 
-  for (const entry of positional) {
-    const free = slots.findIndex((slot) => slot === undefined);
+  let overflow = OPTION_SLOTS.length;
+  list.forEach((_, index) => {
+    if (assigned[index] !== -1) return;
+    const free = OPTION_SLOTS.findIndex((__, slot) => !taken.has(slot));
     if (free === -1) {
-      console.warn(
-        "[v3-ocr] More than four options printed on one entity; ignoring the extras.",
-      );
-      break;
+      assigned[index] = overflow;
+      overflow += 1;
+      return;
     }
-    slots[free] = entry;
-  }
+    taken.add(free);
+    assigned[index] = free;
+  });
 
-  return { A: slots[0], B: slots[1], C: slots[2], D: slots[3] };
+  return assigned;
 }
 
+/** Canonical option slot type (see OPTION_SLOTS). */
+export type OptionSlot = (typeof OPTION_SLOTS)[number];
+
+/** Decoration around a printed option marker: brackets, dots, bullets, ticks. */
+const LABEL_EDGE_RE =
+  /^[\s()[\]{}<>"'.,:;!?\u2022\u2023\u2043\u2219\u25aa\u25ab\u25cf\u25cb\u25a0\u25a1\u25e6\u25c6\u25c7\u25b6\u25ba\u2605\u2606*\-\u2013\u2014\u00b7\u2713\u2714\u2610\u2611\u2612]+|[\s()[\]{}<>"'.,:;!?\u2022\u2023\u2043\u2219\u25aa\u25ab\u25cf\u25cb\u25a0\u25a1\u25e6\u25c6\u25c7\u25b6\u25ba\u2605\u2606*\-\u2013\u2014\u00b7]+$/gu;
+
+/**
+ * Cleans a printed option marker into a bare label.
+ *
+ * The label is identity evidence, not decoration: "(b)" / "b." / "B)" all mean
+ * slot B, and a bullet, a check-box or a tick carries no identity at all. So
+ * every wrapping symbol is stripped, the marker is trimmed and a single latin
+ * letter is uppercased. A marker made only of symbols (a bullet, a box, a
+ * dashed line) becomes null — the option is then placed by its printed order.
+ */
+export function cleanOptionLabel(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  let label = value.replace(/\s+/g, " ").trim();
+  if (label === "") return null;
+  // "Option (b)" / "Opt. b": the word is not part of the marker.
+  label = label.replace(/^(?:option|opt)\b\.?\s*/i, "").trim();
+  let previous: string;
+  do {
+    previous = label;
+    label = label.replace(LABEL_EDGE_RE, "").trim();
+  } while (label !== previous);
+  // A marker made only of symbols carries no label.
+  if (!/[\p{L}\p{N}]/u.test(label)) return null;
+  // A letter marker is case-insensitive: store it uppercase.
+  if (/^[a-d]$/i.test(label)) return label.toUpperCase();
+  return label;
+}
+
+/**
+ * Reads a printed MCQ answer key as its canonical slot.
+ *
+ * Case- and decoration-insensitive: "b", "(B).", "option C", "Ans: d" and the
+ * numeric "2" all normalize here. Anything that names no slot returns
+ * undefined, so a garbled key is dropped instead of failing the page.
+ */
+export function normalizeAnswerKey(value: unknown): OptionSlot | undefined {
+  if (typeof value === "number") {
+    return Number.isInteger(value) && value >= 1 && value <= OPTION_SLOTS.length
+      ? OPTION_SLOTS[value - 1]
+      : undefined;
+  }
+  if (typeof value !== "string") return undefined;
+  const raw = value.trim().toUpperCase();
+  if (raw === "" || raw === "NULL") return undefined;
+  // "N/A", "NA", "NIL", "NONE" and a lone dash print "no answer", not a slot.
+  if (/^(?:N\/?A|NA|NIL|NONE|-+|\?+)$/.test(raw)) return undefined;
+  const letter = raw.match(/(?:^|[^A-Z])([A-D])(?![A-Z])/);
+  if (letter) return letter[1] as OptionSlot;
+  // A printed numeric key ("2") maps by position, like a numeric marker.
+  const digit = raw.match(/(?:^|[^0-9])([1-4])(?![0-9])/);
+  if (digit) return OPTION_SLOTS[Number(digit[1]) - 1];
+  return undefined;
+}
+
+/**
+ * WHY an option was read as the correct answer — a small, fixed set of codes.
+ *
+ * The model states the reason on the option it marks isCorrect. The codes are
+ * stable, so review and flags can filter on them, and a reason worded
+ * differently still maps here (see normalizeOptionCorrectReason).
+ */
+export const OPTION_CORRECT_REASONS = [
+  /** A printed answer key names this option (a key table, "Ans: b", "19.c"). */
+  "printed-answer-key",
+  /** A tick or check mark is printed against this option. */
+  "printed-tick",
+  /** The option's circle or box is filled or shaded. */
+  "printed-filled-circle",
+  /** Another direct printed mark: "Ans", an underline, a highlight, a cross. */
+  "printed-answer-mark",
+  /** The printed answer value equals this option's text. */
+  "answer-value-match",
+  /** The worked solution states this option's answer. */
+  "solution-statement",
+  /** No printed evidence was visible; the model judged it from the text. */
+  "inferred",
+] as const;
+
+export type OptionCorrectReason = (typeof OPTION_CORRECT_REASONS)[number];
+
+/**
+ * Loose spellings the model may send, mapped to one enum code. A wording
+ * difference must never lose the reason.
+ */
+const OPTION_CORRECT_REASON_ALIASES: Record<string, OptionCorrectReason> = {
+  "answer-key": "printed-answer-key",
+  answerkey: "printed-answer-key",
+  key: "printed-answer-key",
+  keyed: "printed-answer-key",
+  "printed-key": "printed-answer-key",
+  "key-mark": "printed-answer-key",
+  tick: "printed-tick",
+  "tick-mark": "printed-tick",
+  ticked: "printed-tick",
+  check: "printed-tick",
+  "check-mark": "printed-tick",
+  checkmark: "printed-tick",
+  "check-marked": "printed-tick",
+  filled: "printed-filled-circle",
+  "filled-circle": "printed-filled-circle",
+  "filled-bubble": "printed-filled-circle",
+  "shaded-circle": "printed-filled-circle",
+  shaded: "printed-filled-circle",
+  shading: "printed-filled-circle",
+  darkened: "printed-filled-circle",
+  ans: "printed-answer-mark",
+  "ans-mark": "printed-answer-mark",
+  "answer-mark": "printed-answer-mark",
+  marked: "printed-answer-mark",
+  underline: "printed-answer-mark",
+  underlined: "printed-answer-mark",
+  highlight: "printed-answer-mark",
+  highlighted: "printed-answer-mark",
+  cross: "printed-answer-mark",
+  crossed: "printed-answer-mark",
+  circled: "printed-answer-mark",
+  "answer-value": "answer-value-match",
+  "value-match": "answer-value-match",
+  "answer-value-matches": "answer-value-match",
+  "text-match": "answer-value-match",
+  "matches-answer": "answer-value-match",
+  "matches-answer-value": "answer-value-match",
+  solution: "solution-statement",
+  "worked-solution": "solution-statement",
+  "solution-text": "solution-statement",
+  "solution-answer": "solution-statement",
+  "stated-in-solution": "solution-statement",
+  inferred: "inferred",
+  "inferred-from-text": "inferred",
+  guessed: "inferred",
+  guess: "inferred",
+  probable: "inferred",
+};
+
+/**
+ * Reads the model's stated reason as an enum code. Case, spaces, underscores
+ * and punctuation are ignored ("Filled Circle" -> "printed-filled-circle"),
+ * and an unknown wording becomes undefined instead of failing the page.
+ */
+export function normalizeOptionCorrectReason(
+  value: unknown,
+): OptionCorrectReason | undefined {
+  if (typeof value !== "string") return undefined;
+  const raw = value.trim().toLowerCase();
+  if (raw === "" || raw === "null" || raw === "none") return undefined;
+  const code = raw
+    .replace(/[\s_]+/g, "-")
+    .replace(/[^a-z-]/g, "")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if ((OPTION_CORRECT_REASONS as readonly string[]).includes(code)) {
+    return code as OptionCorrectReason;
+  }
+  return OPTION_CORRECT_REASON_ALIASES[code];
+}
+
+/**
+ * Puts persisted options on the A-D letters the database stores.
+ *
+ * Print order decides the letters, never the printed marker: a list that
+ * survived as (A, C) after a lost option is saved as (A, B), and the correct
+ * option is remapped with it so it still names the same option. The keyMap
+ * result is the old-key -> new-key mapping for callers that hold data.
+ *
+ * It refuses to renumber when the printed key names no surviving option (key
+ * D with options A and C): renumbering would put D's letter on a different
+ * option. Then the letters stay as they are, the key keeps its printed
+ * letter, and `unplacedKey` is returned so the caller can flag it.
+ */
+export function canonicalizeOptions<
+  T extends { key: string; text: string | null; diagram: string | null },
+>(
+  options: ReadonlyArray<T>,
+  correctOption: unknown,
+): {
+  options: T[];
+  correctOption: string | null;
+  keyMap: Record<string, OptionSlot>;
+  /** Printed key that names no surviving option (renumbering was refused). */
+  unplacedKey?: OptionSlot;
+} {
+  const printed = normalizeAnswerKey(correctOption);
+  const kept = options.slice(0, OPTION_SLOTS.length);
+  const keyMap: Record<string, OptionSlot> = {};
+  kept.forEach((option, index) => {
+    keyMap[option.key] = OPTION_SLOTS[index];
+  });
+
+  // SAFETY: the printed key names an option that did not survive here.
+  // Renumbering would move that letter onto a DIFFERENT option, so the list
+  // keeps its own letters and the key keeps its printed letter.
+  if (printed && !(printed in keyMap)) {
+    return {
+      options: kept.map((option) => ({ ...option })),
+      correctOption: printed,
+      keyMap: {},
+      unplacedKey: printed,
+    };
+  }
+
+  const canonical: T[] = kept.map((option, index) => ({
+    ...option,
+    key: OPTION_SLOTS[index],
+  }));
+  return {
+    options: canonical,
+    correctOption: printed ? keyMap[printed] : null,
+    keyMap,
+  };
+}
+
+/**
+ * Reads one raw option entry — a bare string or an object naming its marker
+ * "label"/"marker"/"optionLabel"/"letter" and its text
+ * "text"/"value"/"content"/"option" — into the canonical shape. Never throws.
+ */
+function readOptionEntry(entry: unknown): {
+  label: string | null;
+  text?: string;
+  isCorrect?: boolean;
+  correctReason?: OptionCorrectReason;
+} {
+  if (typeof entry === "string") {
+    return { label: null, text: entry };
+  }
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    return { label: null };
+  }
+  const record = entry as Record<string, unknown>;
+  const rawLabel = record.label ?? record.marker ?? record.optionLabel ?? record.letter;
+  const rawText = record.text ?? record.value ?? record.content ?? record.option;
+  const label = cleanOptionLabel(rawLabel);
+  const text = typeof rawText === "string" ? rawText : undefined;
+  const isCorrect =
+    record.isCorrect === true ||
+    record.isCorrect === "true" ||
+    record.isCorrect === 1 ||
+    record.isCorrect === "1"
+      ? true
+      : undefined;
+  const correctReason = normalizeOptionCorrectReason(
+    record.correctReason ?? record.correctOptionReason ?? record.reason,
+  );
+  return {
+    label,
+    ...(text !== undefined ? { text } : {}),
+    ...(isCorrect !== undefined ? { isCorrect } : {}),
+    ...(correctReason !== undefined ? { correctReason } : {}),
+  };
+}
+
+/**
+ * OPTIONS — the ORDERED array of options the page prints with one entity.
+ *
+ * The model emits an array and never pads it: three options on this page with
+ * the fourth on the next page is normal, and one unlabelled option continuing
+ * a block is normal. This preprocess only makes the list valid:
+ *  - a bare string becomes an option with no printed marker;
+ *  - an entry with no marker, no text and no correct mark is noise: dropped;
+ *  - a marker is trimmed and an empty marker becomes null, never "";
+ *  - `isCorrect` is kept only when it is a real `true`.
+ *
+ * Anything that is not an array is model noise and is dropped: there is one
+ * option shape in this pipeline.
+ */
+function normalizeOptionsInput(value: unknown): unknown {
+  if (!Array.isArray(value)) return undefined;
+
+  return value
+    .map(readOptionEntry)
+    .filter(
+      (entry) =>
+        entry.label !== null ||
+        entry.isCorrect === true ||
+        (entry.text !== undefined && entry.text.trim() !== ""),
+    );
+}
+
+/**
+ * One option: the printed marker kept VERBATIM ("a.", "(B)", "1.", "(iii)",
+ * a bullet) because review and the continuation path need to know what the
+ * page actually printed, the text with the marker stripped, and `isCorrect`
+ * when the page itself marks the option as the answer.
+ */
+export const optionContentSchema = z.object({
+  label: z
+    .preprocess((value) => cleanOptionLabel(value), z.string().nullable())
+    .optional(),
+  /**
+   * Printed option text with the marker stripped. Absent for an option that
+   * prints only a marker (a diagram-only option) — never an invented "".
+   */
+  text: z
+    .preprocess((value) => (value == null ? undefined : value), z.string().optional()),
+  /**
+   * True ONLY when the page itself marks this option as the correct answer (a
+   * tick, a filled circle, shading). Never inferred; absent otherwise.
+   */
+  isCorrect: z
+    .preprocess(
+      (value) =>
+        value === true || value === "true" || value === 1 || value === "1"
+          ? true
+          : undefined,
+      z.boolean().optional(),
+    ),
+  /**
+   * WHY this option is the answer (see OPTION_CORRECT_REASONS). Stated on the
+   * option the model marks isCorrect; absent elsewhere and when no reason was
+   * visible. An unknown wording is dropped, never a page failure.
+   */
+  correctReason: z.preprocess(
+    (value) => normalizeOptionCorrectReason(value),
+    z.enum(OPTION_CORRECT_REASONS).optional(),
+  ),
+});
+
+/** The options one entity prints, in printed order. */
 const optionsSchema = z.preprocess(
   normalizeOptionsInput,
-  z.object({
-    A: textBlockSchema.optional(),
-    B: textBlockSchema.optional(),
-    C: textBlockSchema.optional(),
-    D: textBlockSchema.optional(),
-  }),
+  z.array(optionContentSchema).optional(),
 );
-
-/** Issue list: null/absent collapses to [] and duplicates are removed. */
-const issuesSchema = z
-  .array(entityIssueSchema)
-  .nullish()
-  .transform((value) => Array.from(new Set(value ?? [])));
+/**
+ * Issue list: null/absent collapses to [], duplicates are removed and an
+ * unknown code is DROPPED rather than failing the page — a model slip in one
+ * issue code must never lose the whole page's transcription.
+ */
+const issuesSchema = z.preprocess((value) => {
+  if (!Array.isArray(value)) return [];
+  const codes: string[] = [];
+  for (const entry of value) {
+    const parsed = entityIssueSchema.safeParse(entry);
+    if (parsed.success && !codes.includes(parsed.data)) codes.push(parsed.data);
+  }
+  return codes;
+}, z.array(entityIssueSchema));
 
 /**
  * WHAT the page-top fragment PHYSICALLY continues.
@@ -414,6 +754,34 @@ export const continuationKindSchema = z.preprocess((value) => {
   return CONTINUATION_KIND_ALIASES[spaced];
 }, z.enum(CONTINUATION_KINDS).optional());
 
+/** Reads ONE kind; undefined when it is not a known kind. */
+function readContinuationKind(value: unknown): ContinuationKind | undefined {
+  const parsed = continuationKindSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+}
+
+/**
+ * WHAT the page-top fragment continues, IN PRINTED ORDER — an ARRAY because a
+ * band often carries more than one element: the tail of a stem's option list
+ * that goes on to that item's working is ["more-options", "solution-text"].
+ *
+ * It is always an ARRAY: a bare string is not accepted. Unknown kinds are
+ * dropped and duplicates collapse; an empty/absent value means "no kind
+ * declared", and the stitcher falls back to content-derived placement.
+ */
+export const continuationKindsSchema = z.preprocess((value) => {
+  if (value == null || value === "null") return undefined;
+  // Returned unchanged so the array schema REJECTS it: the model always emits
+  // an array, and a bare string must not pass silently.
+  if (!Array.isArray(value)) return value;
+  const kinds: ContinuationKind[] = [];
+  for (const entry of value) {
+    const kind = readContinuationKind(entry);
+    if (kind && !kinds.includes(kind)) kinds.push(kind);
+  }
+  return kinds.length > 0 ? kinds : undefined;
+}, z.array(z.enum(CONTINUATION_KINDS)).optional());
+
 /**
  * One page-boundary FRAGMENT: exactly the entity shape minus `path`.
  *
@@ -434,8 +802,11 @@ export const fragmentSchema = z.object({
   solution: solutionSchema.optional(),
   options: optionsSchema.optional(),
   answerKey: answerKeySchema,
-  /** What the page break cut. Only the page-top continuation carries it. */
-  continues: continuationKindSchema,
+  /**
+   * What the page break cut, in printed order (see
+   * `continuationKindsSchema`). Only the page-top continuation carries it.
+   */
+  continues: continuationKindsSchema,
   /** Content issues observed while transcribing this entity. */
   issues: issuesSchema,
 });
@@ -519,13 +890,21 @@ export function fragmentHasContent(
  * entity list is what makes the stitcher's join explicit instead of
  * positional.
  */
-export const pageTopSchema = z.object({
-  cutoff: booleanSchema.nullish().transform((value) => value ?? false),
-  firstLabelPath: refPathSchema,
-  continuation: fragmentSchema
-    .nullish()
-    .transform((value) => (fragmentHasContent(value) ? value : null)),
-});
+export const pageTopSchema = z
+  .object({
+    firstLabelPath: refPathSchema,
+    continuation: fragmentSchema
+      .nullish()
+      .transform((value) => (fragmentHasContent(value) ? value : null)),
+  })
+  .strict()
+  .transform((top) => ({
+    ...top,
+    // DERIVED, never answered by the model: the page opens mid-content exactly
+    // when unlabelled continuation content sits above its first printed label.
+    // Keeping it derived means the two can never disagree.
+    cutoff: top.continuation != null,
+  }));
 
 /**
  * PAGE-BOTTOM boundary. `lastLabelPath` = printed path of the last entity;
@@ -535,36 +914,6 @@ export const pageBottomSchema = z.object({
   lastLabelPath: refPathSchema,
   lastPieceCutOff: booleanSchema.nullish().transform((value) => value ?? false),
 });
-
-/**
- * PAGE EDGE CHECK — an explicit, edge-ONLY reading emitted by the same stage-1
- * call that transcribes the page (it used to be a separate image-only "page
- * hints" function).
- *
- * It deliberately re-states `top.cutoff` / `bottom.lastPieceCutOff` as its own
- * two answers, because the stitcher compares the two reports: a page whose
- * transcription says "continues the previous page" while its edge check says
- * otherwise gets a `boundary-hint-disagreement` issue. Hints CORROBORATE —
- * they never override the boundary (see stitch/profile.ts).
- */
-export const HINT_CONFIDENCE = ["low", "medium", "high"] as const;
-
-/** Case-tolerant, and never fatal: garbage/absent confidence degrades to "low". */
-export const hintConfidenceSchema = z.preprocess(
-  (value) => (typeof value === "string" ? value.trim().toLowerCase() : value),
-  z.enum(HINT_CONFIDENCE).optional().catch("low"),
-);
-
-export const pageEdgeCheckSchema = z
-  .object({
-    topContinuesPrevious: booleanSchema
-      .nullish()
-      .transform((value) => value ?? false),
-    bottomIsCut: booleanSchema.nullish().transform((value) => value ?? false),
-    confidence: hintConfidenceSchema,
-  })
-  .nullish()
-  .transform((value) => value ?? undefined);
 
 // ---------------------------------------------------------------------------
 // PAGE META — layout + reading order, decided BEFORE any extraction
@@ -672,31 +1021,21 @@ export const pageSchema = z
   .object({
     // The layout + reading order, decided before any extraction.
     pageMeta: pageMetaSchema,
-    // page no printed on the page.
-    pageNo: numberSchema,
     isRelevant: booleanSchema,
     pageKind: pageKindSchema,
     /** True if any diagram, figure, graph, or visual illustration is present on the page (never null). */
     hasAnyFigure: booleanSchema,
     /** Page TOP edge: does it continue content, what label is printed, and
      *  the pathless content itself when the label was not repeated. */
-    top: pageTopSchema.nullish().transform((value) => {
-      const top = value ?? {
-        cutoff: false,
-        firstLabelPath: null,
-        continuation: null,
-      };
-      // The fragment IS the cut: one fact, one field. `cutoff` is derived so a
-      // page can never report a clean top edge while carrying a continuation —
-      // the model is no longer asked to answer the same question twice.
-      return { ...top, cutoff: top.cutoff || top.continuation != null };
-    }),
+    top: z.preprocess(
+      (value) =>
+        value && typeof value === "object" && !Array.isArray(value) ? value : {},
+      pageTopSchema,
+    ),
     /** Page BOTTOM edge: last printed path, and whether it is cut. */
     bottom: pageBottomSchema.nullish().transform(
       (value) => value ?? { lastLabelPath: null, lastPieceCutOff: false },
     ),
-    /** Edge-only re-read emitted beside the transcription (optional). */
-    edgeCheck: pageEdgeCheckSchema,
     sections: z
       .array(pageSectionsSchema)
       .nullish()
@@ -756,14 +1095,18 @@ export const stage2BoundingBoxSchema = z
     yMax: Math.max(yMin, yMax),
   }));
 
-export const stage2OptionFiguresSchema = z.preprocess(
-  optionsSchemaPreprocessCb,
-  z.object({
-    A: stage2BoundingBoxSchema.nullish().transform((v) => v ?? undefined),
-    B: stage2BoundingBoxSchema.nullish().transform((v) => v ?? undefined),
-    C: stage2BoundingBoxSchema.nullish().transform((v) => v ?? undefined),
-    D: stage2BoundingBoxSchema.nullish().transform((v) => v ?? undefined),
-  }),
+/**
+ * Stage-2 option boxes, keyed by whatever names the option: a printed marker
+ * ("(b)", "3", "(iii)", a bullet) or the A-D slot. Keys are kept as the model
+ * wrote them and resolved against the PRINTED labels in the merge
+ * (utils.mergeOptions): with a gap ("1", "3", "4") or a roman list a marker
+ * cannot be mapped to a slot by its value alone.
+ */
+export const stage2OptionFiguresSchema = z.record(
+  z.string(),
+  stage2BoundingBoxSchema
+    .nullish()
+    .transform((value) => value ?? undefined),
 );
 
 /**
@@ -844,7 +1187,6 @@ export type PartialOptions = z.infer<typeof optionsSchema>;
 export type PartialFragment = z.infer<typeof fragmentSchema>;
 export type PartialEntity = z.infer<typeof entitySchema>;
 export type PartialPageSection = z.infer<typeof pageSectionsSchema>;
-export type PartialPageEdgeCheck = z.infer<typeof pageEdgeCheckSchema>;
 export type PartialPageMeta = z.infer<typeof pageMetaSchema>;
 export type { ContinuationKind as PartialContinuationKind };
 export type PartialPageParseResult = z.infer<typeof pageSchema>;
@@ -860,22 +1202,8 @@ export type Stage2BoundingBoxResult = z.infer<typeof stage2RootSchema>;
 
 const nullableString = { type: ["string", "null"] } as const;
 const nullableNumber = { type: ["number", "null"] } as const;
-const nullableInteger = { type: ["integer", "null"] } as const;
 
-const textBlockJsonSchema = {
-  type: ["object", "null"],
-  properties: {
-    text: {
-      ...nullableString,
-      description:
-        'Printed option text including math/LaTeX, WITHOUT the option label ("(a)", "A."). Null when the option prints no text at all (e.g. a diagram-only option) — stage 2 finds and assigns any diagram.',
-    },
-  },
-  required: ["text"],
-  additionalProperties: false,
-} as const;
-
-const questionAndSolutionJsonSchema = {
+const questionJsonSchema = {
   type: ["object", "null"],
   properties: {
     text: {
@@ -901,18 +1229,33 @@ const questionAndSolutionJsonSchema = {
       description:
         "Subject classification when determinable; null when not inferable. No difficulty is extracted anywhere.",
     },
-    answerValue: {
-      type: ["string", "number", "null"],
-      description:
-        "SOLUTION block only. The FINAL VALUE of the worked solution (subjective / numeric). Only when 100% confirmed correct from the printed derivation; never guessed; not for explanation-type answers. Used downstream to cross-check which option is correct.",
-    },
     canNeedFigure: {
       type: "boolean",
       description:
-        'POSSIBILITY screen, not a verdict: true when this block has ANY chance of needing a figure, false only when it is certainly self-contained. True for a text reference to a figure/diagram/graph/circuit; named drawn objects (triangle ABC, circle O, the shaded region); a quantity asked for whose value is printed nowhere; options differing only by data a drawing supplies; and for a block that prints no words at all (figure-only). False for self-contained text, grammar/comprehension content, and solutions that are pure algebra over printed data. When in doubt use true — false permanently hides the block from figure analysis, true only costs a closer look. Never true merely because a diagram sits beside the block (adjacency is zero evidence). A block whose issues include "missing_figure" must be true.',
+        'POSSIBILITY screen, not a verdict: true when this block has ANY chance of needing a figure, false only when it is certainly self-contained. True for a text reference to a figure/diagram/graph/circuit; named drawn objects (triangle ABC, circle O, the shaded region); a quantity asked for whose value is printed nowhere; options differing only by data a drawing supplies; and for a block that prints no words at all (figure-only). False for self-contained text, grammar/comprehension content, and solutions that are pure algebra over printed data. When in doubt use true — false permanently hides the block from figure analysis, true only costs a closer look. Never true merely because a diagram sits beside the block (adjacency is zero evidence).',
     },
   },
   required: ["text", "marks", "subject", "canNeedFigure"],
+  additionalProperties: false,
+} as const;
+
+/**
+ * SOLUTION block: the same fields as a question plus the final printed value.
+ * `answerValue` exists ONLY here — a question stem has no answer of its own,
+ * and the merge drops any value that is not on the solution block, so the two
+ * blocks cannot disagree about where the answer lives.
+ */
+const solutionJsonSchema = {
+  ...questionJsonSchema,
+  properties: {
+    ...questionJsonSchema.properties,
+    answerValue: {
+      type: ["string", "number", "null"],
+      description:
+        "The FINAL VALUE of the worked solution (subjective / numeric). Only when 100% confirmed correct from the printed derivation; never guessed; not for explanation-type answers. Used downstream to cross-check which option is correct.",
+    },
+  },
+  required: ["text", "marks", "subject", "canNeedFigure", "answerValue"],
   additionalProperties: false,
 } as const;
 
@@ -946,15 +1289,26 @@ const optionItemJsonSchema = {
     label: {
       type: ["string", "null"],
       description:
-        'The option\'s printed marker VERBATIM — "a.", "(B)", "1", "(iii)" — or null when the option prints no readable marker. Never invent a label for an unlabelled option.',
+        'The printed marker without decoration — "b" (not "(b)."), "1", "iii" — or null when the option prints no readable marker at all (unlabelled lines, bare bullets, check-boxes). A marker can be a letter, a number or a roman numeral. Never invent a label for an unlabelled option and never renumber the printed ones.',
     },
     text: {
       type: ["string", "null"],
       description:
         'Printed option text including math/LaTeX, WITHOUT the label. Null when the option prints no text at all (a diagram-only option) — stage 2 finds and assigns any diagram.',
     },
+    isCorrect: {
+      type: "boolean",
+      description:
+        'True ONLY when the page itself marks this option as the correct answer (a tick, a filled circle, shading, an "Ans" mark). False otherwise — never guess.',
+    },
+    correctReason: {
+      type: ["string", "null"],
+      enum: [...OPTION_CORRECT_REASONS, "null"],
+      description:
+        'WHY this option is the answer, as ONE fixed code, given only on the option with isCorrect true; null on every other option. "printed-answer-key": a printed answer key names this option; "printed-tick": a tick or check mark is printed on it; "printed-filled-circle": its circle or box is filled or shaded; "printed-answer-mark": another direct printed mark ("Ans", underline, highlight, cross); "answer-value-match": the printed answer value equals this option\'s text; "solution-statement": the worked solution states this option as the answer; "inferred": no printed evidence was visible. Never use "inferred" when you saw a printed key or mark.',
+    },
   },
-  required: ["label", "text"],
+  required: ["label", "text", "isCorrect", "correctReason"],
   additionalProperties: false,
 } as const;
 
@@ -962,15 +1316,14 @@ const optionsJsonSchema = {
   type: ["array", "null"],
   items: optionItemJsonSchema,
   description:
-    "The options printed WITH this entity, in visual order — only what is actually printed here. Three options with the fourth on the next page is normal, and so is a single option continuing a block from the previous page: never pad the list to four and never invent a missing option. A page-split option list continues on the next page (see the PAGE BOUNDARIES contract).",
+    "The options printed WITH this entity, in visual order — an ARRAY, one entry per option however it is marked: lettered (A)/(b)/c., numbered 1.-4., roman (i)-(iv), bulleted, check-boxed or unlabelled. Three options with the fourth on the next page is normal, and so is a single option continuing a block from the previous page: never pad the list to four, never invent a missing option and never merge two printed options into one entry. An option that prints only a marker or only a diagram has text null. An option whose sentence is cut at the page bottom keeps its visible part; the next page continues it (see the PAGE BOUNDARIES contract). Set isCorrect true on the ONE option the page marks as the answer, and only then.",
 } as const;
-
 const fragmentJsonSchema = {
   type: ["object", "null"],
   properties: {
     passage: passageJsonSchema,
-    question: questionAndSolutionJsonSchema,
-    solution: questionAndSolutionJsonSchema,
+    question: questionJsonSchema,
+    solution: solutionJsonSchema,
     options: optionsJsonSchema,
     answerKey: {
       type: ["string", "null"],
@@ -980,9 +1333,9 @@ const fragmentJsonSchema = {
     },
     issues: {
       type: "array",
-      items: { type: "string", enum: ["missing_figure", "incomplete_text"] },
+      items: { type: "string", enum: [...STAGE1_ISSUES] },
       description:
-        'Content problems you can SEE for this entity. "missing_figure": the text needs a figure/diagram to be understood or answered, but none is present with the entity on this page. "incomplete_text": the text is cut off, starts mid-sentence, or visibly lacks context needed to understand it. Empty array when nothing is wrong; never omit.',
+        'TEXT problems you can SEE for this entity, one code per content part. Empty array when nothing is wrong; never omit. These are text findings only — a figure problem is not reported here. A problem the page-boundary contract already explains (content continues on the next page) is NOT an issue.',
     },
   },
   required: [
@@ -1083,10 +1436,6 @@ const partialOCRRawJsonSchema = {
       description:
         "ALWAYS the FIRST field you fill. Before transcribing anything, look at the page as a layout and commit to how it is read: its column structure and the order of its regions. Every entity you emit afterwards must follow this order, so multi-column and tabular pages can never be interleaved. Emit this object on EVERY page, including blank/other pages (single-column, 1, [] when the page has no content).",
     },
-    pageNo: {
-      ...nullableInteger,
-      description: "Page number printed on the page, or null when not present.",
-    },
     isRelevant: {
       type: "boolean",
       description:
@@ -1110,10 +1459,10 @@ const partialOCRRawJsonSchema = {
           type: ["object", "null"],
           properties: {
             continues: {
-              type: "string",
-              enum: [...CONTINUATION_KINDS],
+              type: ["array", "null"],
+              items: { type: "string", enum: [...CONTINUATION_KINDS] },
               description:
-                'WHAT the page break cut — the one thing the content cannot say by itself. "question-text": the remainder of a question stem sentence. "solution-text": the remainder of a solution body. "option-text": the remainder of ONE option\'s text whose marker was printed on the previous page (a single, often unlabelled option that starts mid-sentence). "more-options": further WHOLE options of the same question (each entry is a complete option, printed markers or not). "answer-row": an answer-key row/table split by the break. "passage": the remainder of a reading passage. Judge it from the visible text: a fragment that starts mid-sentence continues that element; a fragment that starts a new element continues the series.',
+                'WHAT the page break cut, in PRINTED ORDER — one entry per element the band actually carries, because a band often carries more than one. "question-text": the remainder of a question stem sentence. "solution-text": the remainder of a solution body. "option-text": the remainder of ONE option\'s text whose marker was printed on the previous page (a single, often unlabelled option that starts mid-sentence). "more-options": further WHOLE options of the same question (each entry is a complete option, printed markers or not). "answer-row": an answer-key row/table split by the break. "passage": the remainder of a reading passage. Examples: only a working is ["solution-text"]; two further options then the working is ["more-options","solution-text"]; the tail of one option then another whole option is ["option-text","more-options"]. A fragment that starts mid-sentence continues that element; a fragment that starts a new element continues the series. Never repeat a kind, and never list a kind for content you did not transcribe.',
             },
             ...fragmentJsonSchema.properties,
           },
@@ -1144,29 +1493,6 @@ const partialOCRRawJsonSchema = {
       required: ["lastLabelPath", "lastPieceCutOff"],
       additionalProperties: false,
     },
-    edgeCheck: {
-      type: ["object", "null"],
-      properties: {
-        topContinuesPrevious: {
-          type: "boolean",
-          description:
-            "Edge-only re-read: true when the content at the very TOP of the page continues something begun on the previous page (an opening sentence that starts mid-thought, a list/table/diagram that is clearly the tail of one begun earlier, a solution body whose question is not on this page). False when the page opens with a fresh labelled item, a section header, a page header, or otherwise starts cleanly.",
-        },
-        bottomIsCut: {
-          type: "boolean",
-          description:
-            "Edge-only re-read: true when the page's content stops mid-item at the BOTTOM edge (a sentence breaks off, an equation/option list is unfinished, the last question visibly continues). False when the last item on the page looks complete, even if the page is full.",
-        },
-        confidence: {
-          type: ["string", "null"],
-          enum: [...HINT_CONFIDENCE, "null"],
-          description:
-            'Your confidence in BOTH edge answers together: "low" | "medium" | "high". Use "low" when the edge content is ambiguous — a missing closing punctuation mark is weak evidence. Never judge from page numbers or headers alone.',
-        },
-      },
-      required: ["topContinuesPrevious", "bottomIsCut", "confidence"],
-      additionalProperties: false,
-    },
     pageKind: {
       type: ["array", "null"],
       items: {
@@ -1191,13 +1517,11 @@ const partialOCRRawJsonSchema = {
   },
   required: [
     "pageMeta",
-    "pageNo",
     "isRelevant",
     "hasAnyFigure",
     "pageKind",
     "top",
     "bottom",
-    "edgeCheck",
     "sections",
     "entities",
   ],

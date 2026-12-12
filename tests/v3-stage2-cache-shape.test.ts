@@ -20,10 +20,9 @@ describe("v3 two-stage OCR: cached stage-2 rows", () => {
     // `figures`) reaches the merge directly. It must degrade to the stage-1
     // reading — no boxes, no exception — never crash the page.
     const s1 = stage1({
-      pageNo: 1,
       isRelevant: true,
       hasAnyFigure: true,
-      top: { cutoff: false, firstLabelPath: ["1"] },
+      top: { firstLabelPath: ["1"] },
       bottom: { lastLabelPath: ["1"], lastPieceCutOff: false },
       sections: null,
       entities: [

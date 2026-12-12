@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { resolveEntities } from "../src/inngest/functions/v3/merge-entities/resolve-entities";
 import {
   buildFailureReasons,
+  buildReadiness,
   deriveReadiness,
   isMissingText,
 } from "../src/inngest/functions/v3/merge-entities/readiness";
@@ -71,8 +72,8 @@ describe("v3 readiness: answer-row amendment", () => {
     expect(q.correctOption).toBe("B");
     // Answer row supplied the key, but solution text is still missing.
     expect(q.isReady).toBe(false);
-    expect(q.failureReasons ?? []).toContain("missing solution");
-    expect(q.failureReasons ?? []).not.toContain("missing answer key");
+    expect(q.failureReasons ?? []).toContain("incomplete_solution");
+    expect(q.failureReasons ?? []).not.toContain("missing_answer_key");
   });
 
   it("keeps missing solution when no answer row matches", () => {
@@ -89,8 +90,8 @@ describe("v3 readiness: answer-row amendment", () => {
     const q = result.questions[0];
     expect(q.correctOption).toBeNull();
     expect(q.isReady).toBe(false);
-    expect(q.failureReasons ?? []).toContain("missing solution");
-    expect(q.failureReasons ?? []).toContain("missing answer key");
+    expect(q.failureReasons ?? []).toContain("incomplete_solution");
+    expect(q.failureReasons ?? []).toContain("missing_answer_key");
   });
 });
 
@@ -121,8 +122,8 @@ describe("v3 readiness: missing solution assignment", () => {
       answerValue: null,
     });
     expect(isReady).toBe(false);
-    expect(reasons).toContain("missing solution");
-    expect(reasons).toContain("missing answer key");
+    expect(reasons).toContain("incomplete_solution");
+    expect(reasons).toContain("missing_answer_key");
   });
 
   it("pushes missing solution when solution text is missing even with an answer key", () => {
@@ -136,8 +137,8 @@ describe("v3 readiness: missing solution assignment", () => {
       answerValue: null,
     });
     expect(isReady).toBe(false);
-    expect(reasons).toContain("missing solution");
-    expect(reasons).not.toContain("missing answer key");
+    expect(reasons).toContain("incomplete_solution");
+    expect(reasons).not.toContain("missing_answer_key");
   });
 
   it("pushes missing solution when solution text is missing even with an answer value", () => {
@@ -151,8 +152,8 @@ describe("v3 readiness: missing solution assignment", () => {
       answerValue: "4",
     });
     expect(isReady).toBe(false);
-    expect(reasons).toContain("missing solution");
-    expect(reasons).not.toContain("missing answer key");
+    expect(reasons).toContain("incomplete_solution");
+    expect(reasons).not.toContain("missing_answer_key");
   });
 
   it("pushes missing solution when solution text is empty string and no answer", () => {
@@ -165,28 +166,137 @@ describe("v3 readiness: missing solution assignment", () => {
       answerKey: null,
       answerValue: null,
     });
-    expect(reasons).toContain("missing solution");
-    expect(reasons).toContain("missing answer key");
+    expect(reasons).toContain("incomplete_solution");
+    expect(reasons).toContain("missing_answer_key");
   });
 });
 
 describe("v3 readiness: buildFailureReasons", () => {
   it("combines readiness, figure, and text reasons in order", () => {
     const reasons = buildFailureReasons(
-      ["missing solution", "missing answer key"],
+      ["incomplete_solution", "missing_answer_key"],
       "figure_unresolved",
-      "incomplete_text",
     );
     expect(reasons).toEqual([
-      "missing solution",
-      "missing answer key",
+      "incomplete_solution",
+      "missing_answer_key",
       "figure_unresolved",
-      "incomplete_text",
     ]);
   });
 
-  it("omits null figure and text reasons", () => {
-    const reasons = buildFailureReasons(["missing solution"], null, null);
-    expect(reasons).toEqual(["missing solution"]);
+  it("omits a null figure reason", () => {
+    const reasons = buildFailureReasons(["incomplete_solution"], null);
+    expect(reasons).toEqual(["incomplete_solution"]);
+  });
+
+  it("drops duplicate codes", () => {
+    const reasons = buildFailureReasons(
+      ["incomplete_question", "incomplete_question"],
+      "figure_unresolved",
+    );
+    expect(reasons).toEqual(["incomplete_question", "figure_unresolved"]);
+  });
+});
+
+describe("v3 readiness: the five DB codes", () => {
+  const base = {
+    question: "What is 2+2?",
+    questionFigureCount: 0,
+    hasOptions: true,
+    optionCount: 4,
+    solution: "Add the two numbers.",
+    answerKey: "C",
+    answerValue: null,
+  };
+
+  it("marks fewer than four options incomplete", () => {
+    expect(deriveReadiness({ ...base, optionCount: 3 }).reasons).toEqual([
+      "incomplete_option",
+    ]);
+    expect(deriveReadiness({ ...base, optionCount: 0 }).reasons).toEqual([
+      "incomplete_option",
+    ]);
+  });
+
+  it("counts an option with neither text nor a diagram as missing", () => {
+    expect(
+      deriveReadiness({ ...base, optionCount: 4, completeOptionCount: 3 })
+        .reasons,
+    ).toEqual(["incomplete_option"]);
+  });
+
+  it("marks a stem issue incomplete even when text is present", () => {
+    expect(
+      deriveReadiness({ ...base, questionTextIncomplete: true }).reasons,
+    ).toEqual(["incomplete_question"]);
+  });
+
+  it("marks a cut-off solution incomplete", () => {
+    expect(
+      deriveReadiness({ ...base, solutionTextIncomplete: true }).reasons,
+    ).toEqual(["incomplete_solution"]);
+  });
+
+  it("is ready with a key-only answer when all four parts are present", () => {
+    expect(deriveReadiness(base)).toEqual({ isReady: true, reasons: [] });
+  });
+
+  it("reports every gap at once, with no code lost or repeated", () => {
+    const { isReady, reasons } = deriveReadiness({
+      question: "",
+      questionFigureCount: 0,
+      questionTextIncomplete: true,
+      hasOptions: true,
+      optionCount: 2,
+      completeOptionCount: 1,
+      solution: null,
+      solutionTextIncomplete: true,
+      answerKey: null,
+      answerValue: null,
+    });
+    expect(isReady).toBe(false);
+    expect(reasons).toEqual([
+      "incomplete_question",
+      "incomplete_option",
+      "incomplete_solution",
+      "missing_answer_key",
+    ]);
+    expect(reasons).toHaveLength(new Set(reasons).size);
+  });
+
+  it("does not let completeOptionCount hide fewer printed options", () => {
+    expect(
+      deriveReadiness({ ...base, optionCount: 3, completeOptionCount: 4 })
+        .reasons,
+    ).toEqual(["incomplete_option"]);
+  });
+
+  it("does not treat a blank answer key or value as an answer", () => {
+    expect(
+      deriveReadiness({ ...base, answerKey: "  ", answerValue: "" }).reasons,
+    ).toEqual(["missing_answer_key"]);
+  });
+});
+
+describe("v3 readiness: buildReadiness", () => {
+  const base = {
+    question: "What is 2+2?",
+    questionFigureCount: 0,
+    hasOptions: true,
+    optionCount: 4,
+    solution: "Add the two numbers.",
+    answerKey: "C",
+    answerValue: null,
+  };
+
+  it("ties isReady to the persisted array", () => {
+    expect(buildReadiness(base, null)).toEqual({
+      failureReasons: [],
+      isReady: true,
+    });
+
+    const unready = buildReadiness(base, "figure_unresolved");
+    expect(unready.failureReasons).toEqual(["figure_unresolved"]);
+    expect(unready.isReady).toBe(false);
   });
 });

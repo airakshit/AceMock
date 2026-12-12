@@ -250,7 +250,7 @@ describe("v3 context pass: incomplete text", () => {
   it("rewrites the stem when the model states resolved", () => {
     const q = question({
       question: "The distance covered by the car in 8",
-      issues: ["incomplete_text"],
+      issues: ["incomplete_question_text"],
     });
 
     applyContextPass(
@@ -269,13 +269,13 @@ describe("v3 context pass: incomplete text", () => {
       "The distance covered by the car in 8 s is $160\\text{ m}$.",
     );
     expect(q.issues).toBeUndefined();
-    expect(q.failureReasons ?? []).not.toContain("incomplete_text");
+    expect(q.failureReasons ?? []).not.toContain("incomplete_question");
   });
 
   it("keeps the issue and flags review when the model states unresolved", () => {
     const q = question({
       question: "A solid sphere of mass $M$ rolls without slipping down",
-      issues: ["incomplete_text"],
+      issues: ["incomplete_question_text"],
     });
 
     applyContextPass(
@@ -291,16 +291,38 @@ describe("v3 context pass: incomplete text", () => {
     expect(q.question).toBe(
       "A solid sphere of mass $M$ rolls without slipping down",
     );
-    expect(q.issues).toEqual(["incomplete_text"]);
+    expect(q.issues).toEqual(["incomplete_question_text"]);
     // The unresolved issue must survive persistence, not just the logs.
-    expect(q.failureReasons).toContain("incomplete_text");
+    expect(q.failureReasons).toContain("incomplete_question");
     expect(q.isReady).toBe(false);
     expect(q.needsReview).toBe(true);
     expect(
       (q.reviewReasons ?? []).some((reason) =>
-        reason.startsWith("incomplete_text_unresolved"),
+        reason.startsWith("incomplete_question_text_unresolved"),
       ),
     ).toBe(true);
+  });
+});
+
+describe("v3 context pass: readiness after the pass", () => {
+  it("keeps a diagram-only option complete", () => {
+    const q = question({
+      options: [
+        { key: "A", text: "$1$", diagram: null },
+        { key: "B", text: "$2$", diagram: null },
+        { key: "C", text: "$3$", diagram: null },
+        { key: "D", text: null, diagram: null },
+      ],
+      optionFigures: {
+        D: { xMin: 0.1, yMin: 0.1, xMax: 0.2, yMax: 0.2 },
+      },
+      correctOption: "A",
+    });
+
+    applyContextPass([q], [verdict(q.recordKey!, {})]);
+
+    expect(q.failureReasons ?? []).not.toContain("incomplete_option");
+    expect(q.isReady).toBe(true);
   });
 });
 

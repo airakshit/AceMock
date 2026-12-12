@@ -36,12 +36,13 @@ export interface CreateQuestionItemCommand {
   /**
    * Machine-readable failure codes evaluated for this row (array of
    * `failure_reason_enum` values), persisted into the `not_ready_reason`
-   * array column. Empty when nothing failed.
+   * array column. Empty when nothing failed. This array is the source of
+   * truth: the repository de-duplicates it and derives `isReady` from it.
    */
   failureReasons?: QuestionFailureReason[];
   /**
-   * False while any of question / options / solution / answer key is still
-   * absent for this row. Defaults to false.
+   * Optional cross-check only. The repository derives `is_ready` as
+   * `failureReasons.length === 0`; a value that disagrees throws.
    */
   isReady?: boolean;
 }

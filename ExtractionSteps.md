@@ -17,7 +17,7 @@ All v3 functions are registered in `src/app/api/inngest/route.ts` and built on t
 | `extractDocument` | `src/inngest/functions/v3/extract-document/func.ts` | `v3/document/extract` | `extract-functions` | **Parent / entry point.** Loads the document, inspects each file (`file-type` + PDFium page count, no render), reconciles `file_pages`, fans out `processPage` per page, then invokes question extraction. |
 | `preprocessPageV3` | `src/inngest/functions/v3/preprocess-page/func.ts` | `v3/page/preprocess` | `preprocess-page-v3` | Prepares **one** page into a grayscale JPEG (300 DPI PDF render or 3000 px image), uploads it, caches metadata. |
 | `processPageV3` | `src/inngest/functions/v3/process-page/func.ts` | `v3/page/process` | `process-page-v3` | Per-page wrapper: `step.invoke(preprocessPage)` → `step.invoke(ocrPage)` and returns a compact summary. |
-| `ocrPageV3` | `src/inngest/functions/v3/ocr-page/func.ts` | `v3/page/ocr` | `ocr-page-v3` | Two-stage OCR of a single page image: Stage 1 text/LaTeX + boundary + edge check (`edgeCheck`), Stage 2 figure bounding boxes + merge. |
+| `ocrPageV3` | `src/inngest/functions/v3/ocr-page/func.ts` | `v3/page/ocr` | `ocr-page-v3` | Two-stage OCR of a single page image: Stage 1 text/LaTeX + one page boundary (`top`/`bottom`; the edge check is derived from it), Stage 2 figure bounding boxes + merge. |
 | `mergeEntitiesV3` | `src/inngest/functions/v3/merge-entities/func.ts` | `v3/document/merge-entities` | `merge-entities-from-document-v3` | Reads all pages, fetches cached OCR results, merges/stitches across pages, resolves entities via LLM, context-pass review, figure mapping, persists questions. |
 
 ### 0.2 Event chain (happy path)
@@ -36,7 +36,7 @@ step.invoke(process-page-${pageId})  -- one child run per page (fan-out/fan-in)
     │     (one page → 300 DPI grayscale JPEG / 3000 px image → upload → cache metadata)
     │
     └─ step.invoke(ocr-page-${pageId})
-          (two-stage Gemini OCR; stage 1 also emits the page edge check)
+          (two-stage Gemini OCR; stage 1 reports the page boundary)
     ▼
 step.invoke("merge-entities")  -->  mergeEntitiesV3
     │  (reuses completed pages; retries failed ones)
@@ -65,9 +65,9 @@ no file inspection, page preparation, or OCR fan-out.
 `preprocessPageV3`, `ocrPageV3` and `mergeEntitiesV3` write to `documentRepository.commands.upsertExtractionStep` (the `extraction_steps` table). Key fields: `documentId`, `fileId`, `pageId`, `stepName`, `fnVersion`, `stepInput`, `stepOutput`.
 
 **Version gating is critical:**
-- V3 has one version identity in `v3/version.ts`: `V3_FN_VERSION = 3` (stored as `fn_version`) and `V3_PIPELINE_VERSION = "v3"` (stored as `stepOutput.pipelineVersion`). Every v3 step uses these; there are no per-step counters.
-- Preprocess page-level rows are reusable only when `fnVersion === 3` **and** `stepOutput.pipelineVersion === "v3"`. To invalidate v3 caches, bump `V3_FN_VERSION`.
-- OCR page-level steps are reusable only at `OCR_FN_VERSION` (alias of `V3_FN_VERSION`, currently `3`).
+- V3 has one version identity in `v3/version.ts`: `V3_FN_VERSION = 4` (stored as `fn_version`) and `V3_PIPELINE_VERSION = "v3"` (stored as `stepOutput.pipelineVersion`). Every v3 step uses these; there are no per-step counters.
+- Preprocess page-level rows are reusable only when `fnVersion === 4` **and** `stepOutput.pipelineVersion === "v3"`. To invalidate v3 caches, bump `V3_FN_VERSION`.
+- OCR page-level steps are reusable only at `OCR_FN_VERSION` (alias of `V3_FN_VERSION`, currently `4`).
 - Document-level steps (stitch-probe, merge-questions, resolver-pass, context-pass, map-figures) are reusable only at `fnVersion === 3`.
 
 **What is cached where:**
@@ -205,7 +205,7 @@ Not an Inngest step itself; called by `inspectFile` (step 3 above) and `prepareP
 **Returns:** `OcrPageResult & { extractedFigures?: ExtractedFigure[] }`  
 **Concurrency:** 3 | **Retries:** `TOTAL_RETRIES = 2` (so up to 3 attempts total)
 
-**OCR_FN_VERSION = 3** (alias of `V3_FN_VERSION`) — bumping it invalidates every v3 cache, including cached stage outputs.
+**OCR_FN_VERSION = 4** (alias of `V3_FN_VERSION`) — bumping it invalidates every v3 cache, including cached stage outputs.
 
 ### Step 0 — `update-file-ocr-status`
 **What it does:** `documentRepository.commands.updateFilePageStatusByPageId(db, pageId, "running")`.  
@@ -261,7 +261,7 @@ shouldRunStage2 = hasContentToAnalyse (entities.length > 0)
 **If `!shouldRunStage2`:**
 - `mergedData = mergeStage1AndStage2(stage1Data, { items: [] })` (empty stage-2 input).
 - Persists `OCR_MERGE` step (unless cached). Skips the Stage 2 LLM call entirely.
-- **Nuance:** Stage-1 issues (`missing_figure`, `incomplete_text`) are preserved by the empty merge. A page with no figures pays no second LLM cost.
+- **Nuance:** Stage-1 TEXT issues (`missing_question_text`, `incomplete_question_text`, `missing/incomplete_solution_text`, `missing/incomplete_option_text`) are preserved by the empty merge; a cached `missing_figure` survives too. A page with no figures pays no second LLM cost.
 
 **If stage 2 runs:**
 1. Check `cachedStepsByName[OCR_STAGE_2]`. If `cachedStage2?.rawText && cachedStage2?.parsed` → skip LLM, `mergedData = cachedMerge?.mergedData ?? mergeStage1AndStage2(stage1Data, cachedStage2.parsed)`.
@@ -315,22 +315,14 @@ shouldRunStage2 = hasContentToAnalyse (entities.length > 0)
 
 ---
 
-## 3. Stage-1 page edge check (replaces the former `pageHintsV3` function)
+## 3. Page boundary (one report, no edge-check artifact)
 
-There is no separate hints function or `v3/page/hints` event any more. The same stage-1 call that transcribes the page (`llm-ocr-stage-1-text`) also answers two edge-only questions in the root `edgeCheck` object of `partialOCRJsonSchema`:
+There is no hints function, `v3/page/hints` event, `edgeCheck` field, `PageHints` type or second edge answer. Stage 1 reports the page boundary ONCE, in the root `top`/`bottom` objects of `partialOCRJsonSchema`:
 
-- `edgeCheck.topContinuesPrevious` (bool) - the page top continues content begun on the previous page.
-- `edgeCheck.bottomIsCut` (bool) - the page bottom stops mid-item.
-- `edgeCheck.confidence` (`low` | `medium` | `high`) - confidence in BOTH answers, defaulting to `low`.
+- `top.firstLabelPath` / `top.continuation` - the label printed at the top, and the unlabelled content that continues the previous page.
+- `bottom.lastLabelPath` / `bottom.lastPieceCutOff` - the last entity's printed path and whether the page stops mid-entity.
 
-**Prompt:** the `## PAGE EDGE CHECK` block of `structuredTextExtractionPromptV3` (`ocr-page/prompts.ts`) - judge the EDGES only, never copy the boundary report mechanically, and never let the check change it.
-
-**Carrying it downstream:** `ocr-page/func.ts` projects it with `hintsFromPartial()` (`ocr-page/utils.ts`) onto `OcrPageResult.hints`. The stage-1 cache (`parsed`) keeps the raw `edgeCheck`, so a page rebuilt from DB in `merge-entities` carries the same hints as a freshly OCR'd one.
-
-**Nuances:**
-- Purely corroborative: hints **never override** the OCR boundary. `stitch/profile.ts` compares them only on an edge the page itself reports as structurally uncertain (cut with no printed label) and pushes `boundary-hint-disagreement` on a mismatch.
-- Optional output: a missing/garbage `edgeCheck` yields `hints: null`, never a page or document failure (schema defaults; `confidence` falls back to `"low"`).
-- Because it rides stage 1 it costs no extra image upload or LLM call, and it is invalidated with the page cache by `OCR_FN_VERSION` (currently 11).
+`top.cutoff` is DERIVED, never emitted by the model and never accepted from it: the page opens mid-content exactly when `top.continuation` is not null. `pageTopSchema` (`partial-schemas.ts`) builds it in a transform on a `.strict()` top object, so a response that still sends `cutoff` FAILS validation instead of being half-trusted. The derived value travels on the parsed page, on the merged boundary and on `OcrPageResult.boundary`; `stitch/profile.ts` computes `opensCut` from that same single boundary, so two edge readings can never disagree.
 
 ---
 
@@ -407,24 +399,19 @@ There is no separate hints function or `v3/page/hints` event any more. The same 
 
 ### Phase E — Stitch complexity probe
 
-#### Hints (already on the OCR results)
-- No hint fan-out happens here: every `OcrPageResult` carries `hints` from stage 1 (fresh results directly, cached pages via `hintsFromPartial(stage1Out.parsed)`).
-- The per-page `{ pageId, hints }` list is recorded in the `stitch-probe` step output.
-
 #### Step `build-stitch-probe`
 **What it does:**
-1. `buildPageProfiles({ files, pages: allOcrResults.map(toPageProfileInput) })` → per-file page profiles (`toPageProfileInput` reads each page's own `hints`).
+1. `buildPageProfiles({ files, pages: allOcrResults.map(toPageProfileInput) })` → per-file page profiles (`toPageProfileInput` projects the page boundary and content parts).
 2. `buildStreamInputs(profiles)` → streams.
 3. `probeComplexity({ files, pages: profiles.map(toProbePage) })` → `ComplexityProbe` (files, streams, cutBoundaries, reprintCollisions, labelRegressions, answerSources, unresolvedPairEdges).
 4. `issueCandidates` = sum of `profile.issues.length`.
 5. `plan = buildStitchPlan(probe, { issueCandidates })` → `StitchPlan` (tier 0-3, stages, conditionalStages, reasons).
-6. `upsertExtractionStep(STITCH_PROBE, fnVersion: MERGE_ENTITIES_FN_VERSION, stepInput: {pageCount, files}, stepOutput: {probe, plan, streams, hints})`. Persist failure is warn-only.
+6. `upsertExtractionStep(STITCH_PROBE, fnVersion: MERGE_ENTITIES_FN_VERSION, stepInput: {pageCount, files}, stepOutput: {probe, plan, streams})`. Persist failure is warn-only.
 7. Returns `{ probe, plan }`.
 
 **Nuances / debugging:**
 - The tier determines how deep the stitching goes (see stitch/probe.ts). Tier 0 = trivial linear; tier 3 = ambiguity → separate-and-flag.
 - `plan.reasons` and `probe` are logged: `"Stitch complexity measured." { tier, reasons }`. This is your first signal when stitching behaves unexpectedly — e.g. `reprint-collisions:2` or `label-regressions:1` means tier ≥ 2.
-- `hints` are stored on the probe output for downstream correlation but do not change OCR output.
 
 ### Phase F — Mark merging + merge OCR questions
 
@@ -489,8 +476,8 @@ There is no separate hints function or `v3/page/hints` event any more. The same 
    - Persist `CONTEXT_PASS` step (warn-only on failure).
 4. `applyContextPass(resolvedQuestions, outcome.verdicts)`:
    - **Parent-figure inheritance:** if `verdict.requiresParentFigure && parentContext.questionFigures.length > 0` → merge parent's figure boxes into question, add parent's figureDescriptions, set `inheritedFigurePathKey = parentContext.pathKey` (only if question had no own figure), remove `missing_figure` from issues. `parentFiguresInherited++`.
-   - **Incomplete text:** if `verdict.textStatus === "resolved" && resolvedText` → rewrite `question.question`, remove `incomplete_text`, `textsResolved++`. If `unresolved` → `needsReview: true`, `reviewReasons` push `incomplete_text_unresolved`, `textsUnresolved++`.
-   - `refreshReadiness(question)`: recompute `isReady`, `figureNotFound`, `failureReasons` (readiness gaps + figure_unresolved + incomplete_text).
+   - **Question text:** if `verdict.textStatus === "resolved" && resolvedText` → rewrite `question.question`, remove the question-text issues (`missing_question_text` / `incomplete_question_text` / legacy `incomplete_text`), `textsResolved++`. Solution/option text issues are review flags only — the context pass rewrites the stem. If `unresolved` → `needsReview: true`, `reviewReasons` push `incomplete_text_unresolved`, `textsUnresolved++`.
+   - `refreshReadiness(question)`: recompute `isReady`, `figureNotFound`, `failureReasons` (readiness gaps + figure_unresolved; an unresolved stem is `incomplete_question`).
 5. Wrapped in try/catch: **context pass is a refinement; must never kill a document** — on error continue with stitched questions as-is.
 
 **Nuances / debugging — context pass:**
@@ -609,16 +596,18 @@ Pure pipeline: **COLLECT → CLUSTER → RECONCILE → EMIT**.
 LLM call over `UnresolvedEntity[]` with neighboring context + raw page OCR text, keyed `rawTextKey(fileId, pageNo)` — page numbers restart per file, so the page text must be looked up per file or the resolver transcribes another paper's page. Output: `resolve`/`discard` per entity with full question content. Resolver never edits successfully stitched questions — only leftovers. Resolver-recovered questions: `pathKey: "resolved:${id}"`, `needsReview: true`, no figure data.
 
 ### 5.6 Context pass — `src/inngest/functions/v3/merge-entities/context-pass.ts`
-Post-stitch review of questions with issues (`missing_figure`, `incomplete_text`). Sends text only: question, issues, parent stem, stage-2 figure descriptions, neighbors. Model outputs `requiresParentFigure`, `textStatus` (resolved/unresolved/not_applicable), `resolvedText`, `notes`. `applyContextPass` mutates questions: inherits parent figures, rewrites resolved text, marks unresolved as needsReview, refreshes readiness.
+Post-stitch review of questions with issues (stage-1 text codes, and `missing_figure` added by stage 2). Sends text only: question, issues, parent stem, stage-2 figure descriptions, neighbors. Model outputs `requiresParentFigure`, `textStatus` (resolved/unresolved/not_applicable), `resolvedText`, `notes`. `applyContextPass` mutates questions: inherits parent figures, rewrites resolved text, marks unresolved as needsReview, refreshes readiness.
 
 ### 5.7 Readiness — `src/inngest/functions/v3/merge-entities/readiness.ts`
-Single source of truth for `is_ready` / `not_ready_reason`.
-- **READINESS_REASONS:** `missing question`, `missing option`, `missing solution`, `missing answer key`.
-- `deriveReadiness`: missing question if no question text AND no question figures; missing option if hasOptions but 0 options; missing solution if no solution text AND no answer (answerKey or answerValue); missing answer key if no answer. `isReady = reasons.length === 0`.
-- Note: a solution paper's compact answer strip (key only, no working) counts as "answered" — `hasAnswer` true with answerKey prevents "missing solution".
+Single source of truth for `is_ready` / `not_ready_reason`. Each code names
+the part that must be fixed, so the later per-question review stage can act on
+it.
+- **READINESS_REASONS:** `incomplete_question`, `incomplete_option`, `incomplete_solution`, `missing_answer_key`.
 - **FIGURE_FAILURE_REASONS:** `figure_unresolved` (from `figureNotFound === true`).
-- **TEXT_FAILURE_REASONS:** `incomplete_text` (survived context pass as unresolved).
-- `buildFailureReasons` combines all three into the persisted array.
+- `deriveReadiness`: `incomplete_question` if no question text AND no question figures, or the stem still carries a stage-1 question-text issue; `incomplete_option` if the question is multiple-choice and fewer than four options carry text or a diagram (`MIN_OPTION_COUNT`); `incomplete_solution` if the solution text is missing or stage 1 reported it as missing/cut off; `missing_answer_key` if neither a printed key nor a printed answer value exists.
+- Note: a solution paper's compact answer strip (key only, no working) still has no worked solution, so it is `incomplete_solution`; it does not add `missing_answer_key`.
+- `buildFailureReasons` combines readiness gaps and the figure code, removes duplicates, and `is_ready` is false exactly when the persisted array is non-empty. An unready row therefore always says why.
+- `refreshReadiness` in the context pass re-derives the same codes after a stem rewrite or a figure inheritance.
 
 ### 5.8 Figure mapping — `src/inngest/functions/v3/merge-entities/figures.ts`
 - `figureKey(scopeId, pathKey) = "${scopeId}::${pathKey}"` — scope-scoped so "3" of different papers don't collide.
@@ -626,12 +615,12 @@ Single source of truth for `is_ready` / `not_ready_reason`.
 - `mapExtractedFiguresToQuestions(...)` — two-pass matching (see Phase I), consume-each-figure-once, option diagrams keyed by letter, question/solution joined with commas.
 
 ### 5.9 Super schema — `src/inngest/functions/v3/ocr-page/super-schema.ts`
-Merged two-stage output. Entities: `path`, `passage`, `question` (text/figures/marks/subject/answerValue), `solution`, `options` (A-D each text+figure), `answerKey`, `issues` (missing_figure/incomplete_text), `figureDescription`, `figureNotFound`. Boundary: `top {cutoff, firstLabelPath, continuation}` (`cutoff` is derived from a non-null `continuation`), `bottom {lastLabelPath, lastPieceCutOff}`. `top.continuation` is the pathless fragment holding unlabelled page-top content (it is NOT an entity); the bottom edge carries flags only. Boxes normalized 0-1 fractions. `top.continuation.continues` names WHAT the break cut (`question-text` | `solution-text` | `option-text` | `more-options` | `answer-row` | `passage`); it is fragment-only and is stripped from entities. `option-text` is a mid-sentence tail only: a fragment printing 2+ options, or one option followed by working, is re-read as `more-options` in the stage-1 normalizer, which also moves any `**Hints:**` line glued onto an option's text into that holder's `solution` (option text is rendered verbatim and page-top options are copied into the previous option).
+Merged two-stage output. Entities: `path`, `passage`, `question` (text/figures/marks/subject/answerValue), `solution`, `options` (an ORDERED list, each entry `{ label, text, isCorrect, correctReason?, figure? }`; a fifth+ printed option stays in the list and is flagged for review), `answerKey`, `issues` (stage-1 text codes; `missing_figure` from stage 2), `figureDescription`, `figureNotFound`. Boundary: `top {cutoff, firstLabelPath, continuation}` (`cutoff` is derived from a non-null `continuation`), `bottom {lastLabelPath, lastPieceCutOff}`. `top.continuation` is the pathless fragment holding unlabelled page-top content (it is NOT an entity); the bottom edge carries flags only. Boxes normalized 0-1 fractions. `top.continuation.continues` names WHAT the break cut (`question-text` | `solution-text` | `option-text` | `more-options` | `answer-row` | `passage`); it is fragment-only and is stripped from entities. `option-text` is a mid-sentence tail only: a fragment printing 2+ options, or one option followed by working, is re-read as `more-options` in the stage-1 normalizer, which also moves any `**Hints:**` line glued onto an option's text into that holder's `solution` (option text is rendered verbatim and page-top options are copied into the previous option).
 
 ### 5.10 Stage schemas — `src/inngest/functions/v3/ocr-page/partial-schemas.ts`
 - `pageMeta` is the FIRST field stage 1 fills (`layout` single/two/multi-column/table/mixed, `columnCount` 1-4, `readingOrder` regions in read order). It is required in the JSON schema, tolerated (defaults to single-column) by Zod, and carried through the merge into the page result.
-- Stage 1 `pageSchema`: `pageMeta`, `pageNo`, `isRelevant`, `pageKind`, `hasAnyFigure`, `top {cutoff, firstLabelPath, continuation}`, `bottom`, `sections`, `entities[]` (each: path, passage/question/solution/options/answerKey, `canNeedFigure`, `issues`). `.strict()`.
-- `options` is an ordered `[{ label, text }]` list on input (labels optional, any subset, page-split allowed); `normalizeOptionsInput` turns it into the A-D slots (printed label wins its slot, unlabelled entries fill from the front). Every pathless non-passage entity is moved into `top.continuation` by `normalizePartialPage` (fragments are appended in print order, pathless passages stay entities), so `entities` only ever holds labelled content. A band that drifts from one item into another (e.g. two solutions) stays ONE fragment in print order — the prompt forbids splitting it or inventing a label for its later lines, and `continues` describes only what the break cut. Option markers may be bullets/check boxes/bare numbers (kept verbatim in `label`), and four wordless options are legitimate (`text: null`); a filled/shaded one is recorded as `answerKey` by its printed label, else by position (A-D) — never as option text.
+- Stage 1 `pageSchema`: `pageMeta`, `isRelevant`, `pageKind`, `hasAnyFigure`, `top {firstLabelPath, continuation}` (`cutoff` is derived, never input), `bottom`, `sections`, `entities[]` (each: path, passage/question/solution/options/answerKey, `canNeedFigure`, `issues`). `.strict()`. The printed page number is NOT extracted: the page identity comes from `file_pages`, so an echoed `pageNo` had no consumer and was removed.
+- `options` is an ordered `[{ label, text, isCorrect }]` list (labels optional, any subset, page-split allowed). The shared `optionSlotIndexes` rule maps each entry to its A-D slot where a slot is needed (page merge, stage-2 option figures, stitching): a printed label wins its slot, unlabelled entries fill from the front. `isCorrect` is true only when the page marks that option as the answer; a printed answer key wins over it and a disagreement is flagged. On that one option the model also states `correctReason`, one fixed code: `printed-answer-key`, `printed-tick`, `printed-filled-circle`, `printed-answer-mark`, `answer-value-match`, `solution-statement` or `inferred`; it is absent on other options, and an unknown wording is dropped rather than failing the page. The reason is a diagnostic read from the model output (stage 1, the merged page and the resolver); no database column stores it. Labels are cleaned to their bare marker ("(b)." → "B"; a bullet/box → null) and keys are matched case-insensitively, then rows are persisted on A–D (print order decides the letter); renumbering is refused, and the row is flagged `answer-key-not-among-options`, when the printed key names no surviving option. Every pathless non-passage entity is moved into `top.continuation` by `normalizePartialPage` (fragments are appended in print order, pathless passages stay entities), so `entities` only ever holds labelled content — EXCEPT that a pathless fragment whose question/solution text starts with a printed label (`(ii)`, `{iii}`, `iv)`, `12.`, `[2]`) is promoted back to an entity at that path, with the marker removed from the text; the stitcher applies the same rule as a second net for cached pages (`labelled-content-in-continuation`). A band that drifts from one item into another (e.g. two solutions) stays ONE fragment in print order — the prompt forbids splitting it or inventing a label for its later lines, and `continues` is an ORDERED ARRAY of what the break cut — `["more-options","solution-text"]` for a band that prints further options and then the working. Options may be marked by letter, number, roman numeral, bullet or box; the printed marker is cleaned to its bare label in `label` ("(b)." → "B", a bullet/box → null), unlabelled/bulleted options fill from the front, and a fifth+ option stays in the list and is flagged `option-overflow` for review. Option markers may be bullets/check boxes/bare numbers (cleaned to a bare label, null when only a bullet/box). Stage-2 `optionFigures` keys are kept as printed ("(iii)", "3") and matched to the option that printed that marker, with the A–D slot as fallback; a key that names no printed option is dropped with a warning., and four wordless options are legitimate (`text: null`); a filled/shaded one sets that option's `isCorrect` — never option text.
 - Stage 2 `stage2RootSchema`: `items[]` each: `path`, `figures[]` (`{ kind: "question" | "solution", boundingBox {xMin,yMin,xMax,yMax} }` — one entry per diagram, tagged with the part it belongs to), `optionFigures {A-D}`, `needsFigure`, `noMatchingFigure`, `figureDescription`. The merge binds each box to the question or solution its own `kind` names, so a solution diagram can never land on the stem.
 - JSON schemas (`partialOCRJsonSchema`, `stage2BoundingBoxRootJsonSchema`) for structured output with detailed descriptions driving LLM behavior.
 
@@ -688,7 +677,7 @@ All cache reads are **warn-only on write failure** — a failed `upsertExtractio
 - **preprocessPageV3:** concurrency limit 4; one page per run. Version-gated cache skips download/render when `fnVersion` + `pipelineVersion` match and the JPEG still exists.
 - **processPageV3:** concurrency limit 6; wraps preprocess + OCR per page.
 - **ocrPageV3:** concurrency limit 3 (global). `step.invoke` from mergeEntitiesV3 waits for completion — fan-out bounded by 3, fan-in barrier.
-- **Page edge check:** no separate function — stage 1 emits `edgeCheck` inline, so it costs no extra run and cannot fail a page.
+- **Page edge check:** derived from the stage-1 `top`/`bottom` boundary, so it needs no extra answer, run or image upload.
 - **Idempotency:** `file_pages` rows are reconciled (existing ids reused; duplicates/stale rows deleted), not recreated. `preprocess-page` skips when cached at the current versions. mergeEntitiesV3 skips already-completed pages (`ocrStatus=completed`, non-empty ocrText, survivedValidation !== false) and resumes from `merging_questions` when appropriate. Re-running after partial failure only re-OCRs incomplete pages. `upsertExtractionStep` is keyed by (document/file/page, stepName) — re-runs overwrite.
 
 ---
@@ -708,8 +697,8 @@ When a document extraction fails or produces wrong questions, check in this orde
    - `Stitching left unresolved entities for the LLM resolver` → how many went to resolver.
    - `LLM resolution pass failed; continuing` → resolver died (non-fatal).
    - `Question context pass failed; keeping stitched questions as-is` → context pass died (non-fatal).
-4. **`extraction_steps` table** — check `fn_version` matches expected (`3` for every v3 step). A prompt/schema change without bumping `V3_FN_VERSION` means stale cache is reused.
-5. **Figure issues:** `figure_unresolved` in `not_ready_reason` means stage 2 found no matching diagram. Check `extractedFigures` count and `mapExtractedFiguresToQuestions` scoping (`figureKey(scopeId, pathKey)`) — a solutions-paper figure must share scope with the question paper.
+4. **`extraction_steps` table** — check `fn_version` matches expected (`4` for every v3 step). A prompt/schema change without bumping `V3_FN_VERSION` means stale cache is reused.
+5. **Figure issues:** `figure_unresolved` in `not_ready_reason` means stage 2 found no matching diagram. This code now also makes `is_ready` false. Check `extractedFigures` count and `mapExtractedFiguresToQuestions` scoping (`figureKey(scopeId, pathKey)`) — a solutions-paper figure must share scope with the question paper.
 6. **No questions saved but document completed:** either zero questions found (legitimate) or `save-questions` threw `QuestionPersistError` (then document should be `failed`, check DB constraints).
 7. **`success: true` with `processedFiles: []`** in processDocument = no files uploaded — not a processing error.
 8. **Path collisions:** two questions with same printed path but different stems → stay separate (multi-set papers); check `reprint-collisions` in probe reasons.

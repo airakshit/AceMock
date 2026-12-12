@@ -51,6 +51,8 @@ export interface ResolvedQuestion {
   options: QuestionOptionData[];
   /** Null when no printed key / cross-checked answer exists — never defaulted. */
   correctOption: string | null;
+  /** Evidence behind correctOption: printed key, marked option or answer value. */
+  correctOptionSource?: "printed" | "marked" | "value";
   marks: number;
   subject?: string;
   /** Bounding boxes of each separate diagram in the question stem. */
@@ -79,8 +81,9 @@ export interface ResolvedQuestion {
   /**
    * Content issues remaining after OCR + figure reconciliation:
    *  - `missing_figure`: a figure is required but was never resolved;
-   *  - `incomplete_text`: the text reads as cut off / lacking context (the
-   *    post-merge context pass re-tries it and reports resolved/unresolved).
+   *  - the stage-1 text codes: the text reads as missing / cut off (the
+   *    post-merge context pass re-tries a question-text code and reports
+   *    resolved / unresolved).
    */
   issues?: EntityIssue[];
   /**
@@ -109,8 +112,8 @@ export interface ResolvedQuestion {
   inheritedFigurePathKey?: string;
   /**
    * All failure codes accumulated for this row — readiness gaps
-   * ("missing question", "missing option", "missing solution",
-   * "missing answer key") plus at most one figure code
+   * ("incomplete_question", "incomplete_option", "incomplete_solution",
+   * "missing_answer_key") plus at most one figure code
    * ("figure_unresolved"). Persisted into the `not_ready_reason` array
    * column.
    */

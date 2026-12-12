@@ -66,16 +66,6 @@ export interface ProfileEntity {
   parts: readonly ProfileEntityPart[];
 }
 
-/**
- * A hint reading, structurally compatible with the OCR `PageHints` shape but
- * declared here so the stitch core stays free of OCR imports.
- */
-export interface PageHintsInput {
-  topContinuesPrevious: boolean;
-  bottomIsCut: boolean;
-  confidence?: "low" | "medium" | "high";
-}
-
 export interface PageProfileInput {
   fileId: string;
   pageNo: number;
@@ -89,8 +79,6 @@ export interface PageProfileInput {
   answerSourceId?: string | null;
   /** Explicit stream (numbering series) hint from OCR; defaults per file. */
   streamHint?: string;
-  /** Independent image-only boundary reading; null when unavailable. */
-  hints?: PageHintsInput | null;
 }
 
 export interface PageProfileDocument {
@@ -110,8 +98,7 @@ export type PageProfileIssue =
   | "cut-without-last-label"
   /** A question entity printed without any label. */
   | "unlabeled-question-entity"
-  /** The independent hint reading disagrees with the OCR boundary. */
-  | "boundary-hint-disagreement";
+;
 
 export type EntityCounts = Record<ProfileEntityPart, number>;
 
@@ -133,7 +120,6 @@ export interface PageProfile {
   answerRowCount: number;
   answerSourceId: string | null;
   entityCounts: EntityCounts;
-  hints: PageHintsInput | null;
   issues: PageProfileIssue[];
 }
 
@@ -230,26 +216,10 @@ export function buildPageProfile(page: PageProfileInput): PageProfile {
     page.answerRowCount ??
     entities.filter(isAnswerOnly).length + (continuationIsAnswerRow ? 1 : 0);
 
-  const hints = page.hints ?? null;
-
   const issues: PageProfileIssue[] = [];
   if (opensCut && !firstLabelPath) issues.push("continuation-without-label");
   if (closesCut && !lastLabelPath) issues.push("cut-without-last-label");
   if (hasUnlabeledQuestion) issues.push("unlabeled-question-entity");
-  // Hints corroborate, they never override: a disagreement is review evidence.
-  // Only edges this page reports as structurally uncertain (cut, but with no
-  // printed label) are compared — those are the joins the stitcher can get
-  // wrong, and the ones where a contradicting reading is actually actionable.
-  const topUncertain = opensCut && !firstLabelPath;
-  const bottomUncertain = closesCut && !lastLabelPath;
-  if (
-    hints &&
-    ((topUncertain && hints.topContinuesPrevious !== opensCut) ||
-      (bottomUncertain && hints.bottomIsCut !== closesCut))
-  ) {
-    issues.push("boundary-hint-disagreement");
-  }
-
   return {
     fileId: page.fileId,
     pageNo: page.pageNo,
@@ -267,7 +237,6 @@ export function buildPageProfile(page: PageProfileInput): PageProfile {
       ...entities,
       ...(continuationParts.length > 0 ? [{ parts: continuationParts }] : []),
     ]),
-    hints,
     issues,
   };
 }

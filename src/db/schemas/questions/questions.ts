@@ -26,17 +26,15 @@ export const questionDifficutlyEnum = pgEnum("question_difficulty_enum", [
  * persisted on the questions table — the `not_ready_reason` column stores an
  * array of these values.
  *
- * Groups (the pipeline codes in
+ * Every code names the PART that must be fixed, so the later per-question
+ * review stage can act on it. Groups (the pipeline codes in
  * src/inngest/functions/v3/merge-entities/readiness.ts — sync asserted
  * by tests):
- * - readiness gaps:    "missing question" | "missing option" |
- *                      "missing solution" | "missing answer key"
+ * - readiness gaps:    "incomplete_question" | "incomplete_option" |
+ *                      "incomplete_solution" | "missing_answer_key"
  * - figure resolution: "figure_unresolved" (no figure was found for a
  *                      requested part — stage 2 reported no matching
  *                      diagram on the page, or never delivered boxes)
- * - text integrity:    "incomplete_text" (the stem reads as cut off /
- *                      lacking context and the post-merge context pass
- *                      could not reconstruct it)
  */
 export const FAILURE_REASONS = [
   "incomplete_question", // When question text is missing/incomplete

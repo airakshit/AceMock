@@ -19,29 +19,28 @@ import {
 import type { UnresolvedEntity } from "./types";
 import type { ResolvedQuestion } from "./types";
 import type { QuestionOptionData } from "@/features/questions/types";
-import {
-  buildFailureReasons,
-  deriveFigureFailureReason,
-  deriveReadiness,
-} from "./readiness";
+import { buildReadiness, deriveFigureFailureReason } from "./readiness";
 import { formatPathDisplay } from "../ocr-page/path-utils";
+import {
+  OPTION_CORRECT_REASONS,
+  OPTION_SLOTS,
+} from "../ocr-page/partial-schemas";
 
 // ---------------------------------------------------------------------------
 // Resolver output schema (all-required + nullable unions for strict mode)
 // ---------------------------------------------------------------------------
 
 const resolvedOptionSchema = z.object({
-  A: z.object({ text: z.string().nullable() }).nullable(),
-  B: z.object({ text: z.string().nullable() }).nullable(),
-  C: z.object({ text: z.string().nullable() }).nullable(),
-  D: z.object({ text: z.string().nullable() }).nullable(),
+  label: z.string().nullable(),
+  text: z.string().nullable(),
+  isCorrect: z.boolean().nullable(),
+  correctReason: z.enum(OPTION_CORRECT_REASONS).nullable(),
 });
-
 export const resolverEntityResultSchema = z.object({
   id: z.string(),
   action: z.enum(["resolve", "discard"]),
   questionText: z.string().nullable(),
-  options: resolvedOptionSchema.nullable(),
+  options: resolvedOptionSchema.array().nullable(),
   correctOption: z
     .string()
     .nullable()
@@ -85,37 +84,22 @@ const resolverRawJsonSchema = {
           action: { enum: ["resolve", "discard"] },
           questionText: { type: ["string", "null"] },
           options: {
-            type: ["object", "null"],
-            properties: {
-              A: {
-                type: "object",
-                properties: { text: { type: ["string", "null"] } },
-                required: ["text"],
-                additionalProperties: false,
+            type: ["array", "null"],
+            items: {
+              type: "object",
+              properties: {
+                label: { type: ["string", "null"] },
+                text: { type: ["string", "null"] },
+                isCorrect: { type: ["boolean", "null"] },
+                correctReason: {
+                  type: ["string", "null"],
+                  enum: [...OPTION_CORRECT_REASONS, "null"],
+                },
               },
-              B: {
-                type: "object",
-                properties: { text: { type: ["string", "null"] } },
-                required: ["text"],
-                additionalProperties: false,
-              },
-              C: {
-                type: "object",
-                properties: { text: { type: ["string", "null"] } },
-                required: ["text"],
-                additionalProperties: false,
-              },
-              D: {
-                type: "object",
-                properties: { text: { type: ["string", "null"] } },
-                required: ["text"],
-                additionalProperties: false,
-              },
+              required: ["label", "text", "isCorrect", "correctReason"],
+              additionalProperties: false,
             },
-            required: ["A", "B", "C", "D"],
-            additionalProperties: false,
-          },
-          correctOption: { type: ["string", "null"], enum: ["A", "B", "C", "D", "null"] },
+          },          correctOption: { type: ["string", "null"], enum: ["A", "B", "C", "D", "null"] },
           solutionText: { type: ["string", "null"] },
           answerValue: { type: ["string", "number", "null"] },
           subject: {
@@ -192,12 +176,12 @@ function describeEntity(entity: UnresolvedEntity["entity"]): unknown {
         }
       : null,
     options: entity.options
-      ? {
-          A: entity.options.A?.text ?? null,
-          B: entity.options.B?.text ?? null,
-          C: entity.options.C?.text ?? null,
-          D: entity.options.D?.text ?? null,
-        }
+      ? entity.options.map((option) => ({
+          label: option.label ?? null,
+          text: option.text ?? null,
+          isCorrect: option.isCorrect === true,
+          correctReason: option.correctReason ?? null,
+        }))
       : null,
     answerKey: entity.answerKey ?? null,
   };
@@ -240,7 +224,7 @@ Your job: decide for EACH entity whether it contains a real question worth keepi
 ${items}
 
 ## Output
-One JSON object: { "results": [ { "id": <echo one id per entity>, "action": "resolve"|"discard", "questionText": string|null, "options": { "A": {"text": string|null}, ... }|null, "correctOption": "A"|"B"|"C"|"D"|null, "solutionText": string|null, "answerValue": string|number|null, "subject": "maths"|"physics"|"chemistry"|"grammar"|"comprehension"|null, "marks": integer|null, "notes": string|null } ] }
+One JSON object: { "results": [ { "id": <echo one id per entity>, "action": "resolve"|"discard", "questionText": string|null, "options": [{ "label": string|null, "text": string|null, "isCorrect": boolean|null, "correctReason": "printed-answer-key"|"printed-tick"|"printed-filled-circle"|"printed-answer-mark"|"answer-value-match"|"solution-statement"|"inferred"|null }]|null, "correctOption": "A"|"B"|"C"|"D"|null, "solutionText": string|null, "answerValue": string|number|null, "subject": "maths"|"physics"|"chemistry"|"grammar"|"comprehension"|null, "marks": integer|null, "notes": string|null } ] }
 - Output ONE result object per input entity, echoing its id exactly.
 - "options" null when the question is not multiple-choice.`;
 }
@@ -322,22 +306,47 @@ export async function resolveUnresolvedEntities(
     const finalValue = result.answerValue !== null
       ? String(result.answerValue).trim()
       : null;
+    // A page that marks the answer on the option itself (a tick) states the
+    // same thing an answer key does; the slot is the marked option's position
+    // among the options that carry text (buildResolverOptions skips the rest).
+    const markedOption = (() => {
+      let slot = 0;
+      for (const option of result.options ?? []) {
+        if (!option.text?.trim()) continue;
+        const key = OPTION_SLOTS[slot];
+        if (option.isCorrect === true) return key;
+        slot += 1;
+      }
+      return undefined;
+    })();
+
     const crossCheckOption = finalValue !== null
       ? options.find(
           (opt) => opt.text !== null && opt.text.trim() === finalValue,
         )?.key
       : undefined;
 
-    const { isReady, reasons } = deriveReadiness({
-      question: questionText,
-      questionFigureCount: 0,
-      hasOptions: options.length > 0,
-      optionCount: options.length,
-      solution: result.solutionText,
-      answerKey: result.correctOption ?? null,
-      answerValue:
-        result.answerValue !== null ? String(result.answerValue) : null,
-    });
+    // The answer evidence that is actually persisted, so readiness agrees
+    // with the saved `correctOption`.
+    const answerKey =
+      result.correctOption ?? markedOption ?? crossCheckOption ?? null;
+
+    const readiness = buildReadiness(
+      {
+        question: questionText,
+        questionFigureCount: 0,
+        hasOptions: options.length > 0,
+        optionCount: options.length,
+        solution: result.solutionText,
+        answerKey,
+        answerValue:
+          result.answerValue !== null ? String(result.answerValue) : null,
+      },
+      deriveFigureFailureReason({
+        figureNotFound: entry.entity.figureNotFound,
+      }),
+    );
+    const failureReasons = readiness.failureReasons;
 
     resolved.push({
       fileId: entry.fileId,
@@ -349,7 +358,7 @@ export async function resolveUnresolvedEntities(
       options,
       // Null when nothing evidences the answer — never defaulted to the
       // first option or "A".
-      correctOption: result.correctOption ?? crossCheckOption ?? null,
+      correctOption: answerKey,
       marks: result.marks ?? 1,
       subject: result.subject ?? undefined,
       hint: null,
@@ -359,18 +368,13 @@ export async function resolveUnresolvedEntities(
       // resolver can never confirm a figure, so mark it unresolved until a
       // human confirms otherwise.
       figureNotFound: entry.entity.figureNotFound === true,
-      failureReasons: buildFailureReasons(
-        reasons,
-        deriveFigureFailureReason({
-          figureNotFound: entry.entity.figureNotFound,
-        }),
-      ),
+      failureReasons,
       needsReview: true,
       reviewReasons: [
         ...(entry.reasons.length ? entry.reasons : ["resolver-recovered"]),
         result.notes ? `resolver-notes:${result.notes}` : "",
       ].filter(Boolean),
-      isReady,
+      isReady: readiness.isReady,
     });
   }
 
@@ -400,11 +404,12 @@ function buildResolverOptions(
 ): QuestionOptionData[] {
   if (!options) return [];
   const out: QuestionOptionData[] = [];
-  for (const key of ["A", "B", "C", "D"] as const) {
-    const text = options[key]?.text?.trim();
+  for (const option of options) {
+    const text = option.text?.trim();
     // Resolver-recovered questions carry no cropped figures, so the option
     // diagram is always null here.
-    if (text) out.push({ key, text, diagram: null });
+    if (text) out.push({ key: OPTION_SLOTS[out.length], text, diagram: null });
+    if (out.length === OPTION_SLOTS.length) break;
   }
   return out;
 }

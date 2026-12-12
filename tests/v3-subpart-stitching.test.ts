@@ -181,7 +181,7 @@ describe("stitcher: serial + sub-part reconstruction (Q28 shape)", () => {
       // ready even though the answer key binds.
       expect(byLabel.get(label)?.isReady, label).toBe(false);
       expect(byLabel.get(label)?.failureReasons ?? [], label).toContain(
-        "missing solution",
+        "incomplete_solution",
       );
     }
     expect(byLabel.get("29")?.correctOption).toBe("B");

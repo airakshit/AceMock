@@ -50,6 +50,7 @@ import {
 } from "../ocr-page/path-utils";
 import type {
   EntityIssue,
+  OptionContent,
   SuperContinuationKind,
   SuperEntity,
   SuperFragment,
@@ -63,7 +64,13 @@ import {
   labelValue,
   pathKey,
   segmentsFromKey,
+  splitLeadingPrintedLabel,
 } from "../ocr-page/path-utils";
+import {
+  OPTION_SLOTS,
+  canonicalizeOptions,
+  optionSlotIndexes,
+} from "../ocr-page/partial-schemas";
 import type {
   ResolvedQuestion,
   StitchResult,
@@ -76,16 +83,115 @@ import {
   type PairingFileInput,
 } from "../stitch/pairing";
 import {
-  buildFailureReasons,
+  buildReadiness,
   deriveFigureFailureReason,
-  deriveReadiness,
-  deriveTextFailureReason,
-  isMissingText,
-  type ReadinessReason,
+  hasQuestionTextIssue,
+  hasSolutionTextIssue,
 } from "./readiness";
 
 const OPTION_KEYS = ["A", "B", "C", "D"] as const;
 type OptionKey = (typeof OPTION_KEYS)[number];
+
+/** Reads a fragment's declared cut kinds. `continues` is always an array. */
+function toContinuationKinds(
+  value: SuperFragment["continues"],
+): SuperContinuationKind[] {
+  if (value == null) return [];
+  return value.filter(
+    (kind): kind is SuperContinuationKind => typeof kind === "string",
+  );
+}
+
+/**
+ * The band is the visible TAIL of the option printed last on the previous
+ * page: "option-text" was declared and no further whole option was. Any other
+ * combination (e.g. ["more-options", "solution-text"]) follows ordinary
+ * content placement, so one band can deliver options and working together.
+ */
+function continuationHasOptionTail(block: ContentBlock): boolean {
+  const kinds = block.continuationKinds ?? [];
+  return kinds.includes("option-text") && !kinds.includes("more-options");
+}
+
+/**
+ * Reads an entity's printed options as a list. Pages cached before options
+ * were a list — and hand-built fixtures — still carry a letter-keyed object;
+ * its key becomes the entry's printed marker, so the same rule applies.
+ */
+function optionListOf(rawOptions: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(rawOptions)) {
+    return rawOptions.filter(
+      (option): option is Record<string, unknown> =>
+        !!option && typeof option === "object" && !Array.isArray(option),
+    );
+  }
+  if (!rawOptions || typeof rawOptions !== "object") return [];
+  return Object.entries(rawOptions as Record<string, unknown>)
+    .filter(([, option]) => option != null)
+    .map(([key, option]) => {
+      if (!option || typeof option !== "object" || Array.isArray(option)) {
+        return { label: key, text: typeof option === "string" ? option : undefined };
+      }
+      const record = option as Record<string, unknown>;
+      return { ...record, label: record.label ?? key };
+    });
+}
+
+/**
+ * A page entity's printed options, keyed by the slot the shared positional
+ * rule assigns (partial-schemas.optionSlotIndexes): a printed marker wins its
+ * own slot, everything else fills the lowest free one in printed order. An
+ * option beyond the fourth has no persisted slot, so it is not placed here —
+ * flagOptionOverflow puts it in front of a reviewer instead.
+ */
+function optionEntriesBySlot(
+  rawOptions: unknown,
+): Array<{ key: OptionKey; option: OptionContent }> {
+  const list = optionListOf(rawOptions);
+  const slots = optionSlotIndexes(
+    list.map((option) => ({
+      label: typeof option.label === "string" ? option.label : null,
+    })),
+  );
+  const placed: Array<{ key: OptionKey; option: OptionContent }> = [];
+  list.forEach((option, index) => {
+    const slot = slots[index];
+    if (slot < 0 || slot >= OPTION_SLOTS.length) return;
+    placed.push({ key: OPTION_SLOTS[slot], option: option as OptionContent });
+  });
+  return placed;
+}
+
+/** Fifth+ printed options have no slot; surface them for review. */
+function flagOptionOverflow(item: Item, entity: SuperEntity): void {
+  const total = optionListOf(entity.options).length;
+  const overflow = total - optionEntriesBySlot(entity.options).length;
+  if (overflow <= 0) return;
+  const flag = `option-overflow:${overflow} unplaced option(s)`;
+  if (!item.ambiguous.includes(flag)) item.ambiguous.push(flag);
+}
+/**
+ * The page itself marked an option as the answer (a tick, a filled circle).
+ * A printed answer key wins when both exist; a disagreement keeps the key and
+ * is flagged, because then the page stated two different things.
+ */
+function noteMarkedCorrectOption(
+  item: Item,
+  key: OptionKey,
+  pageNo: number,
+): void {
+  if (item.answerKey === undefined) {
+    item.answerKey = key;
+    item.answerKeySource = "marked";
+    return;
+  }
+  if (item.answerKey === key) {
+    if (item.answerKeySource === undefined) item.answerKeySource = "marked";
+    return;
+  }
+  const flag = `answer-key-option-conflict: key ${item.answerKey}, marked option ${key} on page ${pageNo}`;
+  if (!item.ambiguous.includes(flag)) item.ambiguous.push(flag);
+}
 
 // ---------------------------------------------------------------------------
 // Internal types
@@ -172,11 +278,12 @@ interface ContentBlock {
   /** Continuation of the previously open item (same cluster guaranteed). */
   isContinuation: boolean;
   /**
-   * What the page break cut, for page-top fragments only. `option-text` means
-   * the fragment is the tail of ONE already-printed option's sentence (never a
-   * new slot); every other value follows content-derived placement.
+   * What the page break cut, IN PRINTED ORDER, for page-top fragments only.
+   * `option-text` means the fragment is the tail of ONE already-printed
+   * option's sentence (never a new slot); other kinds follow content-derived
+   * placement, so one band can deliver options and working together.
    */
-  continuationKind?: SuperContinuationKind;
+  continuationKinds?: SuperContinuationKind[];
   /** Binding suspicion recorded on the item the fragment was merged into. */
   continuationIssue?: string;
   sectionLabel: string;
@@ -232,6 +339,8 @@ interface Item {
   solutionText: string[];
   solutionFigures: BoundingBox[];
   answerKey?: string;
+  /** Which evidence supplied answerKey: a printed key or a marked option. */
+  answerKeySource?: "printed" | "marked";
   /** Standalone printed answer value carried by the solution block. */
   solutionAnswerValue?: string | number;
 
@@ -270,12 +379,6 @@ interface PathNode {
   children: Map<string, PathNode>;
 }
 
-/** Mutable readiness bookkeeping for one resolved question. */
-interface ReadinessState {
-  reasons: ReadinessReason[];
-  hadAnswerKey: boolean;
-}
-
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
@@ -311,7 +414,7 @@ function isAnswerRowEntity(entity: SuperEntity): boolean {
   return (
     !entity.passage &&
     !entity.question &&
-    !entity.options &&
+    !entity.options?.length &&
     !entity.solution?.text?.trim() &&
     !(entity.solution?.figures && entity.solution.figures.length > 0) &&
     (entity.answerKey !== undefined ||
@@ -538,17 +641,8 @@ export function resolveEntities(input: BuildInput): StitchResult {
     const pageEntities = parsed.entities ?? [];
     // Contract: unlabelled page-top continuation content is a FRAGMENT on the
     // boundary (`top.continuation`), never an entity — its path was printed on
-    // the previous page. A pathless first entity is the legacy spelling of the
-    // same thing (older caches) and is still accepted here.
-    const continuationFragment = parsed.boundary.top.continuation ?? null;
-    const legacyPathlessFirst =
-      !continuationFragment &&
-      parsed.boundary.top.cutoff &&
-      pageEntities[0] &&
-      !(pageEntities[0].path?.length)
-        ? pageEntities[0]
-        : null;
-    const topFragment = continuationFragment ?? legacyPathlessFirst;
+    // the previous page.
+    const topFragment = parsed.boundary.top.continuation ?? null;
     // Local view in the shape this walk already used; nothing downstream of
     // the boundary read changes.
     const startState = {
@@ -640,7 +734,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
       contestedInheritance: boolean,
       isContinuation: boolean,
       clusterIdOverride?: string,
-      continuationKind?: SuperContinuationKind,
+      continuationKinds?: SuperContinuationKind[],
       continuationIssue?: string,
     ) => {
       // Close the active section once the walk advances past its end path
@@ -695,7 +789,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
         derivedPath: derived,
         pathContested: contestedInheritance,
         isContinuation,
-        continuationKind,
+        continuationKinds,
         continuationIssue,
         sectionLabel,
         sectionEachMarks: activeSection?.eachMarks,
@@ -741,9 +835,11 @@ export function resolveEntities(input: BuildInput): StitchResult {
     const startFragment = startState.obj;
     if (startFragment) {
       const fragmentEntity = startFragment as SuperEntity;
-      // What the break cut (stage 1's own statement), and whether the previous
-      // page agreed that it was cut at all.
-      const continuationKind = (fragmentEntity as SuperFragment).continues;
+      // What the break cut (stage 1's own statement — one or more kinds in
+      // printed order), and whether the previous page agreed it was cut at all.
+      const continuationKinds = toContinuationKinds(
+        (fragmentEntity as SuperFragment).continues,
+      );
       const cutBefore = previousPageBottomCut;
       /** The fragment starts this item's stem — it can add a stem nobody cut. */
       const addsStem = Boolean(fragmentEntity.question?.text?.trim());
@@ -769,10 +865,20 @@ export function resolveEntities(input: BuildInput): StitchResult {
         fragmentEntity.solution ||
         fragmentEntity.options
       ) {
+        // A printed label is IDENTITY: content that prints "(ii)" opens its
+        // own item, so it is never the tail of the previous one. This net
+        // catches pages cached before the normalizer promoted such content.
+        const leading = splitLeadingPrintedLabel(
+          fragmentEntity.question?.text ?? fragmentEntity.solution?.text ?? "",
+        );
         // Positional pairing with the item the previous page left open.
         // refPath is always null alongside obj (the fragment's label is not
         // re-printed at the top), so the open item is the only anchor.
-        if (!openRecord) {
+        if (leading) {
+          pushUnresolvedRawEntity(fragmentEntity, page, [
+            "labelled-content-in-continuation",
+          ]);
+        } else if (!openRecord) {
           pushUnresolvedRawEntity(fragmentEntity, page, ["unlabeled-fragment"]);
         } else if (!cutBefore && addsStem) {
           // Nothing was cut on the previous page, yet this fragment starts a
@@ -795,7 +901,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
             false,
             true,
             openRecord.clusterId,
-            continuationKind,
+            continuationKinds,
             cutBefore
               ? undefined
               : `continuation-without-cut:page ${page.pageNo}`,
@@ -813,11 +919,9 @@ export function resolveEntities(input: BuildInput): StitchResult {
     }
 
     // ---- 2. Full entities printed on this page ----------------------------
-    entities.forEach((entity, entityIndex) => {
-      // A legacy pathless first entity was already consumed above as the
-      // page-top continuation. A contract-conforming continuation is not in
-      // `entities` at all, so nothing else is skipped.
-      if (legacyPathlessFirst && entityIndex === 0) return;
+    entities.forEach((entity) => {
+      // Unlabelled continuation content is never in `entities` (it lives on
+      // the boundary), so every entity here is printed on this page.
       if (!isVisibleEntity(entity)) return;
 
       // -- Passages ---------------------------------------------------------
@@ -948,6 +1052,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
         ? [...entity.solution.figures]
         : [],
       answerKey: entity.answerKey,
+      answerKeySource: entity.answerKey !== undefined ? "printed" : undefined,
       solutionAnswerValue: entity.solution?.answerValue,
       subject: entity.question?.subject,
       marks: entity.question?.marks,
@@ -967,16 +1072,16 @@ export function resolveEntities(input: BuildInput): StitchResult {
         ? [`path-inherited:ancestors from page ${block.pageNo}`]
         : [],
     };
-    if (entity.options) {
-      for (const optionKey of OPTION_KEYS) {
-        const option = entity.options[optionKey];
-        if (!option) continue;
-        item.options[optionKey] = { text: option.text ?? undefined };
-        if (option.figure) {
-          item.optionFigures[optionKey] = option.figure;
-        }
+    for (const { key, option } of optionEntriesBySlot(entity.options)) {
+      item.options[key] = { text: option.text ?? undefined };
+      if (option.figure) {
+        item.optionFigures[key] = option.figure;
+      }
+      if (option.isCorrect === true) {
+        noteMarkedCorrectOption(item, key, block.pageNo);
       }
     }
+    flagOptionOverflow(item, entity);
     itemsByClusterId.set(item.key, item);
     items.push(item);
     return item;
@@ -996,6 +1101,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
       for (const box of entity.solution.figures) pushUniqueBox(item.solutionFigures, box);
     }
     if (entity.options) {
+      flagOptionOverflow(item, entity);
       // A CONTINUATION block's options are printed AFTER the ones already
       // merged into the item, so its positional letters can collide with
       // occupied slots ("(a)" on this page while A..C are already there).
@@ -1018,18 +1124,19 @@ export function resolveEntities(input: BuildInput): StitchResult {
       // The page broke INSIDE one option's sentence: the fragment is the tail
       // of the option printed last on the previous page, never a new slot.
       // Adding it as a slot would overwrite a printed option or invent one.
-      if (block.isContinuation && block.continuationKind === "option-text") {
+      if (block.isContinuation && continuationHasOptionTail(block)) {
         const tailKey = lastOccupied();
         if (tailKey) {
           appendText(
             tailKey,
-            OPTION_KEYS.map((key) => entity.options?.[key]?.text)
+            optionListOf(entity.options)
+              .map((option) => option.text)
               .filter(Boolean)
               .join(" "),
           );
-          const tailFigure = OPTION_KEYS.map(
-            (key) => entity.options?.[key]?.figure,
-          ).find(Boolean);
+          const tailFigure = optionListOf(entity.options)
+            .map((option) => option.figure)
+            .find(Boolean) as OptionContent["figure"] | undefined;
           if (tailFigure && !item.optionFigures[tailKey]) {
             item.optionFigures[tailKey] = tailFigure;
           }
@@ -1039,17 +1146,20 @@ export function resolveEntities(input: BuildInput): StitchResult {
 
       const skipTailOnly =
         block.isContinuation &&
-        block.continuationKind === "option-text" &&
+        continuationHasOptionTail(block) &&
         lastOccupied() !== undefined;
 
-      for (const optionKey of OPTION_KEYS) {
+      const printedKeys = new Set(
+        optionEntriesBySlot(entity.options).map((entry) => entry.key),
+      );
+      for (const { key: optionKey, option } of optionEntriesBySlot(
+        entity.options,
+      )) {
         if (skipTailOnly) break;
-        const option = entity.options[optionKey];
-        if (!option) continue;
         let targetKey: OptionKey = optionKey;
         if (block.isContinuation && taken.has(optionKey)) {
           const free = OPTION_KEYS.find(
-            (key) => !taken.has(key) && entity.options?.[key] === undefined,
+            (key) => !taken.has(key) && !printedKeys.has(key),
           );
           if (!free) {
             // All four slots are printed and this block still carries option
@@ -1088,6 +1198,9 @@ export function resolveEntities(input: BuildInput): StitchResult {
         if (option.figure && !item.optionFigures[targetKey]) {
           item.optionFigures[targetKey] = option.figure;
         }
+        if (option.isCorrect === true) {
+          noteMarkedCorrectOption(item, targetKey, block.pageNo);
+        }
       }
       item.hasOptions = true;
     }
@@ -1097,8 +1210,29 @@ export function resolveEntities(input: BuildInput): StitchResult {
     ) {
       item.ambiguous.push(block.continuationIssue);
     }
-    if (entity.answerKey !== undefined && item.answerKey === undefined) {
-      item.answerKey = entity.answerKey;
+    if (entity.answerKey !== undefined) {
+      // A printed answer key is the strongest evidence: it overrides a mark
+      // the page made on an option, because a tick can belong to another
+      // question printed beside this one.
+      if (item.answerKey === undefined) {
+        item.answerKey = entity.answerKey;
+        item.answerKeySource = "printed";
+      } else if (item.answerKeySource !== "printed") {
+        if (item.answerKey !== entity.answerKey) {
+          const conflict =
+            "answer-key-option-conflict: key " +
+            entity.answerKey +
+            ", marked option " +
+            item.answerKey +
+            " on page " +
+            block.pageNo;
+          if (!item.ambiguous.includes(conflict)) {
+            item.ambiguous.push(conflict);
+          }
+        }
+        item.answerKey = entity.answerKey;
+        item.answerKeySource = "printed";
+      }
     }
     if (
       entity.solution?.answerValue !== undefined &&
@@ -1778,7 +1912,6 @@ export function resolveEntities(input: BuildInput): StitchResult {
   }
 
   const questions: ResolvedQuestion[] = [];
-  const readinessStates = new Map<ResolvedQuestion, ReadinessState>();
 
   let iterateCount = 0;
   for (const item of [...items].sort((a, b) => a.seq - b.seq)) {
@@ -1807,7 +1940,7 @@ export function resolveEntities(input: BuildInput): StitchResult {
     if (ownText) questionParts.push(ownText);
     const questionText = joinText(questionParts);
 
-    const options: QuestionOptionData[] = OPTION_KEYS.filter(
+    const printedOptions: QuestionOptionData[] = OPTION_KEYS.filter(
       (key) => item.options[key] !== undefined,
     ).map((key) => ({
       key,
@@ -1817,6 +1950,19 @@ export function resolveEntities(input: BuildInput): StitchResult {
       // Filled later from the cropped option figures (func.ts figure phase).
       diagram: null,
     }));
+    // The database stores A-D only: renumber the surviving options in print
+    // order, so a gap (A, C) is saved as (A, B). The correct option is
+    // remapped with them and still names the same option.
+    const canonical = canonicalizeOptions(printedOptions, item.answerKey);
+    const options = canonical.options;
+    const answerKey = canonical.correctOption;
+    // A printed key that names no surviving option is a real data gap: the
+    // letters were left alone, so the row goes to a reviewer instead of
+    // silently pointing at a different option.
+    if (canonical.unplacedKey) {
+      const flag = `answer-key-not-among-options:${canonical.unplacedKey}`;
+      if (!item.ambiguous.includes(flag)) item.ambiguous.push(flag);
+    }
 
     // Cross-check: if the solution's final answer value matches an option
     // text, that option is the correct one (physics/math worked answers).
@@ -1862,11 +2008,22 @@ export function resolveEntities(input: BuildInput): StitchResult {
       continue;
     }
 
-    const needsReview = item.ambiguous.length > 0;
+    let needsReview = item.ambiguous.length > 0;
 
     // Final content issues for the emitted question. A figure resolved for
     // ANY part of the question satisfies a stage-1 `missing_figure` report.
     const finalIssues = new Set<EntityIssue>(item.issues);
+    // Text findings the context pass cannot repair (it rewrites the stem only)
+    // still deserve a human look: record them as review flags.
+    for (const issue of finalIssues) {
+      if (hasQuestionTextIssue([issue])) continue;
+      if (issue === "missing_figure") continue;
+      const flag = `text-issue:${issue}`;
+      if (!item.ambiguous.includes(flag)) { needsReview = true;
+        item.ambiguous.push(flag);
+        warnings.push(`${item.pathKey}: ${issue}`);
+      }
+    }
     const hasResolvedFigure =
       item.questionFigures.length > 0 ||
       item.solutionFigures.length > 0 ||
@@ -1881,18 +2038,46 @@ export function resolveEntities(input: BuildInput): StitchResult {
       finalIssues.delete("missing_figure");
     }
 
-    const initialReadiness = deriveReadiness({
-      question: questionText,
-      questionFigureCount: item.questionFigures.length,
-      hasOptions: item.hasOptions || item.answerKey !== undefined,
-      optionCount: options.length,
-      solution: joinedSolution,
-      answerKey: item.answerKey ?? null,
-      answerValue:
-        item.solutionAnswerValue != null
-          ? String(item.solutionAnswerValue)
-          : null,
-    });
+    // Count options that actually carry content: readable text, or a
+    // diagram bound to that slot. A printed marker with neither leaves the
+    // option incomplete even though the slot exists.
+    const optionsWithContent = new Set(
+      options
+        .filter((option) => option.text?.trim())
+        .map((option) => option.key),
+    );
+    for (const printedOptionKey of Object.keys(item.optionFigures)) {
+      optionsWithContent.add(
+        canonical.keyMap[printedOptionKey] ?? (printedOptionKey as OptionKey),
+      );
+    }
+
+    const initialReadiness = buildReadiness(
+      {
+        question: questionText,
+        questionFigureCount: item.questionFigures.length,
+        questionTextIncomplete: hasQuestionTextIssue(finalIssues),
+        hasOptions: item.hasOptions || answerKey !== null,
+        optionCount: options.length,
+        completeOptionCount: optionsWithContent.size,
+        solution: joinedSolution,
+        solutionTextIncomplete: hasSolutionTextIssue(finalIssues),
+        // The saved correct option is the answer evidence, including when a
+        // worked value matched one option (crossCheckOption).
+        answerKey: answerKey ?? crossCheckOption ?? null,
+        answerValue:
+          item.solutionAnswerValue != null
+            ? String(item.solutionAnswerValue)
+            : null,
+      },
+      deriveFigureFailureReason({
+        figureNotFound: finalIssues.has("missing_figure"),
+      }),
+    );
+
+    // One call explains BOTH columns: `is_ready` is false exactly when a
+    // code is present, so `not_ready_reason` is never empty on an unready row.
+    const failureReasons = initialReadiness.failureReasons;
 
     const resolved: ResolvedQuestion = {
       fileId: item.fileId,
@@ -1906,7 +2091,13 @@ export function resolveEntities(input: BuildInput): StitchResult {
       options,
       // Null when nothing evidences the answer — never defaulted to the
       // first option or "A".
-      correctOption: item.answerKey ?? crossCheckOption ?? null,
+      correctOption: answerKey ?? crossCheckOption ?? null,
+      correctOptionSource:
+        answerKey !== null
+          ? (item.answerKeySource ?? "printed")
+          : crossCheckOption
+            ? "value"
+            : undefined,
       marks:
         item.solutionMarks ?? item.marks ?? stem.marks ?? item.sectionEachMarks ?? 1,
       subject: item.subject ?? stem.subject,
@@ -1917,7 +2108,13 @@ export function resolveEntities(input: BuildInput): StitchResult {
         ? item.solutionFigures
         : undefined,
       optionFigures: Object.keys(item.optionFigures).length
-        ? item.optionFigures
+        ? Object.entries(item.optionFigures).reduce(
+            (acc, [key, box]) => {
+              acc[canonical.keyMap[key] ?? (key as OptionKey)] = box;
+              return acc;
+            },
+            {} as Partial<Record<OptionKey, BoundingBox>>,
+          )
         : undefined,
       hint: null,
       solution: joinedSolution,
@@ -1939,34 +2136,21 @@ export function resolveEntities(input: BuildInput): StitchResult {
           }
         : undefined,
       figureNotFound: finalIssues.has("missing_figure") || undefined,
-      failureReasons: buildFailureReasons(
-        initialReadiness.reasons,
-        deriveFigureFailureReason({
-          figureNotFound: finalIssues.has("missing_figure"),
-        }),
-        deriveTextFailureReason(finalIssues.has("incomplete_text")),
-      ),
+      failureReasons,
       answerValue:
         item.solutionAnswerValue != null
           ? String(item.solutionAnswerValue)
           : null,
       needsReview,
       reviewReasons: needsReview ? [...item.ambiguous] : undefined,
-      // A cut-off stem is not a ready question, even when all four parts are
-      // technically present: the text still needs review.
-      isReady: initialReadiness.isReady && !finalIssues.has("incomplete_text"),
+      isReady: initialReadiness.isReady,
     };
-
-    readinessStates.set(resolved, {
-      reasons: [...initialReadiness.reasons],
-      hadAnswerKey: item.answerKey !== undefined,
-    });
 
     questions.push(resolved);
   }
 
   // ---- Answer-key rows â†’ match to questions. A matched key/value removes
-  //      that question's "missing answer key" readiness reason.
+  //      that question's "missing_answer_key" readiness reason.
   for (const row of answerRows) {
     const match = matchAnswerRow(row, questions);
     if (match) {
@@ -1975,13 +2159,26 @@ export function resolveEntities(input: BuildInput): StitchResult {
         const existingKey = match.correctOption?.trim().toUpperCase() ?? null;
         if (!existingKey) {
           match.correctOption = nextKey;
+          match.correctOptionSource = "printed";
         } else if (existingKey !== nextKey) {
-          // Never let a later/ambiguous row silently overwrite a key that is
-          // already known. Keep the first key and surface the conflict.
-          const conflict = `answer-key-conflict: kept ${match.correctOption}, ignored ${nextKey}`;
-          warnings.push(`${match.label}: ${conflict}`);
-          match.needsReview = true;
-          match.reviewReasons = [...(match.reviewReasons ?? []), conflict];
+          if (match.correctOptionSource !== "printed") {
+            // The key in hand came from a marked option (or an answer value),
+            // not from a printed key: the printed key is stronger, so it
+            // replaces it and the disagreement is recorded.
+            const conflict = `answer-key-option-conflict: kept printed ${nextKey}, replaced marked ${match.correctOption}`;
+            warnings.push(`${match.label}: ${conflict}`);
+            match.needsReview = true;
+            match.reviewReasons = [...(match.reviewReasons ?? []), conflict];
+            match.correctOption = nextKey;
+            match.correctOptionSource = "printed";
+          } else {
+            // Never let a later/ambiguous row silently overwrite a key that is
+            // already known. Keep the first key and surface the conflict.
+            const conflict = `answer-key-conflict: kept ${match.correctOption}, ignored ${nextKey}`;
+            warnings.push(`${match.label}: ${conflict}`);
+            match.needsReview = true;
+            match.reviewReasons = [...(match.reviewReasons ?? []), conflict];
+          }
         }
       }
       if (row.answerValue !== undefined) {
@@ -1996,41 +2193,35 @@ export function resolveEntities(input: BuildInput): StitchResult {
           match.reviewReasons = [...(match.reviewReasons ?? []), conflict];
         }
       }
-      const state = readinessStates.get(match);
-      if (state) {
-        if (row.answerKey !== undefined) state.hadAnswerKey = true;
+      // Re-derive readiness from the amended row. The answer row may have
+      // supplied the key or value, so the answer gap must be recomputed; every
+      // other gap is derived from the row's own content.
+      const readiness = buildReadiness(
+        {
+          question: match.question,
+          questionFigureCount: match.questionFigures?.length ?? 0,
+          questionTextIncomplete: hasQuestionTextIssue(match.issues),
+          hasOptions: match.options.length > 0 || match.correctOption != null,
+          optionCount: match.options.length,
+          completeOptionCount: match.options.filter(
+            (option) =>
+              Boolean(option.text?.trim()) ||
+              Boolean(match.optionFigures?.[option.key as OptionKey]),
+          ).length,
+          solution: match.solution ?? null,
+          solutionTextIncomplete: hasSolutionTextIssue(match.issues),
+          answerKey: match.correctOption,
+          answerValue: match.answerValue ?? null,
+        },
+        deriveFigureFailureReason({
+          figureNotFound: match.figureNotFound,
+        }),
+      );
 
-        // Carry forward readiness reasons that answer-row matching cannot
-        // change (missing question / missing option).
-        const reasons: ReadinessReason[] = state.reasons.filter(
-          (r) => r === "missing question" || r === "missing option",
-        );
-
-        // Recalculate answer/solution gaps from the current (possibly amended)
-        // state. Solution text missing → missing solution, regardless of
-        // whether an answer key was printed. A key-only paper still has no
-        // worked solution.
-        const hasAnswer =
-          match.correctOption != null ||
-          (match.answerValue != null && !isMissingText(match.answerValue));
-        if (isMissingText(match.solution)) {
-          reasons.push("missing solution");
-        }
-        if (!hasAnswer) {
-          reasons.push("missing answer key");
-        }
-
-        state.reasons = reasons;
-        match.isReady = reasons.length === 0;
-        // Keep the persisted not_ready_reason array in lock-step with the
-        // amended readiness codes (the figure reason never changes here).
-        match.failureReasons = buildFailureReasons(
-          reasons,
-          deriveFigureFailureReason({
-            figureNotFound: match.figureNotFound,
-          }),
-        );
-      }
+      // Keep the persisted not_ready_reason array in lock-step with the
+      // amended readiness codes (the figure reason never changes here).
+      match.failureReasons = readiness.failureReasons;
+      match.isReady = readiness.isReady;
     } else if (pairing.bySolutionFile.has(row.fileId)) {
       // A solutions paper is a companion file, never a source of questions.
       // An answer row we cannot place is a warning, not a candidate for the
@@ -2285,12 +2476,9 @@ export function resolveEntities(input: BuildInput): StitchResult {
             }
             : undefined,
         options: item.hasOptions
-          ? {
-            A: { text: item.options.A?.text },
-            B: { text: item.options.B?.text },
-            C: { text: item.options.C?.text },
-            D: { text: item.options.D?.text },
-          }
+          ? OPTION_KEYS.filter((key) => item.options[key] !== undefined).map(
+              (key) => ({ label: null, text: item.options[key]?.text }),
+            )
           : undefined,
         answerKey: item.answerKey as SuperEntity["answerKey"],
       },

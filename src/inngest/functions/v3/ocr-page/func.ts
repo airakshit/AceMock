@@ -6,12 +6,11 @@ import {
 } from "./prompts";
 import { documentRepository } from "@/features/documents/repositories/documents.repository";
 import { db } from "@/db";
-import { OcrPageResult, PageHints } from "./types";
+import { OcrPageResult } from "./types";
 import { OCR_PAGE_STEP_NAMES } from "./steps";
 import { GeminiLLMService, GeminiModels } from "@/services/llm/gemini.service";
 import {
   boundaryFromPartial,
-  hintsFromPartial,
   collectStage2Entities,
   mergeStage1AndStage2,
   parsePartialStructuredOCR,
@@ -156,7 +155,6 @@ export const ocrPage = inngest.createFunction(
         survivedValidation: boolean;
         isRelevant: boolean;
         boundary: LoosePageBoundary;
-        hints: PageHints | null;
         data?: PartialPageParseResult;
       }> => {
         const cachedStage1 = cachedStepsByName[OCR_PAGE_STEP_NAMES.OCR_STAGE_1]?.stepOutput as
@@ -172,7 +170,6 @@ export const ocrPage = inngest.createFunction(
             survivedValidation: true,
             isRelevant: parsed.isRelevant ?? true,
             boundary: boundaryFromPartial(parsed),
-            hints: hintsFromPartial(parsed),
             data: parsed,
           };
         }
@@ -220,7 +217,7 @@ export const ocrPage = inngest.createFunction(
           validationErrors,
           parsedStructuredData,
           entityIndex,
-        } = parsePartialStructuredOCR(rawText);
+        } = parsePartialStructuredOCR(rawText, pageNo);
 
         if (!cleanedText && attempt < TOTAL_RETRIES) {
           throw new OcrEmptyResponseError(
@@ -302,7 +299,6 @@ export const ocrPage = inngest.createFunction(
           survivedValidation,
           isRelevant: parsed?.isRelevant ?? true,
           boundary: boundaryFromPartial(parsed),
-          hints: hintsFromPartial(parsed),
           data: parsed,
         };
       },
@@ -334,30 +330,26 @@ export const ocrPage = inngest.createFunction(
       // is the merge's binding contract, so a block stage 1 ruled out can never
       // have figures attached to it.
       const stage2Entities = collectStage2Entities(stage1Data);
-      const hasContentToAnalyse = stage1Data.entities.length > 0;
       // Two cheap gates, both required: the page must actually contain a
       // drawing, and stage 1 must have suspected at least one block. A page
       // with no drawing or no suspected block has nothing a figure could
       // belong to, so it must not pay for a second LLM call (nor risk failing
-      // on it). Stage-1 issues (missing_figure / incomplete_text) are preserved
+      // on it). Stage-1 text issues (and a cached missing_figure) are preserved
       // by the empty merge below; when stage 2 runs, it still owns the real
-      // decision.
+      // decision. `stage2Entities` already covers both the page's entities and
+      // its unlabelled page-top continuation, so a page whose only content is a
+      // continuation band is analysed like any other content page.
       const shouldRunStage2 =
-        hasContentToAnalyse &&
-        stage1Data.hasAnyFigure &&
-        stage2Entities.length > 0;
+        stage1Data.hasAnyFigure && stage2Entities.length > 0;
 
       if (!shouldRunStage2) {
         log.info("Skipping stage 2 LLM", {
           pageNo,
-          hasContentToAnalyse,
           hasAnyFigure: stage1Data.hasAnyFigure,
           stage2EntityCount: stage2Entities.length,
-          reason: !hasContentToAnalyse
-            ? "page has no content blocks"
-            : !stage1Data.hasAnyFigure
-              ? "page reports no figures"
-              : "no block flagged as possibly needing a figure",
+          reason: !stage1Data.hasAnyFigure
+            ? "page reports no figures"
+            : "no block flagged as possibly needing a figure",
         });
         mergedData = mergeStage1AndStage2(stage1Data, { items: [] });
         if (!cachedMerge?.mergedData) {
@@ -582,11 +574,11 @@ export const ocrPage = inngest.createFunction(
     const blockHasFigure = (block: {
       question?: { figures?: unknown[] };
       solution?: { figures?: unknown[] };
-      options?: Record<string, { figure?: unknown } | undefined>;
+      options?: Array<{ figure?: unknown }>;
     }): boolean =>
       (block.question?.figures?.length ?? 0) > 0 ||
       (block.solution?.figures?.length ?? 0) > 0 ||
-      Object.values(block.options ?? {}).some((option) => option?.figure);
+      (block.options ?? []).some((option) => Boolean(option?.figure));
     const hasResolvedFigures = Boolean(
       mergedPage && mergedPage.entities.some(blockHasFigure),
     );
@@ -649,7 +641,6 @@ export const ocrPage = inngest.createFunction(
       survivedValidation: extraction.survivedValidation,
       isRelevant: extraction.isRelevant,
       figuresExtracted: extractedFigures.length,
-      edgeCheck: stage1.hints,
     });
 
     return {
@@ -661,9 +652,6 @@ export const ocrPage = inngest.createFunction(
       status: extraction.ocrStatus,
       isRelevant: extraction.isRelevant,
       boundary: extraction.boundary,
-      // Edge-only reading from stage 1. It corroborates the boundary (see
-      // stitch/profile.ts); it never overrides it.
-      hints: stage1.hints,
       parsedData: extraction.parsedData,
       extractedFigures,
     };

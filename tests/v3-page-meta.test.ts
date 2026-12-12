@@ -8,10 +8,9 @@ import {
 import { mergeStage1AndStage2 } from "../src/inngest/functions/v3/ocr-page/utils";
 
 const basePage = {
-  pageNo: 1,
   isRelevant: true,
   hasAnyFigure: false,
-  top: { cutoff: false, firstLabelPath: null },
+  top: { firstLabelPath: null },
   bottom: { lastLabelPath: null, lastPieceCutOff: false },
 };
 

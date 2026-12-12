@@ -325,9 +325,9 @@ describe("preparePage - image", () => {
 });
 
 describe("v3 version identity", () => {
-  it("uses only v3 / 3 for the pipeline", () => {
+  it("uses only v3 / 4 for the pipeline", () => {
     expect(V3_PIPELINE_VERSION).toBe("v3");
-    expect(V3_FN_VERSION).toBe(3);
+    expect(V3_FN_VERSION).toBe(4);
     expect(PIPELINE_VERSION).toBe(V3_PIPELINE_VERSION);
   });
 });

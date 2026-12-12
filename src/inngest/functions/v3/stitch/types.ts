@@ -42,7 +42,7 @@ export interface ProbePage {
   isRelevant?: boolean;
   /** Numbering/section stream this page was assigned to (Step 4). */
   streamKey: string;
-  /** Page TOP is a continuation fragment (`top.cutoff`). */
+  /** Page TOP is a continuation fragment (`top.continuation`). */
   opensCut?: boolean;
   /** Page BOTTOM is cut mid-content (`bottom.lastPieceCutOff`). */
   closesCut?: boolean;
@@ -115,7 +115,7 @@ export type ResolverPolicy = "skip" | "conditional";
 export interface StitchPlanOptions {
   /** Entities the deterministic passes already know they cannot resolve. */
   unresolvedCandidates?: number;
-  /** Items carrying `missing_figure` / `incomplete_text`. */
+  /** Items carrying `missing_figure`. */
   issueCandidates?: number;
   /** Whether this run is allowed to write question rows (shadow mode: false). */
   persistRequested?: boolean;

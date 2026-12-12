@@ -3,11 +3,14 @@
  * `not_ready_reason` columns of the questions table.
  *
  * A question row is READY only when every one of its constituent parts is
- * present: question text (or a question figure), options (for multiple
- * choice), a solution, and an answer (printed key or worked value).
- * Anything missing is listed in the `not_ready_reason` ARRAY column as
- * machine-readable reason codes, e.g.
- * ["missing solution", "missing answer key"].
+ * present and complete: question text (or a question figure), four options
+ * (for multiple choice), a solution, and an answer (printed key or worked
+ * value). Anything missing is listed in the `not_ready_reason` ARRAY column
+ * as machine-readable reason codes, e.g.
+ * ["incomplete_solution", "missing_answer_key"].
+ *
+ * The codes are written for the later per-question review stage: each one
+ * names the PART that must be fixed, never the OCR symptom.
  *
  * "A solution" is satisfied by a printed ANSWER when the paper prints only a
  * key: exam solution papers routinely print a compact answer strip
@@ -21,12 +24,59 @@
  * `not_ready_reason` array via `buildFailureReasons`.
  */
 import type { QuestionFailureReason } from "@/db/schemas/questions/questions";
+import type { EntityIssue } from "../ocr-page/super-schema";
+
+/** A multiple-choice question needs all four slots (A-D). */
+export const MIN_OPTION_COUNT = 4;
+
+/**
+ * Question-text issue codes. The post-merge context pass can only rewrite the
+ * STEM, so these are the codes that both trigger it and mark the question
+ * incomplete until it answers.
+ */
+export const QUESTION_TEXT_ISSUES: readonly EntityIssue[] = [
+  "missing_question_text",
+  "incomplete_question_text",
+];
+
+/** True when the entity still has an unresolved question-TEXT problem. */
+export function hasQuestionTextIssue(
+  issues: Iterable<EntityIssue> | undefined | null,
+): boolean {
+  if (!issues) return false;
+  for (const issue of issues) {
+    if (QUESTION_TEXT_ISSUES.includes(issue)) return true;
+  }
+  return false;
+}
+
+/** Solution-body issue codes reported by stage 1. The context pass never
+ *  rewrites the solution, so these always keep a question incomplete. */
+export const SOLUTION_TEXT_ISSUES: readonly EntityIssue[] = [
+  "missing_solution_text",
+  "incomplete_solution_text",
+];
+
+/** True when the entity still has an unresolved solution-TEXT problem. */
+export function hasSolutionTextIssue(
+  issues: Iterable<EntityIssue> | undefined | null,
+): boolean {
+  if (!issues) return false;
+  for (const issue of issues) {
+    if (SOLUTION_TEXT_ISSUES.includes(issue)) return true;
+  }
+  return false;
+}
 
 export const READINESS_REASONS = [
-  "missing question",
-  "missing option",
-  "missing solution",
-  "missing answer key",
+  /** Question text is missing, or reads as cut off / lacking a premise. */
+  "incomplete_question",
+  /** A multiple-choice question has fewer than four complete options. */
+  "incomplete_option",
+  /** No worked solution text (a printed answer key alone is not a solution). */
+  "incomplete_solution",
+  /** Nothing evidences the correct answer: no printed key, mark or value. */
+  "missing_answer_key",
 ] as const satisfies readonly QuestionFailureReason[];
 
 export type ReadinessReason = (typeof READINESS_REASONS)[number];
@@ -36,12 +86,21 @@ export interface ReadinessInput {
   question: string | null;
   /** Figures reported for the question stem count as question content. */
   questionFigureCount: number;
+  /** True when the stem still carries a stage-1 question-text issue. */
+  questionTextIncomplete?: boolean;
   /** True when the question is multiple-choice (options printed or a printed answer key). */
   hasOptions: boolean;
   /** Number of option entries printed for this question (a key counts even when its text is null — diagram-only options). */
   optionCount: number;
+  /**
+   * Options that carry content: readable text, or a diagram of their own.
+   * Defaults to `optionCount` when the caller has no better count.
+   */
+  completeOptionCount?: number;
   /** Final solution text. */
   solution: string | null;
+  /** The solution body was reported as missing or cut off by stage 1. */
+  solutionTextIncomplete?: boolean;
   /** Printed A/B/C/D answer key, when one was actually printed (not defaulted). */
   answerKey: string | null;
   /** Worked/printed answer value (subjective questions), when printed. */
@@ -50,8 +109,7 @@ export interface ReadinessInput {
 
 export interface Readiness {
   isReady: boolean;
-  /** Ordered reason codes — the persisted `not_ready_reason` array (plus
-   *  mutable bookkeeping for later amendments). */
+  /** Ordered reason codes — the persisted `not_ready_reason` array. */
   reasons: ReadinessReason[];
 }
 
@@ -62,25 +120,36 @@ export function isMissingText(value: string | null | undefined): boolean {
 export function deriveReadiness(input: ReadinessInput): Readiness {
   const reasons: ReadinessReason[] = [];
 
-  if (
-    isMissingText(input.question) &&
-    (input.questionFigureCount ?? 0) === 0
-  ) {
-    reasons.push("missing question");
+  const missingStem =
+    isMissingText(input.question) && (input.questionFigureCount ?? 0) === 0;
+  if (missingStem || input.questionTextIncomplete === true) {
+    reasons.push("incomplete_question");
   }
-  if (input.hasOptions && input.optionCount === 0) {
-    reasons.push("missing option");
+
+  if (input.hasOptions) {
+    // The complete count can never be larger than the printed slots: an option
+    // figure may outlive its option entry. Both gaps are the same missing
+    // option, so a question emits the code only once.
+    const complete = Math.min(
+      input.completeOptionCount ?? input.optionCount,
+      input.optionCount,
+    );
+    if (complete < MIN_OPTION_COUNT) {
+      reasons.push("incomplete_option");
+    }
   }
+
+  // Solution text missing → the solution is incomplete, regardless of whether
+  // an answer key was printed. A key-only paper still has no worked solution.
+  if (isMissingText(input.solution) || input.solutionTextIncomplete === true) {
+    reasons.push("incomplete_solution");
+  }
+
+  // A blank key or value is no evidence of an answer, so it does not count.
   const hasAnswer =
-    input.answerKey != null ||
-    (input.answerValue != null && !isMissingText(input.answerValue));
-  // Solution text missing → the solution is missing, regardless of whether an
-  // answer key was printed. A key-only paper still has no worked solution.
-  if (isMissingText(input.solution)) {
-    reasons.push("missing solution");
-  }
+    !isMissingText(input.answerKey) || !isMissingText(input.answerValue);
   if (!hasAnswer) {
-    reasons.push("missing answer key");
+    reasons.push("missing_answer_key");
   }
 
   return {
@@ -99,9 +168,7 @@ export const FIGURE_FAILURE_REASONS = [
   /**
    * No figure was found for a requested part: stage 2 read the entity's
    * question/solution/option texts and reported no matching diagram on the
-   * page, or failed to deliver bounding boxes for a requested part. The
-   * pipeline's single figure-resolution failure code, driven by the merged
-   * entity's `figureNotFound` boolean.
+   * page, or failed to deliver bounding boxes for a requested part.
    */
   "figure_unresolved",
 ] as const satisfies readonly QuestionFailureReason[];
@@ -124,43 +191,42 @@ export function deriveFigureFailureReason(
   return null;
 }
 
-// ---------------------------------------------------------------------------
-// TEXT integrity failures — the `incomplete_text` issue that survived the
-// post-merge context pass. Persisted in the same `not_ready_reason` array, so
-// an unresolved rewrite is visible on the question row instead of only in
-// logs.
-// ---------------------------------------------------------------------------
-
-export const TEXT_FAILURE_REASONS = [
-  /**
-   * The question text reads as cut off / lacking context and the context
-   * pass could not reconstruct it (the model answered `unresolved`, or the
-   * pass never produced a verdict).
-   */
-  "incomplete_text",
-] as const satisfies readonly QuestionFailureReason[];
-
-export type TextFailureReason = (typeof TEXT_FAILURE_REASONS)[number];
-
-export function deriveTextFailureReason(
-  incompleteText: boolean | undefined,
-): TextFailureReason | null {
-  return incompleteText === true ? "incomplete_text" : null;
-}
- 
 /**
  * The single failure-code list persisted into the questions table's
  * `not_ready_reason` array column: every readiness gap plus (at most one)
- * figure-resolution reason. This is the ONLY place these are combined.
+ * figure-resolution reason. Duplicates are removed, order is stable.
  */
 export function buildFailureReasons(
   readinessReasons: readonly ReadinessReason[],
   figureFailureReason: FigureFailureReason | null,
-  textFailureReason: TextFailureReason | null = null,
 ): QuestionFailureReason[] {
-  return [
+  const codes: QuestionFailureReason[] = [
     ...readinessReasons,
     ...(figureFailureReason ? [figureFailureReason] : []),
-    ...(textFailureReason ? [textFailureReason] : []),
   ];
+  return Array.from(new Set(codes));
+}
+
+export interface ReadinessCodes {
+  /** Ordered, de-duplicated codes for the `not_ready_reason` array. */
+  failureReasons: QuestionFailureReason[];
+  /** True exactly when `failureReasons` is empty. */
+  isReady: boolean;
+}
+
+/**
+ * The ONE function every caller uses to build the persisted readiness columns.
+ * It derives the readiness codes, adds the optional figure code, removes
+ * duplicates, and ties `isReady` to the array. No caller derives `isReady`
+ * on its own, so the two columns can never disagree.
+ */
+export function buildReadiness(
+  input: ReadinessInput,
+  figureFailureReason: FigureFailureReason | null,
+): ReadinessCodes {
+  const failureReasons = buildFailureReasons(
+    deriveReadiness(input).reasons,
+    figureFailureReason,
+  );
+  return { failureReasons, isReady: failureReasons.length === 0 };
 }

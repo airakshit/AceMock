@@ -9,20 +9,6 @@ export type { ExtractedFigure } from "./extract-figures";
 export { EMPTY_PAGE_BOUNDARY };
 
 /**
- * An explicit, edge-only reading of the page's shape, emitted by the same
- * stage-1 OCR call as the transcription (`edgeCheck` in ./partial-schemas);
- * `null` when the model omitted it. Hints CORROBORATE the OCR boundary — they
- * never override it.
- */
-export interface PageHints {
-  /** Page TOP continues content from the previous page. */
-  topContinuesPrevious: boolean;
-  /** Page BOTTOM stops mid-content. */
-  bottomIsCut: boolean;
-  confidence: "low" | "medium" | "high";
-}
-
-/**
  * Loosely-typed page boundary carried at the OcrPageResult top level. The
  * authoritative, fully-typed boundary lives in `parsedData` (super-schema
  * after the stage-1/stage-2 merge) — this loose shape exists so a
@@ -69,9 +55,6 @@ export interface OcrPageResult {
 
   /** The page's top and bottom edge shape (see ./super-schema). */
   boundary: LoosePageBoundary;
-
-  /** Independent image-only boundary reading; null when unavailable. */
-  hints?: PageHints | null;
 
   /** Parsed structured data conforming to super-schema if available */
   parsedData?: StructuredPageParseResult;

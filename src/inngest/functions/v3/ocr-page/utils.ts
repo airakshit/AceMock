@@ -15,6 +15,9 @@ import {
   Stage2Item,
   pageSchema,
   stage2RootSchema,
+  OPTION_SLOTS,
+  cleanOptionLabel,
+  optionSlotIndexes,
 } from "./partial-schemas";
 import {
   BoundingBox,
@@ -24,9 +27,10 @@ import {
   StructuredPageParseResult,
   SuperEntity,
   SuperFragment,
+  SuperOptions,
   superPageSchema,
 } from "./super-schema";
-import { pathKey } from "./path-utils";
+import { pathKey, splitLeadingPrintedLabel } from "./path-utils";
 import { inferPageKind } from "./page-kind";
 import { boxesOverlap } from "./crop-region";
 
@@ -151,6 +155,11 @@ const CONTENT_FIELDS = [
   "answerKey",
 ] as const;
 
+/** Reads raw option entries as a list. Options are always an array. */
+function toOptionEntryList(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
 /**
  * Folds one pathless page-top fragment into the continuation already collected.
  * Nothing is dropped: prose is joined in print order, option lists keep their
@@ -176,13 +185,13 @@ function appendFragment(
     } as Record<string, unknown>;
   }
 
-  const existingOptions = container.options;
-  const incomingOptions = fragment.options;
-  if (Array.isArray(existingOptions) && Array.isArray(incomingOptions)) {
-    // Printed order: a later fragment continues the option list.
+  // Printed order: a later fragment continues the option list.
+  const existingOptions = toOptionEntryList(container.options);
+  const incomingOptions = toOptionEntryList(fragment.options);
+  if (incomingOptions.length > 0) {
     merged.options = [...existingOptions, ...incomingOptions];
-  } else if (existingOptions == null) {
-    merged.options = incomingOptions;
+  } else if (existingOptions.length > 0) {
+    merged.options = existingOptions;
   }
 
   if (container.answerKey == null && fragment.answerKey != null) {
@@ -195,11 +204,43 @@ function appendFragment(
   ]);
   if (issues.size > 0) merged.issues = [...issues];
 
-  if (container.continues == null && fragment.continues != null) {
-    merged.continues = fragment.continues;
+  // The band's cut kinds are ordered evidence: keep the printed order and
+  // never repeat a kind.
+  const cutKinds: string[] = [];
+  for (const value of [container.continues, fragment.continues]) {
+    const list = typeof value === "string" ? [value] : asStringList(value);
+    for (const kind of list) {
+      if (!cutKinds.includes(kind)) cutKinds.push(kind);
+    }
   }
+  if (cutKinds.length > 0) merged.continues = cutKinds;
 
   return merged;
+}
+
+/**
+ * A page-top fragment that prints its OWN label is not continuation content:
+ * even a lone "(ii)" is identity. Promote it to an entity at that path and
+ * take the marker out of the text, because the path carries it.
+ */
+function promoteLabelledFragment(
+  fragment: Record<string, unknown>,
+): Record<string, unknown> | null {
+  if (fragment.path != null) return null;
+  for (const field of ["question", "solution"] as const) {
+    const block = fragment[field];
+    if (!block || typeof block !== "object" || Array.isArray(block)) continue;
+    const text = (block as Record<string, unknown>).text;
+    if (typeof text !== "string") continue;
+    const split = splitLeadingPrintedLabel(text);
+    if (!split) continue;
+    return {
+      ...fragment,
+      path: [split.label],
+      [field]: { ...(block as Record<string, unknown>), text: split.rest },
+    };
+  }
+  return null;
 }
 
 /** True when an entity carries no printed label at all. */
@@ -237,14 +278,9 @@ function splitHintFromOptionText(text: string): {
 
 /** How many options a (pre-Zod) fragment/entity actually printed. */
 function countOptions(options: unknown): number {
-  if (Array.isArray(options)) {
-    return options.filter((entry) => entry && typeof entry === "object").length;
-  }
-  if (options && typeof options === "object") {
-    return Object.values(options as Record<string, unknown>).filter(Boolean)
-      .length;
-  }
-  return 0;
+  return toOptionEntryList(options).filter(
+    (entry) => entry && typeof entry === "object",
+  ).length;
 }
 
 /**
@@ -254,7 +290,11 @@ function countOptions(options: unknown): number {
 function hoistHintFromOptions(holder: Record<string, unknown>): string[] {
   const hints: string[] = [];
   const clean = (value: unknown): void => {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    if (!value || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+      for (const item of value) clean(item);
+      return;
+    }
     const entry = value as Record<string, unknown>;
     if (typeof entry.text !== "string") return;
     const { option, hint } = splitHintFromOptionText(entry.text);
@@ -263,14 +303,7 @@ function hoistHintFromOptions(holder: Record<string, unknown>): string[] {
     hints.push(hint);
   };
 
-  const { options } = holder;
-  if (Array.isArray(options)) {
-    for (const entry of options) clean(entry);
-  } else if (options && typeof options === "object") {
-    for (const entry of Object.values(options as Record<string, unknown>)) {
-      clean(entry);
-    }
-  }
+  for (const entry of toOptionEntryList(holder.options)) clean(entry);
   if (hints.length === 0) return hints;
 
   const solution =
@@ -302,11 +335,17 @@ function sanitizeFragmentOptions(
   const hints = hoistHintFromOptions(fragment);
   const optionCount = countOptions(fragment.options);
   const carriesMore = Boolean(fragment.solution) || Boolean(fragment.question);
+  const rawKinds =
+    typeof fragment.continues === "string"
+      ? [fragment.continues]
+      : asStringList(fragment.continues);
   if (
-    fragment.continues === "option-text" &&
+    rawKinds.includes("option-text") &&
     (optionCount > 1 || (optionCount > 0 && carriesMore))
   ) {
-    fragment.continues = "more-options";
+    fragment.continues = rawKinds
+      .map((kind) => (kind === "option-text" ? "more-options" : kind))
+      .filter((kind, index, all) => all.indexOf(kind) === index);
     console.warn(
       `[v3-ocr] Page ${pageNo == null ? "<unknown>" : String(pageNo)}: continuation claimed "option-text" but printed ${optionCount} whole option(s)${carriesMore ? " plus further content" : ""}; read as "more-options".`,
     );
@@ -323,7 +362,7 @@ function sanitizeFragmentOptions(
  * coercions live in the Zod schema (ported from v2's preprocess pipeline);
  * this pass only sanitizes LaTeX-ish `text` values.
  */
-function normalizePartialPage(raw: unknown): unknown {
+function normalizePartialPage(raw: unknown, pageNo?: number): unknown {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
   const root = { ...(raw as Record<string, unknown>) };
 
@@ -347,7 +386,6 @@ function normalizePartialPage(raw: unknown): unknown {
     rawTop && typeof rawTop === "object" && !Array.isArray(rawTop)
       ? { ...(rawTop as Record<string, unknown>) }
       : {};
-  if (top.cutoff === undefined) top.cutoff = false;
   if (top.firstLabelPath === undefined) top.firstLabelPath = null;
   if (top.continuation === undefined) top.continuation = null;
   root.top = top;
@@ -392,7 +430,7 @@ function normalizePartialPage(raw: unknown): unknown {
     if (droppedLabels.length > 0) {
       console.warn(
         `[v3-ocr] Page ${
-          root.pageNo == null ? "<unknown>" : String(root.pageNo)
+          pageNo == null ? "<unknown>" : String(pageNo)
         }: dropped ${droppedLabels.length}/${before} entity/entities with all-null or missing content (question/solution/options/answerKey/passage); ignoring, not an error${droppedLabels.length ? ` — paths: ${droppedLabels.join(", ")}` : ""}.`,
       );
     }
@@ -417,6 +455,12 @@ function normalizePartialPage(raw: unknown): unknown {
           ? (entity as Record<string, unknown>)
           : null;
       if (record && isPathless(record) && !record.passage) {
+        // A printed label makes it a separate entity, never continuation.
+        const promoted = promoteLabelledFragment(record);
+        if (promoted) {
+          kept.push(promoted);
+          continue;
+        }
         moved.push(record);
         continue;
       }
@@ -427,7 +471,7 @@ function normalizePartialPage(raw: unknown): unknown {
       if (moved.length > 1) {
         console.warn(
           `[v3-ocr] Page ${
-            root.pageNo == null ? "<unknown>" : String(root.pageNo)
+            pageNo == null ? "<unknown>" : String(pageNo)
           }: ${moved.length} pathless content entities found; all were moved into top.continuation.`,
         );
       }
@@ -441,8 +485,35 @@ function normalizePartialPage(raw: unknown): unknown {
                 fragment,
               );
       }
-      topRecord.cutoff = true;
-      root.entities = kept;
+    }
+    // Promoted labelled fragments replace the pathless record they came from,
+    // so apply the rebuilt list even when nothing moved.
+    root.entities = kept;
+  }
+
+  // A DECLARED top.continuation that prints its own label is not a
+  // continuation: even a lone "(ii)" is a new labelled item. Promote it and
+  // keep it in reading order as the page's first entity.
+  const declaredContinuation = topRecord.continuation;
+  if (
+    declaredContinuation &&
+    typeof declaredContinuation === "object" &&
+    !Array.isArray(declaredContinuation)
+  ) {
+    const promoted = promoteLabelledFragment(
+      declaredContinuation as Record<string, unknown>,
+    );
+    if (promoted) {
+      topRecord.continuation = null;
+      const current = Array.isArray(root.entities)
+        ? (root.entities as unknown[])
+        : [];
+      root.entities = [promoted, ...current];
+      console.warn(
+        "[v3-ocr] Page " +
+          (pageNo == null ? "<unknown>" : String(pageNo)) +
+          ": top.continuation printed its own label; promoted it to an entity.",
+      );
     }
   }
 
@@ -456,7 +527,7 @@ function normalizePartialPage(raw: unknown): unknown {
     typeof continuation === "object" &&
     !Array.isArray(continuation)
   ) {
-    sanitizeFragmentOptions(continuation as Record<string, unknown>, root.pageNo);
+    sanitizeFragmentOptions(continuation as Record<string, unknown>, pageNo);
   }
   if (Array.isArray(root.entities)) {
     for (const entity of root.entities) {
@@ -531,9 +602,13 @@ function normalizePartialEntity(raw: unknown): unknown {
 /**
  * Parses stage-1 raw LLM response against the v3 partial page schema
  * (path text/LaTeX extraction only, no figure flags, no bounding boxes).
+ *
+ * `pageNo` is the page's printed-event number (from file_pages), used only to
+ * label the normalizer's warnings. The model does not extract a page number.
  */
 export function parsePartialStructuredOCR(
   rawText: string | null,
+  pageNo?: number,
 ): PartialOCRParseResult {
   if (!rawText?.trim()) {
     return {
@@ -561,7 +636,7 @@ export function parsePartialStructuredOCR(
   }
 
   const cleaned = nullsToUndefined(parsed.json);
-  const normalized = normalizePartialPage(cleaned);
+  const normalized = normalizePartialPage(cleaned, pageNo);
 
   const result = pageSchema.safeParse(normalized);
   if (!result.success) {
@@ -581,8 +656,8 @@ export function parsePartialStructuredOCR(
   const parsedData: PartialPageParseResult = {
     ...result.data,
     entities: result.data.entities ?? [],
-    // Never leave the page unclassified: older cached pages and
-    // non-compliant output still need a page kind for path normalization.
+    // Never leave the page unclassified: non-compliant output still needs a
+    // page kind for path normalization.
     pageKind: result.data.pageKind ?? inferPageKind(result.data.entities ?? []),
   };
 
@@ -838,8 +913,11 @@ export interface Stage2Entity {
    */
   solutionText?: string;
   /**
-   * Stage-1 printed text of each option, keyed by option letter. Supplied with
-   * a flagged question (or an options-only page-top fragment).
+   * Stage-1 printed text of each option, keyed by option slot. Supplied with
+   * a flagged question (or an options-only page-top fragment). An option that
+   * prints no words (a diagram-only option) is supplied as an EMPTY STRING, so
+   * stage 2 knows the option exists and can box its diagram; a slot that is
+   * absent was not printed on this page.
    */
   optionTexts?: Partial<Record<"A" | "B" | "C" | "D", string>>;
 }
@@ -847,7 +925,8 @@ export interface Stage2Entity {
 type ContentHolder = {
   question?: { text?: string | null; canNeedFigure?: boolean } | null;
   solution?: { text?: string | null; canNeedFigure?: boolean } | null;
-  options?: Record<string, { text?: string | null } | null> | null;
+  /** Options in printed order; stage 2 only ever analyses the first four. */
+  options?: SuperEntity["options"] | null;
 };
 
 /**
@@ -890,10 +969,17 @@ function stage2EntityFrom(
     : undefined;
   const optionTexts: Partial<Record<"A" | "B" | "C" | "D", string>> = {};
   if (questionSuspected || optionsOnlyHolder) {
-    for (const key of ["A", "B", "C", "D"] as const) {
-      const text = holder.options?.[key]?.text?.trim();
-      if (text) optionTexts[key] = text;
-    }
+    const options = holder.options ?? [];
+    const slots = optionSlotIndexes(options);
+    options.forEach((option, index) => {
+      const slot = slots[index];
+      if (slot < 0 || slot >= OPTION_SLOTS.length) return;
+      // A text-less option is a DIAGRAM-ONLY option. Supplying it with an
+      // empty string is what tells stage 2 that the option exists, so its
+      // diagram can be found and boxed under that slot; dropping the entry
+      // hides the option and its figure is lost.
+      optionTexts[OPTION_SLOTS[slot]] = option.text?.trim() ?? "";
+    });
   }
 
   return {
@@ -977,13 +1063,6 @@ export function collectStage2Entities(
   return order.map((key) => byKey.get(key)!);
 }
 
-/** True when the page has at least one entity stage 2 must analyse. */
-export function pageHasAnalyzableEntities(
-  stage1: PartialPageParseResult,
-): boolean {
-  return collectStage2Entities(stage1).length > 0;
-}
-
 // ---------------------------------------------------------------------------
 // Stage-1 / Stage-2 MERGE
 // ---------------------------------------------------------------------------
@@ -1047,7 +1126,7 @@ function toBoundingBoxes(
  *  5. Stage-2 needsFigure=true with no boxes → `missing_figure` recorded
  *  6. Resolved boxes for the path → `missing_figure` cleared (even when
  *     stage 1 reported it)
- *  7. `incomplete_text` from stage 1 always survives the page merge — it is
+ *  7. The stage-1 TEXT issues always survive the page merge — they are
  *     re-tried after cross-page stitching by the context pass
  *  8. Multiple pathless content entities: only the first can be addressed by
  *     the single null stage-2 item (collectStage2Entities keeps the first)
@@ -1140,8 +1219,8 @@ export function mergeStage1AndStage2(
    *  2. needsFigure=false         → missing_figure removed (none needed)
    *  3. needsFigure=true, no box  → missing_figure added (needed, not found)
    *  4. noMatchingFigure=true     → missing_figure added (confident negative)
-   * `incomplete_text` is a text-level issue stage 2 has no evidence about, so
-   * it always survives to the post-merge context pass.
+   * Stage-1 TEXT issues are something stage 2 has no evidence about, so they
+   * always survive to the post-merge context pass.
    */
   const resolveIssues = (
     stage1Issues: readonly EntityIssue[],
@@ -1166,21 +1245,15 @@ export function mergeStage1AndStage2(
     return item ? false : undefined;
   };
 
-  // The single unlabeled stage-2 slot belongs to the page-top continuation
-  // when there is one; only otherwise may a (legacy) pathless entity claim it.
+  // The single null-path stage-2 item belongs to the page-top continuation,
+  // which is merged separately below. A pathless entity is a passage: stage 2
+  // never analyses one, so it must not inherit the continuation's item.
   const stage2Continuation = stage2Map.get("[]");
-  let unlabeledStage1Consumed = stage2Continuation !== undefined;
 
-  const takeStage2 = (entity: PartialEntity): Stage2Item | undefined => {
-    const key = pathKey(entity.path);
-    if (key === "[]") {
-      // Only the FIRST pathless entity was sent to stage 2 (see
-      // collectStage2Entities); later ones must not inherit its boxes.
-      if (unlabeledStage1Consumed) return undefined;
-      unlabeledStage1Consumed = true;
-    }
-    return stage2Map.get(key);
-  };
+  const takeStage2 = (entity: PartialEntity): Stage2Item | undefined =>
+    entity.path && entity.path.length > 0
+      ? stage2Map.get(pathKey(entity.path))
+      : undefined;
 
   const mergeContent = (
     // questionSchema is assignable to PartialSolution (answerValue is the only
@@ -1219,17 +1292,26 @@ export function mergeStage1AndStage2(
       figures: toBoundingBoxes(stage2Figures?.map((figure) => figure.boundingBox)),
       marks: content.marks,
       subject: content.subject,
-      answerValue: content.answerValue,
+      // The final answer value belongs to the solution only: downstream reads
+      // `solution.answerValue`, so a value on a question block would be dead
+      // data that looks like an answer.
+      ...(field === "solution" ? { answerValue: content.answerValue } : {}),
     };
   };
 
+  /**
+   * Merges stage-1 printed options with stage-2 option figures. The shared
+   * positional rule (optionSlotIndexes) says which option a stage-2 A-D box
+   * belongs to; the merged list keeps printed order and stays a list, so no
+   * letter is invented for an unlabelled option.
+   */
   const mergeOptions = (
     options: PartialEntity["options"],
     stage2Item: Stage2Item | undefined,
     entityPath: string[] | undefined,
     describe?: string,
   ): StructuredPageParseResult["entities"][number]["options"] => {
-    if (!options) {
+    if (!options || options.length === 0) {
       // Stage 1 has no options block. Stage 2 may still report option
       // figures (model hallucination) — ignore them rather than failing.
       if (stage2Item?.optionFigures) {
@@ -1250,29 +1332,72 @@ export function mergeStage1AndStage2(
       return undefined;
     }
 
-    const mergedOptions: Record<string, OptionContent> = {};
-    for (const key of ["A", "B", "C", "D"] as const) {
-      const option = options[key];
-      if (!option) {
-        // Option exists nowhere in stage 1 — stage 2 may still report one
-        // (model hallucination); ignore it.
-        if (stage2Item?.optionFigures?.[key]) {
-          console.warn(
-            `[v3-ocr] Stage-2 reported option ${key} figure but stage 1 has no such option; ignoring.` +
-              ` Stage-2 optionFigures: ${JSON.stringify(stage2Item.optionFigures)}`,
-          );
-        }
+    const slots = optionSlotIndexes(options);
+    // slot letter -> the printed option that holds it.
+    const optionSlots = new Set<string>();
+    // Cleaned printed marker -> slot letter. Stage 2 often names an option by
+    // its printed marker, and with a gap ("1", "3", "4") or a roman list that
+    // marker's value is NOT its slot, so the label decides the match.
+    const slotByLabel = new Map<string, string>();
+    options.forEach((option, index) => {
+      const slot = slots[index];
+      if (slot >= OPTION_SLOTS.length) return;
+      const key = OPTION_SLOTS[slot];
+      optionSlots.add(key);
+      const label = cleanOptionLabel(option.label);
+      if (label && !slotByLabel.has(label.toLowerCase())) {
+        slotByLabel.set(label.toLowerCase(), key);
+      }
+    });
+
+    // Resolve every stage-2 key to the option that printed that marker. The
+    // printed label wins; the A-D letter is the fallback for a model that
+    // echoed the slot it was given.
+    const figureBySlot = new Map<string, BoundingBox>();
+    for (const [rawKey, rawFigure] of Object.entries(
+      stage2Item?.optionFigures ?? {},
+    )) {
+      const figure = rawFigure ? asBoundingBox(rawFigure) : undefined;
+      if (!figure) continue;
+      const label = cleanOptionLabel(rawKey);
+      const direct = OPTION_SLOTS.find(
+        (slot) => slot.toLowerCase() === rawKey.trim().toLowerCase(),
+      );
+      const target =
+        (label ? slotByLabel.get(label.toLowerCase()) : undefined) ??
+        (direct && optionSlots.has(direct) ? direct : undefined);
+      if (!target) {
+        console.warn(
+          `[v3-ocr] Stage-2 reported a figure for option ${JSON.stringify(rawKey)}` +
+            ` but stage 1 has no such option; ignoring.` +
+            ` Stage-2 optionFigures: ${JSON.stringify(stage2Item?.optionFigures)}`,
+        );
         continue;
       }
-      const stage2Figure = stage2Item?.optionFigures?.[key];
-      const figure = stage2Figure ? asBoundingBox(stage2Figure) : null;
-      mergedOptions[key] = figure
-        ? { text: option.text, figure }
-        : { text: option.text };
+      if (figureBySlot.has(target)) {
+        console.warn(
+          `[v3-ocr] Stage-2 reported more than one figure for option ${target}; keeping the first.`,
+        );
+        continue;
+      }
+      figureBySlot.set(target, figure);
     }
-    return Object.keys(mergedOptions).length > 0 ? mergedOptions : undefined;
-  };
 
+    const merged = options.map((option, index) => {
+      const slot = slots[index];
+      const key = slot < OPTION_SLOTS.length ? OPTION_SLOTS[slot] : undefined;
+      const figure = key ? figureBySlot.get(key) : undefined;
+      return {
+        label: option.label ?? null,
+        ...(option.text !== undefined ? { text: option.text } : {}),
+        ...(option.isCorrect === true ? { isCorrect: true } : {}),
+        ...(option.correctReason ? { correctReason: option.correctReason } : {}),
+        ...(figure ? { figure } : {}),
+      };
+    });
+
+    return merged.length > 0 ? merged : undefined;
+  };
   const mergedEntities: SuperEntity[] = stage1.entities.map((entity) => {
     const stage2Item = takeStage2(entity);
 
@@ -1366,7 +1491,6 @@ export function mergeStage1AndStage2(
     // merged entity list is already in that order, and this is the record of
     // which order was chosen.
     pageMeta: stage1.pageMeta,
-    pageNo: stage1.pageNo,
     isRelevant: stage1.isRelevant,
     pageKind: stage1.pageKind ?? inferPageKind(stage1.entities),
     boundary: {
@@ -1390,28 +1514,6 @@ export function mergeStage1AndStage2(
  * best-effort parse yields the empty boundary (nothing is cut, nothing is
  * labelled) rather than inventing an edge.
  */
-/**
- * Projects stage-1's edge check onto the hint shape the stitcher consumes
- * (`PageHints` in ./types). The check is optional output, so an older parse or
- * a model slip yields null rather than failing the page — hints only ever
- * corroborate, and a missing hint is simply no corroboration.
- */
-export function hintsFromPartial(
-  parsed: PartialPageParseResult | null | undefined,
-): {
-  topContinuesPrevious: boolean;
-  bottomIsCut: boolean;
-  confidence: "low" | "medium" | "high";
-} | null {
-  const edgeCheck = parsed?.edgeCheck;
-  if (!edgeCheck) return null;
-  return {
-    topContinuesPrevious: edgeCheck.topContinuesPrevious,
-    bottomIsCut: edgeCheck.bottomIsCut,
-    confidence: edgeCheck.confidence ?? "low",
-  };
-}
-
 export function boundaryFromPartial(
   parsed: PartialPageParseResult | null | undefined,
 ): PageBoundary {

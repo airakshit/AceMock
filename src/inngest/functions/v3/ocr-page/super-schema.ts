@@ -15,7 +15,11 @@ import {
   CONTINUATION_KINDS,
   PAGE_KINDS,
   PAGE_LAYOUTS,
+  OPTION_CORRECT_REASONS,
+  cleanOptionLabel,
   entityIssueSchema,
+  normalizeAnswerKey,
+  normalizeOptionCorrectReason,
 } from "./partial-schemas";
 
 export type { EntityIssue, PageKind, PageLayout } from "./partial-schemas";
@@ -60,33 +64,25 @@ const richContentSchema = contentWithFiguresSchema.extend({
   answerValue: z.union([z.string(), z.number()]).optional(),
 });
 
-const superOptionsSchema = z.object({
-  A: z
-    .object({
-      text: z.string().optional(),
-      figure: boundingBoxSchema.optional(),
-    })
+const superOptionSchema = z.object({
+  /** Printed marker cleaned to its bare label ("(b)." -> "B"; a bullet -> null). */
+  label: z
+    .preprocess((value) => cleanOptionLabel(value), z.string().nullable())
     .optional(),
-  B: z
-    .object({
-      text: z.string().optional(),
-      figure: boundingBoxSchema.optional(),
-    })
-    .optional(),
-  C: z
-    .object({
-      text: z.string().optional(),
-      figure: boundingBoxSchema.optional(),
-    })
-    .optional(),
-  D: z
-    .object({
-      text: z.string().optional(),
-      figure: boundingBoxSchema.optional(),
-    })
-    .optional(),
+  text: z.string().optional(),
+  /** True when the page itself marks this option as the correct answer. */
+  isCorrect: z.boolean().optional(),
+  /** WHY this option was read as the answer (see OPTION_CORRECT_REASONS). */
+  correctReason: z
+    .preprocess(
+      (value) => normalizeOptionCorrectReason(value),
+      z.enum(OPTION_CORRECT_REASONS).optional(),
+    ),
+  /** Stage-2 bounding box of this option's own diagram, when it has one. */
+  figure: boundingBoxSchema.optional(),
 });
 
+const superOptionsSchema = z.array(superOptionSchema).optional();
 export const superPassageSchema = z.object({
   text: z.string(),
   /** Printed label chain of the first question the passage covers. */
@@ -115,13 +111,18 @@ export const superEntitySchema = z.object({
   question: richContentSchema.optional(),
   solution: richContentSchema.optional(),
   options: superOptionsSchema.optional(),
-  answerKey: z.enum(["A", "B", "C", "D"]).optional(),
+  answerKey: z
+    .preprocess((value) => normalizeAnswerKey(value), z.enum(["A", "B", "C", "D"]).optional()),
   /**
-   * Final content issues for this entity after the stage-1 / stage-2 merge:
-   *  - `missing_figure`: a figure is required but none was resolved here
-   *    (mirrors `figureNotFound`).
-   *  - `incomplete_text`: the text reads as cut off / lacking context; the
-   *    post-stitch context pass re-tries it and states resolved/unresolved.
+   * Final content issues for this entity after the stage-1 / stage-2 merge —
+   * exactly the codes of `ENTITY_ISSUES`:
+   *  - the six stage-1 text codes (`missing_question_text`,
+   *    `incomplete_question_text`, `missing_solution_text`,
+   *    `incomplete_solution_text`, `missing_option_text`,
+   *    `incomplete_option_text`), carried through unchanged because stage 2
+   *    has no evidence about text;
+   *  - `missing_figure`: stage 2 requires a figure here but none was
+   *    resolved (mirrors `figureNotFound`, so the two can never disagree);
    */
   issues: z.array(entityIssueSchema).optional(),
   /**
@@ -157,10 +158,10 @@ export const superFragmentSchema = superEntitySchema
    * can tell the remainder of one option's text from a further whole option,
    * and so the chosen binding evidence is recorded on the page.
    */
-  .extend({ continues: z.enum(CONTINUATION_KINDS).optional() });
+  .extend({ continues: z.array(z.enum(CONTINUATION_KINDS)).optional() });
 
 export type SuperFragment = z.infer<typeof superFragmentSchema>;
-export type SuperContinuationKind = NonNullable<SuperFragment["continues"]>;
+export type SuperContinuationKind = (typeof CONTINUATION_KINDS)[number];
 
 /**
  * PAGE-TOP boundary. `cutoff` says the page opens mid-content. A labelled
@@ -225,7 +226,6 @@ const superPageSectionsSchema = z.object({
 export const superPageSchema = z.object({
   /** Layout + reading order, decided by stage 1 before extraction. */
   pageMeta: superPageMetaSchema.optional(),
-  pageNo: z.number().optional(),
   isRelevant: z.boolean(),
   /**
    * Page classification emitted by stage 1 and carried through the merge.
@@ -251,8 +251,8 @@ export type Subject =
   | "comprehension";
 export type ContentWithFigures = z.infer<typeof contentWithFiguresSchema>;
 export type RichContent = z.infer<typeof richContentSchema>;
-export type SuperOptions = z.infer<typeof superOptionsSchema>;
-export type OptionContent = NonNullable<SuperOptions["A"]>;
+export type SuperOptions = NonNullable<z.infer<typeof superOptionsSchema>>;
+export type OptionContent = SuperOptions[number];
 export type SuperEntity = z.infer<typeof superEntitySchema>;
 export type SuperPageSection = z.infer<typeof superPageSectionsSchema>;
 export type StructuredPageParseResult = z.infer<typeof superPageSchema>;
