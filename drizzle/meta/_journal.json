@@ -197,6 +197,13 @@
       "when": 1793428205624,
       "tag": "0027_third_wallflower",
       "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1797268186288,
+      "tag": "0028_low_stephen_strange",
+      "breakpoints": true
     }
   ]
 }
