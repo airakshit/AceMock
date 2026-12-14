@@ -13,11 +13,13 @@ export type FileRecoveryAction =
   | "resume"
   /** No valid TUS resource — start a fresh upload (same storagePath, upsert). */
   | "reupload"
+  /** Bytes are in storage — server verifies the object and commits the file. */
+  | "verify-commit"
   /** File is terminal — nothing to do. */
   | "skip";
 
 export interface RecoveryFileSnapshot {
-  uploadStatus: FileUploadStatus;
+  uploadStatus: FileUploadStatus | "completed";
   /** Stored TUS resource reference (may be missing for pending files). */
   uploadRef: string | null | undefined;
   /** True when uploadRefCreatedAt is inside the provider's TUS lifetime. */
@@ -34,7 +36,12 @@ export function decideFileRecoveryAction(
   snapshot: RecoveryFileSnapshot,
   probe: TusProbeOutcome,
 ): FileRecoveryAction {
-  if (snapshot.uploadStatus === "uploaded") return "skip";
+  // `completed` is the fully committed terminal state. The DB enum currently
+  // exposes `uploaded` as the terminal value, so accept both until rows are
+  // migrated/backfilled.
+  if ((snapshot.uploadStatus as string) === "completed") return "skip";
+
+  if (snapshot.uploadStatus === "uploaded") return "verify-commit";
 
   if (snapshot.uploadStatus === "uploading") {
     const mayProbe =

@@ -27,6 +27,7 @@ import {
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import type { DocumentFileItem } from "../schemas";
+import { createClientFileId } from "../uploads/upload-identifiers";
 import { captureFileHandleFromDropItem } from "../uploads/upload-session-storage";
 import type { FileProgressState } from "../uploads/upload.types";
 import { formatBytes } from "../utils";
@@ -232,7 +233,7 @@ export function FileDropzone({
       handlePromises.map((promise) => promise.catch(() => null)),
     ).then((resolvedHandles) => {
       const newItems: DocumentFileItem[] = fileList.map((file, index) => ({
-        clientFileId: crypto.randomUUID(),
+        clientFileId: createClientFileId(),
         file,
         fileHandle: resolvedHandles[index] ?? null,
       }));

@@ -83,8 +83,9 @@ export function DocumentCard({
   const {
     startResume,
     isResumeBusy,
-    activeDocumentId,
+    activeDocumentIds,
     uploadStatesByServerFileId,
+    progressByDocumentId,
     totalProgress,
     pauseFile,
     resumeFile,
@@ -160,7 +161,7 @@ export function DocumentCard({
   // -----------------------------------------------------------------------
   const mode = resolveDocumentCardMode({
     documentId: document.documentId,
-    activeDocumentId,
+    activeDocumentIds,
     isResumingThisDocument:
       isStartingResume || resumeTarget?.documentId === document.documentId,
   });
@@ -225,7 +226,9 @@ export function DocumentCard({
         return;
       }
 
-      setProcessingStatus(res.data.document.processingStatus);
+      setProcessingStatus(
+        res.data.document.processingStatus as DocumentProcessingStatus,
+      );
       setFiles(res.data.document.files);
       onDocumentUpdated?.(res.data.document);
       toast.success("Document status refreshed");
@@ -775,7 +778,9 @@ export function DocumentCard({
                 isLiveMode
                   ? {
                       statesByServerFileId: uploadStatesByServerFileId,
-                      totalProgress,
+                      totalProgress:
+                        progressByDocumentId[document.documentId] ??
+                        totalProgress,
                       resumeTarget,
                       onPauseAll: pauseAll,
                       onResumeAll: resumeAll,

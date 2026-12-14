@@ -14,6 +14,9 @@ export const DocumentFileSearchSchema = z.object({
   storagePath: z.string(),
   uploadStatus: z.enum(fileUploadStatusEnum.enumValues),
   contentProbe: z.string().nullable(),
+  storageKey: z.string().nullable().optional(),
+  attemptNo: z.number().optional(),
+  contentSha256: z.string().nullable().optional(),
 });
 
 export const DocumentUploadSessionSearchSchema = z.object({
@@ -22,6 +25,8 @@ export const DocumentUploadSessionSearchSchema = z.object({
   lastHeartbeatAt: z.date(),
   recoveryExpiresAt: z.date(),
   progress: z.record(z.string(), z.union([z.number(), z.unknown()])).nullable(),
+  /** Monotonic lease epoch; present once the v2 lease protocol is active. */
+  leaseEpoch: z.number().optional(),
 });
 
 export const DocumentSearchSchema = z.object({

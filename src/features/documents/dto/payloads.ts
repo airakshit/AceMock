@@ -9,12 +9,18 @@ interface UploadFilePayload {
   size: number;
   mimeType: string;
   contentProbe: string;
+  /** Whole-file SHA-256 (v2 identity; `contentProbe` kept for compatibility). */
+  contentSha256?: string;
 }
 
 export interface CreateDocumentActionPayload {
   title: string;
   description?: string;
   files: UploadFilePayload[];
+  /** Lease owner for the created upload session (per tab load). */
+  clientId?: string;
+  /** Repeat-safe create key, held in sessionStorage until success. */
+  idempotencyKey?: string;
 }
 
 export interface DocumentSearchQueryPayload {
@@ -51,6 +57,8 @@ export interface GetUploadSessionStatusActionPayload {
 
 export interface ResumeDocumentUploadActionPayload {
   documentId: string;
+  /** Lease owner for the resumed session (per tab load). */
+  clientId?: string;
 }
 
 export interface CompleteDocumentFileUploadActionPayload {
@@ -70,6 +78,8 @@ export interface CancelUploadSessionActionPayload {
   sessionId: string;
   /** Lease epoch held by the caller (v2 single-writer protocol). */
   leaseEpoch: number;
+  /** Lease owner (per tab load). */
+  clientId?: string;
 }
 
 export interface CancelUploadFileActionPayload {
@@ -77,6 +87,8 @@ export interface CancelUploadFileActionPayload {
   documentFileId: string;
   /** Lease epoch held by the caller (v2 single-writer protocol). */
   leaseEpoch: number;
+  /** Lease owner (per tab load). */
+  clientId?: string;
 }
 
 export interface ProcessDocumentActionPayload {

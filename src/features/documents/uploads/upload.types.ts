@@ -19,6 +19,17 @@ export interface DocumentUploadMeta extends Meta {
   sessionId?: string;
 
   /**
+   * 1-based transfer attempt counter. A retry gets a new attempt number while
+   * reusing the same server file row.
+   */
+  attemptNo?: number;
+
+  /**
+   * Cache-Control lifetime for the stored object (seconds as a string).
+   */
+  cacheControl?: string;
+
+  /**
    * Owning document (set when credentials are attached) — the upload
    * runtime keys heartbeats, finalization and blob cleanup on this.
    */

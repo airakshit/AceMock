@@ -4,63 +4,83 @@
  * Metadata-only IndexedDB persistence for upload sessions.
  *
  * The browser NEVER stores file bytes here — only identity metadata
- * (server ids, probes, sizes, names) plus an optional File System Access
- * handle captured at pick time (Chromium: drag & drop). Restorable File
- * objects are re-obtained through that handle; everything else falls back
- * to the user re-selecting the file, verified by content probe.
+ * (server ids, sizes, names, SHA-256) plus an optional File System Access
+ * handle captured at pick time (Chromium: drag & drop / picker). Restorable
+ * File objects are re-obtained through that handle; everything else falls
+ * back to the user re-selecting the file, verified by whole-file SHA-256.
  *
- * Keyed by documentId — the same document has exactly one attempt worth
- * storing (the active session).
+ * Storage is OPTIONAL: private windows, disabled storage and quota failures
+ * all degrade to "no resume metadata" instead of breaking uploads.
+ *
+ * Records are scoped by `userId`. A record written by another account is
+ * ignored on read and never joined into the current user's session.
  */
 
-export interface PersistedSessionFile {
+export interface StoredUploadFile {
   /** document_files.id (server-side identity). */
-  documentFileId: string;
-  /** Client-side identity used inside Uppy meta. */
-  clientFileId: string;
-  filename: string;
-  mimeType: string;
-  fileSize: number;
-  /** Original File.lastModified — kept for handle-sourced re-hydration. */
+  fileId: string;
+  /** 1-based transfer attempt counter for this file. */
+  attemptNo: number;
+  name: string;
+  size: number;
+  /** MIME type captured at pick time. */
+  type: string;
+  /** Original File.lastModified — used for handle-sourced re-hydration. */
   lastModified: number;
-  /** Deterministic storage path in the bucket. */
-  storagePath: string;
-  /** Content fingerprint (see upload-probe.ts). */
-  contentProbe: string;
+  /** Whole-file SHA-256 (lowercase hex). The only trusted identity. */
+  sha256: string;
   /**
-   * File System Access handle captured on drag & drop (Chromium only).
-   * null when nothing was capturable → the re-select fallback is used.
+   * File System Access handle captured on drop/pick (Chromium only).
+   * null/undefined when nothing was capturable → re-select fallback.
    */
-  fileHandle: FileSystemFileHandle | null;
+  handle?: FileSystemFileHandle | null;
 }
 
-export interface PersistedUploadSessionRecord {
+export interface StoredUpload {
+  /** Owner. Records for another user are ignored by every read path. */
+  userId: string;
   documentId: string;
   sessionId: string;
-  title: string;
-  description: string | null;
-  createdAt: number;
+  title?: string;
+  description?: string | null;
+  createdAt?: number;
+  /** Last time the record was refreshed from server truth. */
   updatedAt: number;
-  files: PersistedSessionFile[];
+  files: StoredUploadFile[];
 }
 
 const DB_NAME = "ace-doc-upload-sessions";
-const DB_VERSION = 1;
-const STORE_NAME = "sessions";
+const DB_VERSION = 2;
+const STORE_NAME = "uploads";
 
-function openDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+function indexedDbAvailable(): boolean {
+  try {
+    return typeof indexedDB !== "undefined" && indexedDB !== null;
+  } catch {
+    return false;
+  }
+}
+
+function openDatabase(): Promise<IDBDatabase | null> {
+  if (!indexedDbAvailable()) return Promise.resolve(null);
+
+  return new Promise((resolve) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
 
     request.onupgradeneeded = () => {
       const db = request.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME, { keyPath: "documentId" });
+      // The v1 store keyed by documentId without a user scope. Metadata is
+      // cheap and disposable: drop it rather than trying to migrate.
+      if (db.objectStoreNames.contains(STORE_NAME)) {
+        db.deleteObjectStore(STORE_NAME);
       }
+      db.createObjectStore(STORE_NAME, { keyPath: "documentId" });
     };
 
     request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    // Never reject: a broken/blocked IndexedDB must not fail an upload.
+    request.onerror = () => resolve(null);
+    request.onblocked = () => resolve(null);
   });
 }
 
@@ -78,61 +98,93 @@ function runRequest<T>(
   });
 }
 
-export async function saveSessionRecord(
-  record: PersistedUploadSessionRecord,
-): Promise<void> {
-  const db = await openDatabase();
+/** Persists (or replaces) the metadata record for a document. Best-effort. */
+export async function saveStoredUpload(upload: StoredUpload): Promise<void> {
+  let db: IDBDatabase | null = null;
   try {
-    await runRequest(db, "readwrite", (store) => store.put(record));
+    db = await openDatabase();
+    if (!db) return;
+    await runRequest(db, "readwrite", (store) => store.put(upload));
+  } catch (error) {
+    console.warn("[upload-session-storage] save failed (ignored):", error);
   } finally {
-    db.close();
-  }
-}
-
-export async function loadSessionRecord(
-  documentId: string,
-): Promise<PersistedUploadSessionRecord | null> {
-  const db = await openDatabase();
-  try {
-    const record = await runRequest(
-      db,
-      "readonly",
-      (store) => store.get(documentId) as IDBRequest<PersistedUploadSessionRecord | undefined>,
-    );
-    return record ?? null;
-  } finally {
-    db.close();
-  }
-}
-
-export async function deleteSessionRecord(documentId: string): Promise<void> {
-  const db = await openDatabase();
-  try {
-    await runRequest(db, "readwrite", (store) => store.delete(documentId));
-  } finally {
-    db.close();
+    db?.close();
   }
 }
 
 /**
- * Purges persisted sessions for documents the server no longer lists —
- * e.g. deleted by the user or reclaimed by the abandonment cron. Called
- * by the documents list after each fetch (same spirit as the v1 sweep,
- * but metadata-only now).
+ * Loads the metadata record for a document. Returns null when the record is
+ * missing, malformed, or owned by a different user.
  */
-export async function sweepSessionRecords(
-  knownDocumentIds: string[],
-): Promise<void> {
-  const known = new Set(knownDocumentIds);
-  const db = await openDatabase();
+export async function loadStoredUpload(
+  documentId: string,
+  userId: string,
+): Promise<StoredUpload | null> {
+  let db: IDBDatabase | null = null;
   try {
-    const allKeys = await runRequest(
+    db = await openDatabase();
+    if (!db) return null;
+
+    const record = await runRequest(
       db,
       "readonly",
-      (store) => store.getAllKeys() as IDBRequest<IDBValidKey[]>,
+      (store) =>
+        store.get(documentId) as IDBRequest<StoredUpload | undefined>,
     );
 
-    const staleKeys = allKeys.filter((key) => !known.has(String(key)));
+    if (!record) return null;
+    if (!record.userId || record.userId !== userId) return null;
+
+    return record;
+  } catch (error) {
+    console.warn("[upload-session-storage] load failed (ignored):", error);
+    return null;
+  } finally {
+    db?.close();
+  }
+}
+
+export async function deleteStoredUpload(documentId: string): Promise<void> {
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openDatabase();
+    if (!db) return;
+    await runRequest(db, "readwrite", (store) => store.delete(documentId));
+  } catch (error) {
+    console.warn("[upload-session-storage] delete failed (ignored):", error);
+  } finally {
+    db?.close();
+  }
+}
+
+/**
+ * Purges this user's records for documents the server no longer lists —
+ * e.g. deleted by the user or reclaimed by the abandonment cron. Called by
+ * the documents list after each fetch.
+ */
+export async function sweepStoredUploads(
+  knownDocumentIds: string[],
+  userId: string,
+): Promise<void> {
+  const known = new Set(knownDocumentIds);
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openDatabase();
+    if (!db) return;
+
+    const records = await runRequest(
+      db,
+      "readonly",
+      (store) => store.getAll() as IDBRequest<StoredUpload[]>,
+    );
+
+    const staleKeys = records
+      .filter(
+        (record) =>
+          record.userId === userId && !known.has(record.documentId),
+      )
+      .map((record) => record.documentId);
+
     if (staleKeys.length === 0) return;
 
     await runRequest(db, "readwrite", (store) => {
@@ -142,8 +194,27 @@ export async function sweepSessionRecords(
       }
       return lastRequest as IDBRequest<undefined>;
     });
+  } catch (error) {
+    console.warn("[upload-session-storage] sweep failed (ignored):", error);
   } finally {
-    db.close();
+    db?.close();
+  }
+}
+
+/**
+ * Wipes EVERY stored upload record. Called on sign-out so a different account
+ * on the same browser can never inherit server ids or FS handles.
+ */
+export async function clearStoredUploads(): Promise<void> {
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openDatabase();
+    if (!db) return;
+    await runRequest(db, "readwrite", (store) => store.clear());
+  } catch (error) {
+    console.warn("[upload-session-storage] clear failed (ignored):", error);
+  } finally {
+    db?.close();
   }
 }
 

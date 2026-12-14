@@ -29,7 +29,13 @@ import { CreateDocumentActionPayload } from "../dto/payloads";
 import { CreateDocumentActionResponse } from "../dto/results";
 import { ServerActionResult } from "@/features/shared/actions/types";
 import { useDocumentUploaderContext } from "../uploads/document-uploader-provider";
-import { computeContentProbe } from "../uploads/upload-probe";
+import { computeFileSha256 } from "../uploads/upload-probe";
+import {
+  clearIdempotencyKey,
+  CREATE_DOCUMENT_IDEMPOTENCY_SCOPE,
+  getClientId,
+  getOrCreateIdempotencyKey,
+} from "../uploads/upload-identifiers";
 
 /** Window event that makes the documents list refetch (see YourDocuments). */
 const DOCUMENTS_REFRESH_EVENT = "documents:refresh";
@@ -108,7 +114,8 @@ export function DocumentForm({
     setIsCreatingDoc(true);
     try {
       for (const item of data.files) {
-        probes.set(item.clientFileId, await computeContentProbe(item.file));
+        const sha256 = await computeFileSha256(item.file);
+        probes.set(item.clientFileId, sha256);
         fileHandles.set(item.clientFileId, item.fileHandle ?? null);
       }
 
@@ -119,19 +126,29 @@ export function DocumentForm({
         name: item.file.name,
         size: item.file.size,
         mimeType: item.file.type || "application/pdf",
+        // `contentProbe` is the legacy alias kept until the server contract
+        // is fully v2; both carry the whole-file SHA-256.
         contentProbe: probes.get(item.clientFileId) ?? "",
+        contentSha256: probes.get(item.clientFileId) ?? "",
       }));
 
       const result = await onSumbitAction({
         title: data.title,
         description: data.description,
         files: filePayloads,
+        clientId: getClientId(),
+        idempotencyKey: getOrCreateIdempotencyKey(
+          CREATE_DOCUMENT_IDEMPOTENCY_SCOPE,
+        ),
       });
 
       if (!result.success) {
         toast.error(result.error.message);
         return;
       }
+
+      // The create is committed; a later form submission is a new intent.
+      clearIdempotencyKey(CREATE_DOCUMENT_IDEMPOTENCY_SCOPE);
 
       /**
        * 1. Automatically close the form and reset it immediately now that
@@ -167,6 +184,7 @@ export function DocumentForm({
         probes,
         fileHandles,
         credentials: result.data.files,
+        leaseEpoch: result.data.session.leaseEpoch ?? 0,
         onLocked: () => {},
       })
         .then((started) => {

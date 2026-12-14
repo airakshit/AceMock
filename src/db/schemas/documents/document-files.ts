@@ -59,6 +59,13 @@ export const documentFiles = pgTable(
      */
     storageKey: text("storage_key"),
 
+    /**
+     * Legacy partial content probe. Kept alongside `content_sha256` while
+     * older rows/read paths are backfilled; new uploads write the full
+     * SHA-256 to both columns.
+     */
+    contentProbe: text("content_probe"),
+
     /** Whole-file SHA-256 of the original bytes (identity for re-select). */
     contentSha256: text("content_sha256"),
 

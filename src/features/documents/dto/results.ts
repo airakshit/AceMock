@@ -69,12 +69,38 @@ export interface ToUploadFilesResponse {
   uploadStatus: FileUploadStatus;
 }
 
+/**
+ * One per-file entry in the server-owned recovery plan. The server has
+ * already applied the recovery decision table (including HEAD probes), so the
+ * client only executes `action` mechanically.
+ */
+export interface DocumentFileRecoveryPlan {
+  serverFileId: string;
+  filename: string;
+  mimeType: string;
+  fileSize: number;
+  contentProbe: string | null;
+  sha256?: string | null;
+  storagePath: string;
+  storageKey?: string | null;
+  attemptNo?: number;
+  action: FileRecoveryAction;
+  /** Fresh, short-lived token minted by the resume action. */
+  token: string | null;
+  /** Existing TUS resource to continue (only for action === "resume"). */
+  uploadRef: string | null;
+  /** Server-confirmed byte offset (only for action === "resume"). */
+  offsetBytes: number | null;
+}
+
 export interface ResumeDocumentUploadActionResponse {
-  documentId: string;
+  document: DocumentDTO;
   sessionId: string;
-  sessionStatus: UploadSessionStatus;
-  recoveryExpiresAt: Date;
-  toUploadFiles: ToUploadFilesResponse;
+  /** Lease epoch granted to this resume attempt. */
+  leaseEpoch?: number;
+  canResume: boolean;
+  reason?: "session-expired" | "no-session" | "session-ended";
+  files: DocumentFileRecoveryPlan[];
 }
 
 export interface CompleteDocumentFileUploadActionResponse {

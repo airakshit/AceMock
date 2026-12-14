@@ -37,10 +37,15 @@ export interface SaveUploadReferenceRouteResponse {
 
 export interface MintUploadTokenRouteResponse {
   fileId: string;
-  uploadRef: string;
+  /** Resolved TUS resource URL for this file (if already known). */
+  uploadRef: string | null;
   token: string;
-  /** Absolute expiry of the freshly minted token. */
-  expiresAt: Date;
+  /**
+   * Token lifetime in seconds. The client derives its own local expiry with
+   * `Date.now() + expiresInSeconds * 1000`, so a wrong device clock cannot
+   * make a fresh token look expired.
+   */
+  expiresInSeconds: number;
 }
 
 export interface CommitFileRouteResponse {

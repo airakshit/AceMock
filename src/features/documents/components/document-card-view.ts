@@ -44,12 +44,12 @@ export type DocumentCardMode = "display" | "uploading" | "resuming";
 
 export function resolveDocumentCardMode(params: {
   documentId: string;
-  /** Document this tab currently coordinates (provider state). */
-  activeDocumentId: string | null;
+  /** Documents this tab currently coordinates (provider state). */
+  activeDocumentIds: readonly string[];
   /** A resume bootstrap/re-select flow is active for this document. */
   isResumingThisDocument: boolean;
 }): DocumentCardMode {
-  if (params.activeDocumentId === params.documentId) return "uploading";
+  if (params.activeDocumentIds.includes(params.documentId)) return "uploading";
   if (params.isResumingThisDocument) return "resuming";
   return "display";
 }
@@ -67,8 +67,10 @@ export function resolveDocumentCardMode(params: {
  */
 export function clientFacingFileStatus(
   status: FileUploadStatus,
-): Exclude<FileUploadStatus, "completed"> {
-  return status === "completed" ? "uploaded" : status;
+): FileUploadStatus {
+  // `completed` is the fully committed state described by UploadFlow.md;
+  // older rows may still carry it while the DB enum catches up.
+  return (status as string) === "completed" ? "uploaded" : status;
 }
 
 export interface DocumentFilesSummary {
@@ -85,9 +87,10 @@ export interface DocumentFilesSummary {
 export function areAllFilesUploaded(files: DocumentFileDTO[]): boolean {
   return (
     files.length > 0 &&
-    files.every(
-      (f) => f.uploadStatus === "uploaded" || f.uploadStatus === "completed",
-    )
+    files.every((f) => {
+      const status = f.uploadStatus as string;
+      return status === "uploaded" || status === "completed";
+    })
   );
 }
 

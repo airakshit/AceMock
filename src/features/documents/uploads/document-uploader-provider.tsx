@@ -8,29 +8,43 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import { toast } from "sonner";
-import {
-  createDocumentUppy,
-} from "./create-uppy";
-import { useDocumentUploader } from "./use-document-uploader";
+import { authClient } from "@/lib/auth/auth-client";
+import { env } from "@/config/env/client";
 import { isProbeVerified } from "./upload-probe";
 import {
-  deleteSessionRecord,
-  loadSessionRecord,
-  saveSessionRecord,
-  sweepSessionRecords,
+  clearIdempotencyKey,
+  createClientFileId,
+  CREATE_DOCUMENT_IDEMPOTENCY_SCOPE,
+  getClientId,
+} from "./upload-identifiers";
+import {
+  clearStoredUploads,
+  deleteStoredUpload,
   ensureFSHandleReadAccess,
   ensureFSHandlesReadAccess,
-  type PersistedUploadSessionRecord,
+  loadStoredUpload,
+  saveStoredUpload,
+  sweepStoredUploads,
+  type StoredUpload,
+  type StoredUploadFile,
 } from "./upload-session-storage";
-import { UploadSessionCoordinator } from "./upload-coordinator";
+import {
+  SessionUploadManager,
+  type SessionFileDescriptor,
+} from "./upload-session-manager";
+import { completeSession } from "./upload-routes";
 import { resumeDocumentUploadAction } from "../actions/resume-document-upload";
-import type { DocumentFileRecoveryPlan } from "../dto/results";
+import type {
+  DocumentFileRecoveryPlan,
+  DocumentFileWithSignedUrls,
+} from "../dto/results";
 import type { FileRecoveryAction } from "../types";
-import type { SignedUrlResponseObject } from "@/features/shared/storage-service";
 import type { DocumentFileItem } from "../schemas";
+import type { FileProgressState } from "./upload.types";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -39,12 +53,13 @@ import type { DocumentFileItem } from "../schemas";
 export interface ResumableFileView {
   clientFileId: string;
   serverFileId: string;
-  storagePath: string;
+  storageKey: string;
+  attemptNo: number;
   filename: string;
   mimeType: string;
   fileSize: number;
-  /** Server-expected content probe (re-select verification). */
-  contentProbe: string | null;
+  /** Whole-file SHA-256 the re-selected file must match. */
+  sha256: string | null;
   /** Server recovery plan for this file. */
   action: FileRecoveryAction;
   /** Fresh, short-lived token minted by the resume server action. */
@@ -58,6 +73,8 @@ export interface ResumableFileView {
    * null when it must be re-selected by the user.
    */
   file: File | null;
+  /** Persisted handle, carried forward on refresh so restores keep working. */
+  handle?: FileSystemFileHandle | null;
 }
 
 export interface ResumeTarget {
@@ -65,47 +82,38 @@ export interface ResumeTarget {
   sessionId: string;
   title: string;
   description: string | null;
-  /** Files (with restored blobs) already enqueued into the fresh Uppy batch. */
+  /** Files (with restored blobs) already enqueued into the session. */
   files: ResumableFileView[];
-  /** Files whose content could not be restored — need a probe-verified re-select. */
+  /** Files whose content could not be restored — need a SHA-256 re-select. */
   filesNeedingReselect: ResumableFileView[];
   /** Files the server transferred/committed already; resume skips them. */
   skippedServerFileIds: string[];
 }
 
-export type UploaderContextValue = ReturnType<typeof useDocumentUploader> & {
+export type UploaderContextValue = {
   /** Set while a resume session is being bootstrapped. */
   isResumeBusy: boolean;
-  /**
-   * The document whose upload session THIS tab currently coordinates
-   * (null when this tab owns no live upload). Cards use it to decide
-   * whether they render live progress or pure server data.
-   */
-  activeDocumentId: string | null;
-  /**
-   * Non-null while a resumed session has files pending re-selection —
-   * cleared when the session's coordinator finishes. The re-select UI's
-   * data source (its host component is decided by the view layer).
-   */
+  /** Every document actively transferring in this tab. */
+  activeDocumentIds: string[];
+  /** Non-null while a resumed session has files pending re-selection. */
   resumeTarget: ResumeTarget | null;
   startResume: (documentId: string) => Promise<void>;
-  /**
-   * Attaches a user-reselected File to one of the session's files and
-   * immediately continues the upload. The file must pass the content-probe
-   * check — filename/size matches alone are never trusted.
-   */
   attachReselectedFile: (view: ResumableFileView, file: File) => Promise<void>;
-  /**
-   * Creates + starts the server-owned session for a brand-new document
-   * (called after createDocumentAction succeeded; the provider owns
-   * IndexedDB persistence, the Web Lock and the coordinator).
-   */
   beginUploadSession: (params: BeginUploadSessionParams) => Promise<boolean>;
-  /**
-   * Lets the documents list pass known doc ids through, so persisted
-   * sessions for deleted/cron-cleaned documents get purged from IndexedDB.
-   */
   notifyKnownDocuments: (documentIds: string[]) => void;
+
+  uploadStates: Record<string, FileProgressState>;
+  uploadStatesByServerFileId: Record<string, FileProgressState>;
+  progressByDocumentId: Record<string, number>;
+  totalProgress: number;
+
+  removeFile: (clientFileId: string) => void;
+  pauseFile: (clientFileId: string) => void;
+  resumeFile: (clientFileId: string) => void;
+  retryFile: (clientFileId: string) => void;
+  pauseAll: () => void;
+  resumeAll: () => void;
+  retryAll: () => void;
 };
 
 export interface BeginUploadSessionParams {
@@ -114,12 +122,24 @@ export interface BeginUploadSessionParams {
   title: string;
   description: string | null;
   files: DocumentFileItem[];
-  /** Content probe per clientFileId, computed before the create action. */
+  /** Whole-file SHA-256 per clientFileId, computed before the create action. */
   probes: Map<string, string>;
-  /** File System Access handles per clientFileId (drag & drop, Chromium). */
+  /** File System Access handles per clientFileId (drop/picker, Chromium). */
   fileHandles: Map<string, FileSystemFileHandle | null>;
-  credentials: SignedUrlResponseObject[];
-  onLocked: () => void;
+  credentials: DocumentFileWithSignedUrls[];
+  /** Lease epoch granted by the create action (0 until server v2 lands). */
+  leaseEpoch?: number;
+  onLocked?: () => void;
+}
+
+interface PendingResumeSession {
+  userId: string;
+  documentId: string;
+  sessionId: string;
+  leaseEpoch: number;
+  title: string;
+  description: string | null;
+  createdAt: number;
 }
 
 const DocumentUploaderContext = createContext<UploaderContextValue | null>(
@@ -130,41 +150,23 @@ const DocumentUploaderContext = createContext<UploaderContextValue | null>(
 // Helpers
 // ---------------------------------------------------------------------------
 
-function toCredential(
-  plan: {
-    serverFileId: string;
-    storagePath: string;
-    token: string;
-  },
-  clientFileId: string,
-): SignedUrlResponseObject {
-  return {
-    fileId: plan.serverFileId,
-    clientFileId,
-    storagePath: plan.storagePath,
-    token: plan.token,
-    signedUrl: "",
-  };
-}
-
 /**
  * Rehydrates a File for a recovery-plan entry from the persisted File
- * System Access handle, re-verifying content with the probe (the file on
+ * System Access handle, re-verifying the whole-file SHA-256 (the file on
  * disk may have changed since the session started).
  */
 async function restoreFileViaHandle(
   plan: DocumentFileRecoveryPlan,
+  expectedSha256: string | null,
   handle: FileSystemFileHandle | null,
 ): Promise<File | null> {
   if (!handle) return null;
 
   try {
     /**
-     * MDN query → request → getFile pattern (see UploadFlow.md):
-     * Chromium reverts access to a persisted handle after every page
-     * load, and calling getFile() directly in that state throws
-     * "The request is not allowed by the user agent or the platform in
-     * the current context". Query → request (inside the Resume click
+     * MDN query → request → getFile pattern: Chromium reverts access to a
+     * persisted handle after every page load, and calling getFile() directly
+     * in that state throws. Query → request (inside the Resume click
      * gesture) → only then getFile().
      */
     if (!(await ensureFSHandleReadAccess(handle))) {
@@ -173,11 +175,10 @@ async function restoreFileViaHandle(
 
     let file = await handle.getFile();
 
-    // Cheap sanity: exact size drift means the identity probe WILL fail —
-    // skip the hashing and go straight to the re-select fallback.
+    // Cheap sanity: exact size drift means the hash WILL fail — skip hashing.
     if (file.size !== plan.fileSize) return null;
 
-    if (!(await isProbeVerified(file, plan.contentProbe))) return null;
+    if (!(await isProbeVerified(file, expectedSha256))) return null;
 
     // Present the original name to Uppy (handles expose on-disk names).
     if (file.name !== plan.filename) {
@@ -194,70 +195,130 @@ async function restoreFileViaHandle(
   }
 }
 
+function viewToDescriptor(view: ResumableFileView): SessionFileDescriptor {
+  if (!view.file) {
+    throw new Error("Cannot build a descriptor for a file without bytes.");
+  }
 
+  return {
+    clientFileId: view.clientFileId,
+    file: view.file,
+    serverFileId: view.serverFileId,
+    attemptNo: view.attemptNo,
+    storageKey: view.storageKey,
+    token: view.token,
+    uploadUrl: view.action === "resume" ? view.uploadRef : null,
+  };
+}
+
+function buildRecordFromViews(
+  pending: PendingResumeSession,
+  views: ResumableFileView[],
+): StoredUpload {
+  return {
+    userId: pending.userId,
+    documentId: pending.documentId,
+    sessionId: pending.sessionId,
+    title: pending.title,
+    description: pending.description,
+    createdAt: pending.createdAt,
+    updatedAt: Date.now(),
+    files: views.map<StoredUploadFile>((view) => ({
+      fileId: view.serverFileId,
+      attemptNo: view.attemptNo,
+      name: view.filename,
+      size: view.fileSize,
+      type: view.mimeType,
+      lastModified: view.file?.lastModified ?? 0,
+      sha256: view.sha256 ?? "",
+      handle: view.handle ?? null,
+    })),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Provider
+// ---------------------------------------------------------------------------
 
 export function DocumentUploaderProvider({
   children,
 }: {
   children: ReactNode;
 }) {
-  /**
-   * IMPORTANT: Uppy must only be created once — this provider owns the
-   * single instance for the whole documents view.
-   */
-  const [uppy] = useState(createDocumentUppy);
+  const sessionQuery = authClient.useSession();
+  const userId = sessionQuery.data?.user?.id ?? null;
+
+  const [manager] = useState(
+    () =>
+      new SessionUploadManager({
+        onError: (message) => toast.error(message),
+        onLockUnavailable: () =>
+          toast.error(
+            "This upload is already running in another browser tab.",
+          ),
+        onCompleted: () => {},
+      }),
+  );
+
+  const snapshot = useSyncExternalStore(
+    manager.subscribe,
+    manager.getSnapshot,
+    manager.getSnapshot,
+  );
 
   const [resumeTarget, setResumeTarget] = useState<ResumeTarget | null>(null);
   const [isResumeBusy, setIsResumeBusy] = useState(false);
-  /**
-   * The document whose upload session THIS tab currently coordinates
-   * (create or resume). The document card reads this to flip into its
-   * live "uploading" mode; cleared when the coordinator finishes.
-   */
-  const [activeDocumentId, setActiveDocumentId] = useState<string | null>(
-    null,
-  );
 
-  const uploader = useDocumentUploader(uppy);
-
-  const coordinatorRef = useRef<UploadSessionCoordinator | null>(null);
-  const sessionMetaRef = useRef<{
-    documentId: string;
-    sessionId: string;
-    title: string;
-    description: string | null;
-  } | null>(null);
+  const userIdRef = useRef<string | null>(userId);
+  const previousUserIdRef = useRef<string | null>(null);
   const isResumeBusyRef = useRef(false);
+  const pendingResumeRef = useRef<PendingResumeSession | null>(null);
+
+  useEffect(() => {
+    userIdRef.current = userId;
+
+    const previous = previousUserIdRef.current;
+    if (previous && previous !== userId) {
+      // Signed out (or switched accounts) in the same tab: never let the next
+      // account inherit server ids, idempotency keys or FS handles. Stop the
+      // old sessions first so no heartbeat/commit is sent for the new user.
+      manager.stopAll();
+      setResumeTarget(null);
+      pendingResumeRef.current = null;
+      clearIdempotencyKey(CREATE_DOCUMENT_IDEMPOTENCY_SCOPE);
+      void clearStoredUploads();
+    }
+    previousUserIdRef.current = userId;
+  }, [userId, manager]);
 
   useEffect(
     () => () => {
-      // Unmount of the whole provider (full page leave): stop the
-      // coordinator — the server session simply goes quiet and stays
-      // resumable. We must NOT cancel in-flight uploads here.
-      coordinatorRef.current?.stop();
+      // Whole provider unmounts (full page leave): release leases and stop
+      // heartbeats. Do NOT cancel in-flight uploads — the server session
+      // stays resumable.
+      manager.stopAll();
     },
-    [uppy],
+    [manager],
   );
 
   /**
-   * Graceful offline handling: tus `retryDelays` recovers from transient
-   * drops, but an explicit offline → paused / online → resume cycle won't
-   * waste retries during long outages and keeps the heartbeat meaningful.
+   * Graceful offline handling: tus retryDelays recovers from transient drops,
+   * but an explicit offline → paused / online → resume cycle avoids burning
+   * retries during long outages and keeps heartbeats meaningful.
    */
   const autoPausedDuringOfflineRef = useRef(false);
 
   useEffect(() => {
     const handleOffline = () => {
-      const currentUploads = uppy.getState().currentUploads ?? {};
-      if (Object.keys(currentUploads).length === 0) return;
-      uppy.pauseAll();
+      if (snapshot.activeDocumentIds.length === 0) return;
+      manager.pauseAll();
       autoPausedDuringOfflineRef.current = true;
     };
 
     const handleOnline = () => {
       if (!autoPausedDuringOfflineRef.current) return;
       autoPausedDuringOfflineRef.current = false;
-      uppy.resumeAll();
+      manager.resumeAll();
     };
 
     window.addEventListener("offline", handleOffline);
@@ -266,125 +327,117 @@ export function DocumentUploaderProvider({
       window.removeEventListener("offline", handleOffline);
       window.removeEventListener("online", handleOnline);
     };
-  }, [uppy]);
+  }, [manager, snapshot.activeDocumentIds.length]);
 
   const notifyKnownDocuments = useCallback((documentIds: string[]) => {
-    void sweepSessionRecords(documentIds).catch((error) =>
+    const currentUserId = userIdRef.current;
+    if (!currentUserId) return;
+
+    void sweepStoredUploads(documentIds, currentUserId).catch((error) =>
       console.error("[DocumentUploaderProvider] sweep failed:", error),
     );
   }, []);
 
-  const startCoordinator = useCallback(
-    async (sessionId: string, documentId: string): Promise<boolean> => {
-      const uppyInstance = uppy;
-
-      const coordinator = new UploadSessionCoordinator({
-        documentId,
-        sessionId,
-        uppy: uppyInstance,
-        onLockUnavailable: () => {
-          toast.error(
-            "This upload is already running in another browser tab.",
-          );
-        },
-        onSessionFinished: (outcome) => {
-          if (outcome === "completed") {
-            // The attempt is DONE — the persistence record goes away and
-            // the session is terminal server-side (never revived).
-            void deleteSessionRecord(documentId);
-            // The list refetches so cards flip to the committed server
-            // statuses (uploaded/completed) without a manual refresh.
-            window.dispatchEvent(new Event("documents:refresh"));
-          }
-          setActiveDocumentId((current) =>
-            current === documentId ? null : current,
-          );
-          setResumeTarget((current) =>
-            current?.documentId === documentId ? null : current,
-          );
-          coordinatorRef.current = null;
-          sessionMetaRef.current = null;
-        },
-        onError: (message) => toast.error(message),
-      });
-
-      coordinatorRef.current = coordinator;
-      const acquired = await coordinator.start();
-      if (acquired) {
-        setActiveDocumentId(documentId);
-      }
-      return acquired;
-    },
-    [uppy],
-  );
-
   /**
    * Create path — after createDocumentAction returned document + session +
-   * credentials. Metadata is persisted (never blobs), then the batch runs
-   * under the session's Web Lock.
+   * credentials. Metadata is persisted (never blobs), then the session is
+   * accepted into the bounded queue.
    */
   const beginUploadSession = useCallback(
     async (params: BeginUploadSessionParams): Promise<boolean> => {
-      uppy.cancelAll();
+      const currentUserId = userIdRef.current;
+      if (!currentUserId) {
+        toast.error("Your session expired. Sign in again to upload.");
+        return false;
+      }
 
-      const record: PersistedUploadSessionRecord = {
+      const credentialsByClientId = new Map(
+        params.credentials.map((credential) => [
+          credential.clientFileId,
+          credential,
+        ]),
+      );
+
+      const files: SessionFileDescriptor[] = [];
+      const recordFiles: StoredUploadFile[] = [];
+
+      for (const item of params.files) {
+        const credential = credentialsByClientId.get(item.clientFileId);
+        if (!credential) {
+          console.warn(
+            "[DocumentUploaderProvider] missing credential for",
+            item.clientFileId,
+          );
+          continue;
+        }
+
+        const sha256 =
+          credential.sha256 ??
+          params.probes.get(item.clientFileId) ??
+          "";
+        const attemptNo = credential.attemptNo ?? 1;
+
+        files.push({
+          clientFileId: item.clientFileId,
+          file: item.file,
+          serverFileId: credential.fileId,
+          attemptNo,
+          storageKey: credential.storageKey ?? credential.storagePath,
+          token: credential.token,
+          expiresInSeconds: credential.expiresInSeconds,
+        });
+
+        recordFiles.push({
+          fileId: credential.fileId,
+          attemptNo,
+          name: item.file.name,
+          size: item.file.size,
+          type: item.file.type || "application/octet-stream",
+          lastModified: item.file.lastModified,
+          sha256,
+          handle: params.fileHandles.get(item.clientFileId) ?? null,
+        });
+      }
+
+      if (files.length === 0) {
+        toast.error("No uploadable files were prepared.");
+        return false;
+      }
+
+      const record: StoredUpload = {
+        userId: currentUserId,
         documentId: params.documentId,
         sessionId: params.sessionId,
         title: params.title,
         description: params.description,
         createdAt: Date.now(),
         updatedAt: Date.now(),
-        files: params.files.map((item) => ({
-          documentFileId:
-            params.credentials.find(
-              (c) => c.clientFileId === item.clientFileId,
-            )?.fileId ?? "",
-          clientFileId: item.clientFileId,
-          filename: item.file.name,
-          mimeType: item.file.type || "application/octet-stream",
-          fileSize: item.file.size,
-          lastModified: item.file.lastModified,
-          storagePath:
-            params.credentials.find((c) => c.clientFileId === item.clientFileId)
-              ?.storagePath ?? "",
-          contentProbe: params.probes.get(item.clientFileId) ?? "",
-          fileHandle:
-            params.fileHandles.get(item.clientFileId) ?? null,
-        })),
+        files: recordFiles,
       };
 
-      await saveSessionRecord(record);
+      const accepted = await manager.enqueue({
+        userId: currentUserId,
+        documentId: params.documentId,
+        sessionId: params.sessionId,
+        leaseEpoch: params.leaseEpoch ?? 0,
+        clientId: getClientId(),
+        bucketName: env.NEXT_PUBLIC_SUPABASE_STORAGE_BUCKET_NAME,
+        files,
+        record,
+      });
 
-      uploader.addFiles(params.files.map((item) => ({
-        clientFileId: item.clientFileId,
-        file: item.file,
-      })));
-      uploader.setCredentials(
-        params.credentials,
-        params.documentId,
-        params.sessionId,
-      );
-
-      const acquired = await startCoordinator(
-        params.sessionId,
-        params.documentId,
-      );
-
-      if (!acquired) {
-        await deleteSessionRecord(params.documentId);
-        return false;
+      if (!accepted) {
+        params.onLocked?.();
       }
 
-      await uploader.upload();
-      return true;
+      return accepted;
     },
-    [uppy, uploader, startCoordinator],
+    [manager],
   );
 
   /**
-   * Resume an interrupted upload. Called ONLY by the explicit
-   * "Resume upload" button on the document card; new document creations
-   * never look at prior attempts (no hijack of abandoned sessions).
+   * Resume an interrupted upload. Called ONLY by the explicit "Resume upload"
+   * button on the document card.
    *
    * The recovery plan comes from the SERVER (it decides resume/reupload/
    * verify-commit/skip after HEAD-probing stored TUS resources) — local
@@ -393,21 +446,29 @@ export function DocumentUploaderProvider({
   const startResume = useCallback(
     async (documentId: string) => {
       if (isResumeBusyRef.current) return;
+      const currentUserId = userIdRef.current;
+      if (!currentUserId) {
+        toast.error("Your session expired. Sign in again to resume.");
+        return;
+      }
 
       isResumeBusyRef.current = true;
       setIsResumeBusy(true);
 
       try {
         // 1. Server-side recovery algorithm (decision table + HEAD probes).
-        const result = await resumeDocumentUploadAction({ documentId });
+        const result = await resumeDocumentUploadAction({
+          documentId,
+          clientId: getClientId(),
+        });
         if (!result.success) {
           toast.error(result.error.message);
           return;
         }
+
         const { document, files: plans, canResume, reason } = result.data;
 
         if (!canResume) {
-          // Only reachable in a stale-UI race; the card already gates this.
           const reasonText =
             reason === "session-expired"
               ? "The recovery window for this upload has elapsed."
@@ -419,66 +480,76 @@ export function DocumentUploaderProvider({
         }
 
         // 2. Local persistence record (metadata + FS handles only).
-        const persisted = await loadSessionRecord(documentId);
-        const persistedByDocumentFileId = new Map(
-          (persisted?.files ?? []).map((f) => [f.documentFileId, f]),
+        const persisted = await loadStoredUpload(documentId, currentUserId);
+        const persistedByFileId = new Map(
+          (persisted?.files ?? []).map((file) => [file.fileId, file]),
         );
-
-        // 3. Fresh batch boundary on the shared Uppy instance.
-        uppy.cancelAll();
 
         const restorable: ResumableFileView[] = [];
         const needingReselect: ResumableFileView[] = [];
         const skippedServerFileIds: string[] = [];
 
-        /**
-         * Batched permission wave: request read access for EVERY
-         * restorable persisted handle in ONE concurrent burst inside
-         * this click's user activation (see ensureFSHandlesReadAccess).
-         * Doing it per file — after hashing each file's probe — risks
-         * the activation expiring mid-list and permissions getting
-         * denied/dismissed later in the loop.
-         */
-        const restoreEntries = plans.filter(
+        for (const plan of plans) {
+          // `verify-commit` means the bytes are already in storage; the
+          // server finalizes it, so the client has nothing to transfer.
+          if (plan.action === "skip" || plan.action === "verify-commit") {
+            skippedServerFileIds.push(plan.serverFileId);
+          }
+        }
+
+        const restorePlans = plans.filter(
           (plan) =>
-            plan.action !== "skip"
+            plan.action === "resume" || plan.action === "reupload",
         );
+
+        /**
+         * Batched permission wave: request read access for EVERY restorable
+         * persisted handle in ONE concurrent burst inside this click's user
+         * activation.
+         */
         const handleGrants = await ensureFSHandlesReadAccess(
-          restoreEntries.map(
-            (plan) =>
-              persistedByDocumentFileId.get(plan.serverFileId)?.fileHandle ??
-              null,
+          restorePlans.map(
+            (plan) => persistedByFileId.get(plan.serverFileId)?.handle ?? null,
           ),
         );
 
-        for (const [entryIndex, plan] of restoreEntries.entries()) {
+        for (const [entryIndex, plan] of restorePlans.entries()) {
+          const persistedFile = persistedByFileId.get(plan.serverFileId);
+          /**
+           * Identity priority: server-computed SHA-256 → locally persisted
+           * SHA-256 → legacy `contentProbe` (old rows). A legacy partial probe
+           * can only ever fail closed (re-select), never falsely pass.
+           */
+          const expectedSha256 =
+            plan.sha256 ?? persistedFile?.sha256 ?? plan.contentProbe ?? null;
+
           const view: ResumableFileView = {
-            clientFileId:
-              persistedByDocumentFileId.get(plan.serverFileId)?.clientFileId ??
-              crypto.randomUUID(),
+            clientFileId: persistedFile
+              ? `${plan.serverFileId}:${persistedFile.attemptNo}`
+              : createClientFileId(),
             serverFileId: plan.serverFileId,
-            storagePath: plan.storagePath,
+            storageKey: plan.storageKey ?? plan.storagePath,
+            attemptNo: plan.attemptNo ?? persistedFile?.attemptNo ?? 1,
             filename: plan.filename,
             mimeType: plan.mimeType,
             fileSize: plan.fileSize,
-            contentProbe: plan.contentProbe,
+            sha256: expectedSha256,
             action: plan.action,
             token: plan.token ?? "",
             uploadRef: plan.uploadRef,
             offsetBytes: plan.offsetBytes,
             file: null,
+            handle: persistedFile?.handle ?? null,
           };
 
-          // Permission was refused (or no handle): do NOT prompt again
-          // per file — go straight to the re-select fallback.
           const restorableHandle =
             handleGrants[entryIndex] === true
-              ? (persistedByDocumentFileId.get(plan.serverFileId)?.fileHandle ??
-                null)
+              ? (persistedFile?.handle ?? null)
               : null;
 
           const restoredFile = await restoreFileViaHandle(
             plan,
+            expectedSha256,
             restorableHandle,
           );
 
@@ -491,99 +562,51 @@ export function DocumentUploaderProvider({
         }
 
         const pendingPlans = plans.filter(
-          (p) => p.action === "resume" || p.action === "reupload",
+          (plan) => plan.action === "resume" || plan.action === "reupload",
         );
 
         if (pendingPlans.length === 0) {
-          // Nothing to transfer — refresh the record dropped and just report.
-          await deleteSessionRecord(documentId);
-          toast.info(
-            "All files of this attempt are already uploaded — finalizing.",
-          );
+          // Bytes are all in storage; ask the server to verify + commit the
+          // session (files caught in `verify-commit` need no transfer).
+          try {
+            await completeSession(result.data.sessionId, {
+              files: plans.map((plan) => ({
+                documentFileId: plan.serverFileId,
+              })),
+            });
+            await deleteStoredUpload(documentId);
+            toast.success(
+              "All files of this attempt are uploaded — document is ready.",
+            );
+            if (typeof window !== "undefined") {
+              window.dispatchEvent(new Event("documents:refresh"));
+            }
+          } catch (error) {
+            const message =
+              error instanceof Error
+                ? error.message
+                : "Could not finalize the upload session.";
+            toast.error(message);
+          }
           return;
         }
 
-        // 4. Refresh the persistence record from the recovery plan so a
-        //    browser close mid-resume keeps the CURRENT truth.
-        const refreshedRecord: PersistedUploadSessionRecord = {
+        const pending: PendingResumeSession = {
+          userId: currentUserId,
           documentId,
           sessionId: result.data.sessionId,
+          leaseEpoch: result.data.leaseEpoch ?? 0,
           title: document.title,
           description: document.description,
           createdAt: persisted?.createdAt ?? Date.now(),
-          updatedAt: Date.now(),
-          files: pendingPlans.map((plan) => {
-            const existing = persistedByDocumentFileId.get(plan.serverFileId);
-            const restored = restorable.find(
-              (v) => v.serverFileId === plan.serverFileId,
-            );
-            return {
-              documentFileId: plan.serverFileId,
-              clientFileId:
-                existing?.clientFileId ??
-                crypto.randomUUID(),
-              filename: plan.filename,
-              mimeType: plan.mimeType,
-              fileSize: plan.fileSize,
-              lastModified: restored?.file?.lastModified ?? existing?.lastModified ?? 0,
-              storagePath: plan.storagePath,
-              contentProbe: plan.contentProbe ?? existing?.contentProbe ?? "",
-              // Keep the original handle if the restore came from it.
-              fileHandle:
-                (restored ? (existing?.fileHandle ?? null) : null) ?? null,
-            };
-          }),
         };
-        await saveSessionRecord(refreshedRecord);
 
-        // 5. Enqueue restorable files and inject per-file TUS resources
-        //    from the SERVER plan (never from local fingerprints).
-        if (restorable.length > 0) {
-          uploader.addFiles(
-            restorable.map((view) => ({
-              clientFileId: view.clientFileId,
-              file: view.file!,
-            })),
-          );
-          uploader.setCredentials(
-            restorable.map((view) =>
-              toCredential(
-                {
-                  serverFileId: view.serverFileId,
-                  storagePath: view.storagePath,
-                  token: view.token,
-                },
-                view.clientFileId,
-              ),
-            ),
-            documentId,
-            result.data.sessionId,
-          );
+        // 3. Refresh the persistence record from the recovery plan so a
+        //    browser close mid-resume keeps the CURRENT truth.
+        const allViews = [...restorable, ...needingReselect];
+        await saveStoredUpload(buildRecordFromViews(pending, allViews));
 
-          // Server-decided continuation URLs, injected per file — the
-          // @uppy/tus plugin merges `file.tus` into its upload options,
-          // so these files resume the exact resource the server probed.
-          for (const view of restorable) {
-            if (view.action !== "resume" || !view.uploadRef) continue;
-
-            const uppyFile = uploader
-              .getFiles()
-              .find(
-                (f) =>
-                  f.meta?.clientFileId === view.clientFileId ||
-                  f.id === view.clientFileId,
-              );
-
-            if (uppyFile) {
-              uppy.setFileState(uppyFile.id, {
-                tus: { uploadUrl: view.uploadRef },
-              });
-            }
-          }
-        }
-
-        // 6. Publish the resume target (the re-select flow's data source),
-        //    then start the batch.
+        // 4. Publish the resume target (the re-select flow's data source).
         setResumeTarget({
           documentId: document.documentId,
           sessionId: result.data.sessionId,
@@ -594,49 +617,57 @@ export function DocumentUploaderProvider({
           skippedServerFileIds,
         });
 
-        sessionMetaRef.current = {
-          documentId,
-          sessionId: result.data.sessionId,
-          title: document.title,
-          description: document.description,
-        };
+        // The session context is needed until the LAST re-selection lands —
+        // even when some files are already transferring.
+        pendingResumeRef.current = pending;
 
         if (restorable.length > 0) {
-          const acquired = await startCoordinator(
-            result.data.sessionId,
-            documentId,
-          );
-          if (acquired) {
-            await uploader.upload();
+          const queued = await manager.enqueue({
+            ...pending,
+            bucketName: env.NEXT_PUBLIC_SUPABASE_STORAGE_BUCKET_NAME,
+            clientId: getClientId(),
+            files: restorable.map(viewToDescriptor),
+            record: buildRecordFromViews(pending, allViews),
+          });
+
+          if (!queued) {
+            pendingResumeRef.current = null;
+            toast.error(
+              "This upload is already running in another browser tab.",
+            );
           }
-        } else if (needingReselect.length > 0) {
+        }
+
+        if (needingReselect.length > 0) {
+          // Nothing to transfer until the user re-selects; keep the session
+          // context so the final re-select can start the queue entry.
           toast.info(
             `${needingReselect.length} file(s) must be re-selected to continue — content is verified before upload resumes.`,
           );
+        } else {
+          pendingResumeRef.current = null;
         }
       } catch (error) {
         console.error("[DocumentUploaderProvider] resume failed:", error);
         toast.error("Failed to resume upload.");
-        coordinatorRef.current?.stop();
-        coordinatorRef.current = null;
       } finally {
         isResumeBusyRef.current = false;
         setIsResumeBusy(false);
       }
     },
-    [uppy, uploader, startCoordinator],
+    [manager],
   );
 
   /**
-   * Re-select fallback: probe-verified identity, then continue the same
-   * session. A name/size match alone NEVER passes.
+   * Re-select fallback: SHA-256 identity, then continue the same session.
+   * A name/size match alone NEVER passes.
    */
   const attachReselectedFile = useCallback(
     async (view: ResumableFileView, file: File) => {
-      const documentId = resumeTarget?.documentId;
-      if (!documentId) return;
+      const target = resumeTarget;
+      if (!target) return;
 
-      if (!(await isProbeVerified(file, view.contentProbe))) {
+      if (!(await isProbeVerified(file, view.sha256))) {
         toast.error(
           `The selected file does not match the original content of "${view.filename}". Pick the exact file you started with.`,
         );
@@ -644,118 +675,109 @@ export function DocumentUploaderProvider({
       }
 
       try {
-        uppy.addFile({
-          id: view.clientFileId,
-          name: view.filename,
-          type: view.mimeType || file.type,
-          data: file,
-          meta: { clientFileId: view.clientFileId },
-        });
-
-        uploader.setCredentials(
-          [
-            toCredential(
-              {
-                serverFileId: view.serverFileId,
-                storagePath: view.storagePath,
-                token: view.token,
-              },
-              view.clientFileId,
-            ),
-          ],
-          documentId,
-          resumeTarget.sessionId,
+        const remaining = target.filesNeedingReselect.filter(
+          (candidate) => candidate.serverFileId !== view.serverFileId,
         );
+        const updatedView: ResumableFileView = { ...view, file };
+        const allViews = [...target.files, updatedView];
+        const pending = pendingResumeRef.current;
 
-        // A re-selected file whose server plan says "resume" must STILL
-        // continue the server-probed TUS resource — inject the URL exactly
-        // like the restored-file path does.
-        if (view.action === "resume" && view.uploadRef) {
-          const uppyFile = uploader
-            .getFiles()
-            .find(
-              (f) =>
-                f.meta?.clientFileId === view.clientFileId ||
-                f.id === view.clientFileId,
+        /**
+         * A re-selected file is a NEW transfer attempt for the same server
+         * row: keep a fresh clientFileId so Uppy never reuses a completed
+         * object's id, but retain the server identity/attempt for the DTO.
+         */
+        const reselectedDescriptor = {
+          ...viewToDescriptor(updatedView),
+          clientFileId: createClientFileId(),
+        };
+
+        if (manager.hasRuntime(target.documentId)) {
+          manager.addFiles(target.documentId, [reselectedDescriptor]);
+
+          if (pending) {
+            await manager.refreshRecord(
+              target.documentId,
+              buildRecordFromViews(pending, allViews),
             );
-
-          if (uppyFile) {
-            uppy.setFileState(uppyFile.id, {
-              tus: { uploadUrl: view.uploadRef },
-            });
           }
-        }
 
-        // Persist the re-selected file's identity for future recovery
-        // (metadata only — bytes never stored).
-        const persisted = await loadSessionRecord(documentId);
-        if (persisted) {
-          await saveSessionRecord({
-            ...persisted,
-            updatedAt: Date.now(),
-            files: persisted.files.map((f) =>
-              f.documentFileId === view.serverFileId
-                ? { ...f, lastModified: file.lastModified, fileHandle: null }
-                : f,
-            ),
+          if (remaining.length === 0) {
+            pendingResumeRef.current = null;
+            manager.uploadSession(target.documentId);
+          }
+        } else if (remaining.length === 0) {
+          const pending = pendingResumeRef.current;
+          if (!pending) {
+            toast.error("The resume session is no longer available.");
+            return;
+          }
+
+          await manager.enqueue({
+            ...pending,
+            bucketName: env.NEXT_PUBLIC_SUPABASE_STORAGE_BUCKET_NAME,
+            clientId: getClientId(),
+            files: allViews.map(viewToDescriptor),
+            record: buildRecordFromViews(pending, allViews),
           });
+          pendingResumeRef.current = null;
         }
 
-        const remaining = (resumeTarget.filesNeedingReselect ?? []).filter(
-          (v) => v.serverFileId !== view.serverFileId,
-        );
-
-        setResumeTarget((prev) =>
-          prev
+        setResumeTarget((previous) =>
+          previous
             ? {
-              ...prev,
-              files: [...prev.files, { ...view, file }],
-              filesNeedingReselect: remaining,
-            }
-            : prev,
+                ...previous,
+                files: allViews,
+                filesNeedingReselect: remaining,
+              }
+            : previous,
         );
-
-        // All files present → start (or continue) the batch.
-        if (remaining.length === 0) {
-          const meta = sessionMetaRef.current;
-          const sessionId =
-            resumeTarget.sessionId ?? meta?.sessionId ?? "";
-
-          const alreadyRunning = coordinatorRef.current !== null;
-          if (!alreadyRunning) {
-            const acquired = await startCoordinator(sessionId, documentId);
-            if (!acquired) return;
-          }
-          await uploader.upload();
-        }
       } catch (error) {
         console.error("[DocumentUploaderProvider] reselect failed:", error);
         toast.error("Could not attach the re-selected file.");
       }
     },
-    [uppy, uploader, resumeTarget, startCoordinator],
+    [manager, resumeTarget],
   );
+
+  const activeDocumentIds = snapshot.activeDocumentIds;
 
   const contextValue = useMemo<UploaderContextValue>(() => {
     return {
-      ...uploader,
       isResumeBusy,
-      activeDocumentId,
+      activeDocumentIds,
       resumeTarget,
       startResume,
       attachReselectedFile,
       beginUploadSession,
       notifyKnownDocuments,
+
+      uploadStates: snapshot.uploadStatesByClientFileId,
+      uploadStatesByServerFileId: snapshot.uploadStatesByServerFileId,
+      progressByDocumentId: snapshot.progressByDocumentId,
+      totalProgress: snapshot.totalProgress,
+
+      removeFile: (clientFileId) => manager.removeFile(clientFileId),
+      pauseFile: (clientFileId) => manager.pauseFile(clientFileId),
+      resumeFile: (clientFileId) => manager.resumeFile(clientFileId),
+      retryFile: (clientFileId) => manager.retryFile(clientFileId),
+      pauseAll: () => manager.pauseAll(),
+      resumeAll: () => manager.resumeAll(),
+      retryAll: () => manager.retryAll(),
     };
   }, [
-    uploader,
+    activeDocumentIds,
     isResumeBusy,
-    activeDocumentId,
     resumeTarget,
     startResume,
     attachReselectedFile,
     beginUploadSession,
     notifyKnownDocuments,
+    snapshot.uploadStatesByClientFileId,
+    snapshot.uploadStatesByServerFileId,
+    snapshot.progressByDocumentId,
+    snapshot.totalProgress,
+    manager,
   ]);
 
   return (
@@ -764,7 +786,6 @@ export function DocumentUploaderProvider({
     </DocumentUploaderContext.Provider>
   );
 }
-
 
 export function useDocumentUploaderContext(): UploaderContextValue {
   const ctx = useContext(DocumentUploaderContext);

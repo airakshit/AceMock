@@ -16,6 +16,8 @@ import type { UploadHeartbeatFileProgress } from "./payloads";
  */
 export interface HeartbeatSessionRoutePayload {
   leaseEpoch: number;
+  /** Lease owner id (per tab load). Server checks owner + epoch. */
+  clientId: string;
   files?: UploadHeartbeatFileProgress[];
 }
 
@@ -27,6 +29,8 @@ export interface HeartbeatSessionRoutePayload {
  */
 export interface ReleaseSessionRoutePayload {
   leaseEpoch: number;
+  /** Lease owner id (per tab load). */
+  clientId: string;
 }
 
 /**
@@ -49,6 +53,8 @@ export interface SaveUploadReferenceRoutePayload {
   sessionId: string;
   uploadRef: string;
   leaseEpoch: number;
+  /** Lease owner id (per tab load). */
+  clientId: string;
 }
 
 /**
@@ -60,6 +66,8 @@ export interface SaveUploadReferenceRoutePayload {
 export interface MintUploadTokenRoutePayload {
   sessionId: string;
   leaseEpoch: number;
+  /** Lease owner id (per tab load). */
+  clientId: string;
 }
 
 /**

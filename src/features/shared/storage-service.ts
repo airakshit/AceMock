@@ -8,6 +8,14 @@ export interface SignedUrlResponseObject {
   token: string;
   signedUrl: string;
   storagePath: string;
+  /** Canonical v2 storage key (falls back to `storagePath` until server v2). */
+  storageKey?: string | null;
+  /** 1-based transfer attempt counter. */
+  attemptNo?: number;
+  /** Whole-file SHA-256 of the original bytes. */
+  sha256?: string | null;
+  /** Token lifetime in seconds, when known. */
+  expiresInSeconds?: number;
 }
 
 export interface DownloadedObject {
