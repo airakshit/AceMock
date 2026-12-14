@@ -1,11 +1,18 @@
 import { ServerActionResult } from "./types";
+import { httpStatusForErrorCode } from "./error-codes";
 
 export class ServerActionError extends Error {
+  /** HTTP status derived from `code` (override only when truly needed). */
+  public readonly status: number;
+
   constructor(
     public readonly code: string,
     message: string,
+    status?: number,
   ) {
     super(message);
+    this.name = "ServerActionError";
+    this.status = status ?? httpStatusForErrorCode(code);
   }
 }
 

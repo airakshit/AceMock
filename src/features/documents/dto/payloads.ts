@@ -62,6 +62,23 @@ export interface CompleteUploadSessionActionPayload {
   sessionId: string;
 }
 
+export interface RetryDocumentUploadActionPayload {
+  documentId: string;
+}
+
+export interface CancelUploadSessionActionPayload {
+  sessionId: string;
+  /** Lease epoch held by the caller (v2 single-writer protocol). */
+  leaseEpoch: number;
+}
+
+export interface CancelUploadFileActionPayload {
+  sessionId: string;
+  documentFileId: string;
+  /** Lease epoch held by the caller (v2 single-writer protocol). */
+  leaseEpoch: number;
+}
+
 export interface ProcessDocumentActionPayload {
   documentId: string;
 }

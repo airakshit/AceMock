@@ -41,6 +41,7 @@ import {
 import { generateUUIDv7 } from "../shared/utils";
 import { supabaseStorageClient } from "../shared/storage-service";
 import { ServerActionError } from "../shared/actions/error";
+import { ERROR_CODES } from "../shared/actions/error-codes";
 import { inngest } from "@/inngest/client";
 import { FileUploadStatus } from "./types";
 import { decideFileRecoveryAction } from "./uploads/recovery-decision";
@@ -79,7 +80,10 @@ class DocumentsService {
     const recoveryExpiresAt = new Date(Date.now() + UPLOAD_RECOVERY_WINDOW_MS);
 
     if (payload.files.length === 0) {
-      throw new ServerActionError("BAD_REQUEST", "No files to upload.");
+      throw new ServerActionError(
+        ERROR_CODES.VALIDATION,
+        "No files to upload.",
+      );
     }
 
     const fileModels = payload.files.map((file) => {
@@ -126,7 +130,7 @@ class DocumentsService {
 
       if (uploadSession === null) {
         throw new ServerActionError(
-          "FAILED",
+          ERROR_CODES.TRANSIENT,
           "Failed to create upload session for document.",
         );
       }
@@ -205,7 +209,7 @@ class DocumentsService {
 
     if (session.status !== "active") {
       throw new ServerActionError(
-        "CONFLICT",
+        ERROR_CODES.SESSION_ENDED,
         `Upload session is not active (status: ${session.status}).`,
       );
     }
@@ -254,7 +258,7 @@ class DocumentsService {
     // brand new attempt.
     if (session.status !== "active") {
       throw new ServerActionError(
-        "CONFLICT",
+        ERROR_CODES.SESSION_ENDED,
         `Upload session is not active (status: ${session.status}).`,
       );
     }
@@ -269,7 +273,7 @@ class DocumentsService {
       });
 
       throw new ServerActionError(
-        "CONFLICT",
+        ERROR_CODES.SESSION_ENDED,
         "Upload session recovery window has elapsed.",
       );
     }
@@ -330,7 +334,7 @@ class DocumentsService {
 
     if (docLatestSession && docLatestSession.status === "completed") {
       throw new ServerActionError(
-        "FORBIDDEN",
+        ERROR_CODES.SESSION_ENDED,
         "Upload already completed. Refresh it.",
       );
     }
@@ -397,7 +401,7 @@ class DocumentsService {
       }
 
       throw new ServerActionError(
-        "CONFLICT",
+        ERROR_CODES.SESSION_ENDED,
         `Upload session is not active (status: ${session.status}).`,
       );
     }
@@ -520,7 +524,7 @@ class DocumentsService {
 
     if (session.status !== "active") {
       throw new ServerActionError(
-        "CONFLICT",
+        ERROR_CODES.SESSION_ENDED,
         `Upload session is not active (status: ${session.status}).`,
       );
     }

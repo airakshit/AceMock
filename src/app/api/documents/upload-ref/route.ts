@@ -3,6 +3,10 @@ import { headers } from "next/headers";
 import { auth } from "@/lib/auth/auth";
 import { documentsService } from "@/features/documents/service";
 import { ServerActionError } from "@/features/shared/actions/error";
+import {
+  ERROR_CODES,
+  ERROR_HTTP_STATUS,
+} from "@/features/shared/actions/error-codes";
 
 export async function POST(request: Request) {
   try {
@@ -14,9 +18,12 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           success: false,
-          error: { code: "UNAUTHORIZED", message: "Unauthorized. Please log in." },
+          error: {
+            code: ERROR_CODES.UNAUTHENTICATED,
+            message: "Unauthorized. Please log in.",
+          },
         },
-        { status: 401 },
+        { status: ERROR_HTTP_STATUS[ERROR_CODES.UNAUTHENTICATED] },
       );
     }
 
@@ -28,11 +35,12 @@ export async function POST(request: Request) {
         {
           success: false,
           error: {
-            code: "BAD_REQUEST",
-            message: "Missing required fields: sessionId, documentFileId, uploadRef",
+            code: ERROR_CODES.VALIDATION,
+            message:
+              "Missing required fields: sessionId, documentFileId, uploadRef",
           },
         },
-        { status: 400 },
+        { status: ERROR_HTTP_STATUS[ERROR_CODES.VALIDATION] },
       );
     }
 
@@ -49,16 +57,9 @@ export async function POST(request: Request) {
     });
   } catch (error) {
     if (error instanceof ServerActionError) {
-      const statusMap: Record<string, number> = {
-        NOT_FOUND: 404,
-        CONFLICT: 409,
-        UNAUTHORIZED: 401,
-        FORBIDDEN: 403,
-      };
-      const status = statusMap[error.code] ?? 400;
       return NextResponse.json(
         { success: false, error: { code: error.code, message: error.message } },
-        { status },
+        { status: error.status },
       );
     }
 

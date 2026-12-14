@@ -120,3 +120,25 @@ export interface GetDocumentFileAccessUrlActionResponse {
   fileSize: number;
   signedUrl: string;
 }
+
+/**
+ * Result of the explicit "Retry" button. A retry starts a fresh attempt
+ * (new idempotency key / lease) for the document's failed files.
+ */
+export interface RetryDocumentUploadActionResponse {
+  documentId: string;
+  sessionId: string;
+  sessionStatus: UploadSessionStatus;
+  recoveryExpiresAt: Date;
+}
+
+export interface CancelUploadSessionActionResponse {
+  sessionId: string;
+  status: UploadSessionStatus;
+}
+
+export interface CancelUploadFileActionResponse {
+  sessionId: string;
+  documentFileId: string;
+  uploadStatus: FileUploadStatus;
+}
