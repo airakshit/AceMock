@@ -5,6 +5,7 @@ import {
   timestamp,
   text,
   bigint,
+  index,
 } from "drizzle-orm/pg-core";
 import { documents } from "./documents";
 import { uploadSessions } from "./upload-sessions";
@@ -25,49 +26,65 @@ export const fileProcessingStatusEnum = pgEnum("file_processing_status_enum", [
   "failed",
 ]);
 
-export const documentFiles = pgTable("document_files", {
-  id: uuid("id").primaryKey().notNull(),
-  documentId: uuid("document_id")
-    .notNull()
-    .references(() => documents.id, { onDelete: "cascade" }),
+export const documentFiles = pgTable(
+  "document_files",
+  {
+    id: uuid("id").primaryKey().notNull(),
+    documentId: uuid("document_id")
+      .notNull()
+      .references(() => documents.id, { onDelete: "cascade" }),
 
-  /**
-   * The upload session that created/owns this in-flight upload.
-   * Exposes the file to the session's liveness, resume authorization and
-   * cancellation rules (see upload_sessions + UploadFlow.md).
-   */
-  sessionId: uuid("session_id").references(() => uploadSessions.id, {
-    onDelete: "set null",
-  }),
+    /**
+     * The upload session that created/owns this in-flight upload.
+     * Exposes the file to the session's liveness, resume authorization and
+     * cancellation rules (see upload_sessions + UploadFlow.md).
+     */
+    sessionId: uuid("session_id").references(() => uploadSessions.id, {
+      onDelete: "set null",
+    }),
 
-  filename: text("filename").notNull(),
-  fileSize: bigint("file_size", { mode: "number" }).notNull(),
+    filename: text("filename").notNull(),
+    fileSize: bigint("file_size", { mode: "number" }).notNull(),
 
-  mimeType: text("mime_type").notNull(),
-  storagePath: text("storage_path").notNull(),
+    mimeType: text("mime_type").notNull(),
 
-  contentProbe: text("content_probe"),
+    /**
+     * Canonical storage object key (folder + normalized filename). This is
+     * the path passed to Supabase Storage, never a public URL.
+     */
+    storageKey: text("storage_key").notNull(),
 
-  uploadStatus: fileUploadStatusEnum("upload_status")
-    .notNull()
-    .default("pending"),
+    /** Whole-file SHA-256 of the original bytes (identity for re-select). */
+    contentSha256: text("content_sha256"),
 
-  processingStatus: fileProcessingStatusEnum("processing_status")
-    .notNull()
-    .default("pending"),
+    uploadStatus: fileUploadStatusEnum("upload_status")
+      .notNull()
+      .default("pending"),
 
-  uploadRef: text("upload_ref"),
+    /** Machine-readable reason for the last transfer failure, if any. */
+    failureCode: text("failure_code"),
 
-  uploadRefCreatedAt: timestamp("upload_ref_created_at", {
-    withTimezone: true,
-  }),
+    processingStatus: fileProcessingStatusEnum("processing_status")
+      .notNull()
+      .default("pending"),
 
-  uploadCompleteAt: timestamp("upload_complete_at", { withTimezone: true }),
+    uploadRef: text("upload_ref"),
 
-  // For soft delete feature.
-  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+    uploadRefCreatedAt: timestamp("upload_ref_created_at", {
+      withTimezone: true,
+    }),
 
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
+    uploadCompleteAt: timestamp("upload_complete_at", { withTimezone: true }),
+
+    // For soft delete feature.
+    deletedAt: timestamp("deleted_at", { withTimezone: true }),
+
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    // Session-scoped file reads (recovery plans, completion, cleanup).
+    index("idx_document_files_session_id").on(table.sessionId),
+  ],
+);

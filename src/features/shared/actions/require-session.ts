@@ -3,6 +3,7 @@
 import { headers } from "next/headers";
 import { auth } from "@/lib/auth/auth";
 import { ServerActionError } from "./error";
+import { ERROR_CODES } from "./error-codes";
 
 export async function requireSession() {
   const session = await auth.api.getSession({
@@ -11,7 +12,7 @@ export async function requireSession() {
 
   if (!session) {
     throw new ServerActionError(
-      "UNAUTHORIZED",
+      ERROR_CODES.UNAUTHENTICATED,
       "Session not found. Please re-login.",
     );
   }

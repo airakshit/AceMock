@@ -2,7 +2,7 @@ import { db } from "@/db";
 import { inngest } from "../../../client";
 import { documentQueries } from "@/features/documents/repositories/document-queries";
 import { PDFStoragePathsRetriever } from "@/lib/supabase/storage-paths";
-import { DocumentWithFilesProjection } from "@/features/documents/dto/projections";
+import { DocumentWithPagesDTO } from "@/features/documents/dto/projections";
 import { JsonifyObject } from "inngest/types";
 
 import { documentRepository } from "@/features/documents/repositories/documents.repository";
@@ -63,16 +63,14 @@ export const extractQuestions = inngest.createFunction(
     const { documentId, userId } = eventData;
 
     // 1. Fetch document files and pages metadata from the database
-    const docData: JsonifyObject<DocumentWithFilesProjection> = await step.run(
-      "fetch-document-pages",
-      async () => {
+    const docData: JsonifyObject<DocumentWithPagesDTO> | null =
+      await step.run("fetch-document-pages", async () => {
         return await documentQueries.getDocumentWithPages(
           db,
           documentId,
           userId,
         );
-      },
-    );
+      });
 
     if (!docData || !docData.files || docData.files.length === 0) {
       await step.run("mark-document-failed-no-files", async () => {
@@ -109,13 +107,13 @@ export const extractQuestions = inngest.createFunction(
         const pageStoragePath = PDFStoragePathsRetriever.getDocumentFilePageSourceUrl(
           userId,
           documentId,
-          file.id,
+          file.fileId,
 
           "webp",
           page.pageNo,
         );
         allDocPages.push({
-          fileId: file.id,
+          fileId: file.fileId,
           fileName: file.filename,
           pageId: page.id,
           pageNo: page.pageNo,

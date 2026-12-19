@@ -14,7 +14,8 @@ import {
   X,
 } from "lucide-react";
 
-import { useRef, useState, type ComponentType, type DragEvent } from "react";
+import { useRef, useState, useEffect, type ComponentType, type DragEvent } from "react";
+import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -27,6 +28,8 @@ import {
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import type { DocumentFileItem } from "../schemas";
+import { validateFileSelection } from "../file-validation";
+import { createClientFileId } from "../uploads/upload-identifiers";
 import { captureFileHandleFromDropItem } from "../uploads/upload-session-storage";
 import type { FileProgressState } from "../uploads/upload.types";
 import { formatBytes } from "../utils";
@@ -160,6 +163,14 @@ export function FileDropzone({
   const inputRef = useRef<HTMLInputElement>(null);
   const [isDragging, setIsDragging] = useState(false);
 
+  // Keep the latest controlled value available to async drop-handle
+  // resolution and rapid consecutive selections. Synced via effect so we
+  // don't mutate a ref during render.
+  const valueRef = useRef(value);
+  useEffect(() => {
+    valueRef.current = value;
+  }, [value]);
+
   /**
    * Preferred picker flow: the File System Access picker (Chromium).
    * Unlike the legacy `<input type="file">` — which structurally CANNOT
@@ -223,21 +234,47 @@ export function FileDropzone({
     if (fileList.length === 0) return;
 
     /**
+     * Fast feedback BEFORE any async work: empty/type/size/count checks.
+     * The server repeats every check; this only saves the user a round-trip.
+     */
+    const currentItems = valueRef.current;
+    const existingFiles = multiple
+      ? currentItems.map((item) => item.file)
+      : [];
+    const { acceptedIndexes, errors } = validateFileSelection(
+      existingFiles,
+      fileList,
+    );
+
+    for (const message of errors) {
+      toast.error(message);
+    }
+
+    if (acceptedIndexes.length === 0) return;
+
+    const acceptedFiles = acceptedIndexes.map((index) => fileList[index]);
+    const acceptedHandlePromises = acceptedIndexes.map(
+      (index) => handlePromises[index] ?? Promise.resolve(null),
+    );
+
+    /**
      * Handles are obtained from the DataTransferItem synchronously during
      * the drop event itself (the items are invalidated when the handler
      * returns) — they are awaited here, in the microtask right after.
      * Only the handle (metadata) is kept; bytes never leave memory.
      */
     void Promise.all(
-      handlePromises.map((promise) => promise.catch(() => null)),
+      acceptedHandlePromises.map((promise) => promise.catch(() => null)),
     ).then((resolvedHandles) => {
-      const newItems: DocumentFileItem[] = fileList.map((file, index) => ({
-        clientFileId: crypto.randomUUID(),
+      const newItems: DocumentFileItem[] = acceptedFiles.map((file, index) => ({
+        clientFileId: createClientFileId(),
         file,
         fileHandle: resolvedHandles[index] ?? null,
       }));
 
-      const updatedValue = multiple ? [...value, ...newItems] : newItems;
+      const latestItems = valueRef.current;
+      const updatedValue = multiple ? [...latestItems, ...newItems] : newItems;
+      valueRef.current = updatedValue;
       onChange(updatedValue);
       onFilesAdded?.(newItems);
     });

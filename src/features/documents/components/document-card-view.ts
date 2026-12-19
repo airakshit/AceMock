@@ -14,10 +14,7 @@ import type {
   DocumentFileDTO,
   DocumentUploadSessionSearchData,
 } from "../dto/projections";
-import type {
-  DocumentProcessingStatus,
-  FileUploadStatus,
-} from "../types";
+import type { DocumentProcessingStatus } from "../types";
 import type { UploadStatus } from "../uploads/upload.types";
 import { UPLOAD_HEARTBEAT_STALE_MS } from "../uploads/upload-session-constants";
 
@@ -44,12 +41,12 @@ export type DocumentCardMode = "display" | "uploading" | "resuming";
 
 export function resolveDocumentCardMode(params: {
   documentId: string;
-  /** Document this tab currently coordinates (provider state). */
-  activeDocumentId: string | null;
+  /** Documents this tab currently coordinates (provider state). */
+  activeDocumentIds: readonly string[];
   /** A resume bootstrap/re-select flow is active for this document. */
   isResumingThisDocument: boolean;
 }): DocumentCardMode {
-  if (params.activeDocumentId === params.documentId) return "uploading";
+  if (params.activeDocumentIds.includes(params.documentId)) return "uploading";
   if (params.isResumingThisDocument) return "resuming";
   return "display";
 }
@@ -57,19 +54,6 @@ export function resolveDocumentCardMode(params: {
 // ---------------------------------------------------------------------------
 // File-level status + aggregates
 // ---------------------------------------------------------------------------
-
-/**
- * Client-facing file status. The server lifecycle intentionally separates
- * "all bytes transferred" (`uploaded`) from "verified + committed"
- * (`completed`) — but that is bookkeeping the user should not have to
- * interpret: if the bytes are in storage, the file is simply uploaded.
- * See UploadFlow.md.
- */
-export function clientFacingFileStatus(
-  status: FileUploadStatus,
-): Exclude<FileUploadStatus, "completed"> {
-  return status === "completed" ? "uploaded" : status;
-}
 
 export interface DocumentFilesSummary {
   pdfCount: number;
@@ -84,10 +68,7 @@ export interface DocumentFilesSummary {
  */
 export function areAllFilesUploaded(files: DocumentFileDTO[]): boolean {
   return (
-    files.length > 0 &&
-    files.every(
-      (f) => f.uploadStatus === "uploaded" || f.uploadStatus === "completed",
-    )
+    files.length > 0 && files.every((f) => f.uploadStatus === "uploaded")
   );
 }
 

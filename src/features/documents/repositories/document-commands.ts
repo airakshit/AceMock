@@ -26,18 +26,17 @@ import {
   filePageProjectionReturning,
   documentDTOReturning,
   documentFileDTOReturning,
-  uploadSessionDTOReturning,
 } from "../dto/projections";
 
 /**
  * Internal selector for the processing pipeline — mirrors
- * `DocumentFileProcessingRow` (keeps `id`/`storagePath`, not the public DTO).
+ * `DocumentFileProcessingRow` (keeps `id`/`storageKey`, not the public DTO).
  */
 const documentFileProcessingRowReturning = {
   id: documentFiles.id,
   filename: documentFiles.filename,
   mimeType: documentFiles.mimeType,
-  storagePath: documentFiles.storagePath,
+  storageKey: documentFiles.storageKey,
   processingStatus: documentFiles.processingStatus,
 };
 
@@ -69,11 +68,12 @@ export class DocumentCommands {
         id: data.id,
         documentId: data.documentId,
         sessionId: data.sessionId,
-        contentProbe: data.contentProbe,
+        contentSha256: data.contentSha256,
+        storageKey: data.storageKey,
         filename: data.filename,
-        fileSize: data.fileSize,
         mimeType: data.mimeType,
-        storagePath: data.storagePath,
+        fileSize: data.fileSize,
+        failureCode: data.failureCode,
       })
       .returning(documentFileDTOReturning);
 
@@ -93,11 +93,12 @@ export class DocumentCommands {
           id: file.id,
           documentId: file.documentId,
           sessionId: file.sessionId,
-          contentProbe: file.contentProbe,
+          contentSha256: file.contentSha256,
+          storageKey: file.storageKey,
           filename: file.filename,
           fileSize: file.fileSize,
           mimeType: file.mimeType,
-          storagePath: file.storagePath,
+          failureCode: file.failureCode,
         })),
       )
       .returning(documentFileDTOReturning);
@@ -169,11 +170,18 @@ export class DocumentCommands {
         ...(data.filename !== undefined && { filename: data.filename }),
         ...(data.mimeType !== undefined && { mimeType: data.mimeType }),
         ...(data.fileSize !== undefined && { fileSize: data.fileSize }),
-        ...(data.storagePath !== undefined && {
-          storagePath: data.storagePath,
+        ...(data.storageKey !== undefined && { storageKey: data.storageKey }),
+        ...(data.contentSha256 !== undefined && {
+          contentSha256: data.contentSha256,
+        }),
+        ...(data.failureCode !== undefined && {
+          failureCode: data.failureCode,
         }),
         ...(data.uploadStatus !== undefined && {
           uploadStatus: data.uploadStatus,
+          ...(data.uploadStatus === "uploaded" && {
+            uploadCompleteAt: new Date(),
+          }),
         }),
         ...(data.uploadRef !== undefined && { uploadRef: data.uploadRef }),
         // Timestamp the reference whenever the ref itself is replaced.

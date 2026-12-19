@@ -1,9 +1,5 @@
 import { SignedUrlResponseObject } from "@/features/shared/storage-service";
-import {
-  DocumentProcessingStatus,
-  FileUploadStatus,
-  UploadSessionStatus,
-} from "../types";
+import type { DocumentProcessingStatus } from "../types";
 import type {
   DocumentUploadSessionSearchData,
   DocumentSearchData,
@@ -14,13 +10,18 @@ import type {
 import { FileRecoveryAction } from "../types";
 
 export interface DocumentFileWithSignedUrls
-  extends SignedUrlResponseObject, DocumentFileSearchData {}
+  extends Omit<SignedUrlResponseObject, "storageKey" | "token" | "signedUrl">,
+    DocumentFileSearchData {
+  /** Null for files that are already committed (no transfer needed). */
+  token: string | null;
+  signedUrl: string | null;
+}
 
 export interface CreateDocumentActionResponse {
   documentId: string;
   title: string;
   description: string | null;
-  processingStatus: string;
+  processingStatus: DocumentProcessingStatus;
   createdAt: Date;
 
   session: DocumentUploadSessionSearchData;
@@ -39,57 +40,36 @@ export interface GetUserDocumentActionResponse {
   document: DocumentSearchData;
 }
 
-export interface SaveUploadReferenceActionResponse {
-  fileId: string;
-  sessionId: string;
-  uploadStatus: FileUploadStatus;
-}
-
-export interface HeartbeatUploadSessionActionResponse {
-  sessionId: string;
-  lastHeartbeatAt: Date;
-  /** recoveryExpiresAt of the session — lets the client show a countdown. */
-  recoveryExpiresAt: Date;
-  /** Whether the heartbeat was accepted or the recovery window elapsed. */
-  accepted: boolean;
-}
-
-export type GetUploadSessionStatusActionResponse =
-  DocumentUploadSessionSearchData | null;
-
-export interface ToUploadFilesResponse {
-  fileId: string;
+/**
+ * One per-file entry in the server-owned recovery plan. The server has
+ * already applied the recovery decision table (including HEAD probes), so the
+ * client only executes `action` mechanically.
+ */
+export interface DocumentFileRecoveryPlan {
+  serverFileId: string;
   filename: string;
-  fileSize: number;
   mimeType: string;
-  contentProbe: string | null;
-  storagePath: string;
-  uploadRef: string;
-  token: string; // The signed token for upload from supabase
-  uploadStatus: FileUploadStatus;
+  fileSize: number;
+  /** Whole-file SHA-256 of the original bytes (DB: content_sha256). */
+  contentSha256: string | null;
+  storageKey: string;
+  action: FileRecoveryAction;
+  /** Fresh, short-lived token minted by the resume action. */
+  token: string | null;
+  /** Existing TUS resource to continue (only for action === "resume"). */
+  uploadRef: string | null;
+  /** Server-confirmed byte offset (only for action === "resume"). */
+  offsetBytes: number | null;
 }
 
 export interface ResumeDocumentUploadActionResponse {
-  documentId: string;
+  document: DocumentDTO;
   sessionId: string;
-  sessionStatus: UploadSessionStatus;
-  recoveryExpiresAt: Date;
-  toUploadFiles: ToUploadFilesResponse;
-}
-
-export interface CompleteDocumentFileUploadActionResponse {
-  documentFileId: string;
-  uploadStatus: FileUploadStatus;
-}
-
-export interface CompleteUploadSessionActionResponse {
-  sessionId: string;
-  status: UploadSessionStatus;
-  // Files that could not be reconciled to "completed" — empty on success.
-  unreconciledFiles: Array<{
-    serverFileId: string;
-    uploadStatus: FileUploadStatus;
-  }>;
+  /** Lease epoch currently held for the session (0 when no session exists). */
+  leaseEpoch: number;
+  canResume: boolean;
+  reason?: "session-expired" | "no-session" | "session-ended";
+  files: DocumentFileRecoveryPlan[];
 }
 
 export type GetDocumentsSummaryActionResponse =
@@ -120,3 +100,5 @@ export interface GetDocumentFileAccessUrlActionResponse {
   fileSize: number;
   signedUrl: string;
 }
+
+

@@ -7,7 +7,10 @@ export interface SignedUrlResponseObject {
   clientFileId: string;
   token: string;
   signedUrl: string;
-  storagePath: string;
+  /** Canonical storage object key (folder + normalized filename). */
+  storageKey: string;
+  /** Token lifetime in seconds, when known. */
+  expiresInSeconds?: number;
 }
 
 export interface DownloadedObject {
@@ -16,6 +19,31 @@ export interface DownloadedObject {
 }
 
 const DEFAULT_FILE_ACCESS_EXPIRY_MINUTES = 30;
+
+function getStorageErrorStatus(error: unknown): number | undefined {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "status" in error &&
+    typeof (error as { status: unknown }).status === "number"
+  ) {
+    return (error as { status: number }).status;
+  }
+  return undefined;
+}
+
+function isMissingStorageObjectError(error: unknown): boolean {
+  const status = getStorageErrorStatus(error);
+  return status === 400 || status === 404;
+}
+
+function logObjectExistsError(objectPath: string, error: unknown): void {
+  const status = getStorageErrorStatus(error);
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(
+    `Error checking storage object existence: [PATH]: ${objectPath} [MESSAGE]: ${message}, [STATUS]: ${status}`,
+  );
+}
 
 class SupabaseStorageClient {
   private readonly _supabaseClient: ReturnType<
@@ -34,7 +62,7 @@ class SupabaseStorageClient {
   private async _createUploadSignedUrl(data: {
     serverFileId: string;
     clientFileId: string;
-    storagePath: string;
+    storageKey: string;
   }): Promise<{
     serverFileId: string;
     clientFileId: string;
@@ -44,11 +72,11 @@ class SupabaseStorageClient {
   }> {
     const response = await this._supabaseClient.storage
       .from(env.NEXT_PUBLIC_SUPABASE_STORAGE_BUCKET_NAME)
-      .createSignedUploadUrl(data.storagePath, { upsert: true });
+      .createSignedUploadUrl(data.storageKey, { upsert: true });
 
     if (response.error) {
       console.log(
-        `Error for path: ${data.storagePath}: [MESSAGE]: ${response.error.message}, [STATUS]: ${response.error.status}, [CAUSE]: ${response.error.cause}`,
+        `Error for path: ${data.storageKey}: [MESSAGE]: ${response.error.message}, [STATUS]: ${response.error.status}, [CAUSE]: ${response.error.cause}`,
       );
       throw response.error;
     }
@@ -62,7 +90,7 @@ class SupabaseStorageClient {
   async getUploadSignedUrls(
     data: Array<{
       clientFileId: string;
-      storagePath: string;
+      storageKey: string;
       serverFileId: string;
     }>,
   ): Promise<SignedUrlResponseObject[]> {
@@ -70,7 +98,7 @@ class SupabaseStorageClient {
       return this._createUploadSignedUrl({
         serverFileId: value.serverFileId,
         clientFileId: value.clientFileId,
-        storagePath: value.storagePath,
+        storageKey: value.storageKey,
       });
     });
 
@@ -86,7 +114,7 @@ class SupabaseStorageClient {
             clientFileId: element.clientFileId,
             signedUrl: element.signedUrl,
             token: element.token,
-            storagePath: element.path,
+            storageKey: element.path,
           });
         }
       }
@@ -239,20 +267,20 @@ class SupabaseStorageClient {
   }
 
   async upload(
-    storagePath: string,
+    storageKey: string,
     fileBody: Buffer | Blob | ArrayBuffer,
     options?: { contentType?: string; upsert?: boolean },
   ) {
     const { data, error } = await this._supabaseClient.storage
       .from(env.NEXT_PUBLIC_SUPABASE_STORAGE_BUCKET_NAME)
-      .upload(storagePath, fileBody, {
+      .upload(storageKey, fileBody, {
         contentType: options?.contentType,
         upsert: options?.upsert ?? true,
       });
 
     if (error) {
       console.log(
-        `Error uploading file: [PATH]: ${storagePath} [MESSAGE]: ${error.message}, [STATUS]: ${error.status}, [CAUSE]: ${error.cause}`,
+        `Error uploading file: [PATH]: ${storageKey} [MESSAGE]: ${error.message}, [STATUS]: ${error.status}, [CAUSE]: ${error.cause}`,
       );
       throw error;
     }
@@ -263,17 +291,38 @@ class SupabaseStorageClient {
   /**
    * Checks whether an object exists in the storage bucket.
    *
+   * Supabase answers HEAD with 400/404 when the object is absent, and
+   * storage-js surfaces that as `{ data: false, error }` instead of throwing.
+   * Treat those statuses as "missing"; anything else is a real failure so the
+   * caller does not mistake an outage for an absent upload.
    */
   async objectExists(objectPath: string): Promise<boolean> {
-    const { data: exists, error } = await this._supabaseClient.storage
-      .from(env.NEXT_PUBLIC_SUPABASE_STORAGE_BUCKET_NAME)
-      .exists(objectPath);
+    const storage = this._supabaseClient.storage.from(
+      env.NEXT_PUBLIC_SUPABASE_STORAGE_BUCKET_NAME,
+    );
+    type ExistsResult = Awaited<ReturnType<typeof storage.exists>>;
+    let result: ExistsResult;
 
-    if (error) {
+    try {
+      result = await storage.exists(objectPath);
+    } catch (error) {
+      if (isMissingStorageObjectError(error)) {
+        return false;
+      }
+      logObjectExistsError(objectPath, error);
       throw error;
     }
 
-    return exists;
+    if (!result.error) {
+      return result.data;
+    }
+
+    if (isMissingStorageObjectError(result.error)) {
+      return false;
+    }
+
+    logObjectExistsError(objectPath, result.error);
+    throw result.error;
   }
 
   async deleteFiles(objectPaths: string[]): Promise<void> {

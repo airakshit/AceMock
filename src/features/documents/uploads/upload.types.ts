@@ -19,6 +19,11 @@ export interface DocumentUploadMeta extends Meta {
   sessionId?: string;
 
   /**
+   * Cache-Control lifetime for the stored object (seconds as a string).
+   */
+  cacheControl?: string;
+
+  /**
    * Owning document (set when credentials are attached) — the upload
    * runtime keys heartbeats, finalization and blob cleanup on this.
    */

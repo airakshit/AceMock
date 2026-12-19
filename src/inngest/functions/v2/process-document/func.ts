@@ -78,7 +78,7 @@ export const processDocument = inngest.createFunction(
           // Download file blob from Supabase storage
           start = performance.now();
           const downloaded = await supabaseStorageClient.downloadSingle(
-            file.storagePath,
+            file.storageKey,
           );
 
           logger.info(
@@ -92,7 +92,7 @@ export const processDocument = inngest.createFunction(
 
           if (!downloaded || !downloaded.data) {
             throw new Error(
-              `Failed to download file from storage path: ${file.storagePath}`,
+              `Failed to download file from storage path: ${file.storageKey}`,
             );
           }
 

@@ -1,6 +1,8 @@
 {
   "id": "1dc11181-4669-4453-99b0-dacab9df755e",
   "prevId": "e17564d5-fd01-44ef-a7f9-664e2fe64740",
+  "id": "8a5ba992-9783-4aff-a9c2-601c3b4f7d24",
+  "prevId": "e9e8ec65-6d55-4196-b5a5-e3392f9fdd70",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -52,6 +54,14 @@
         },
         "content_probe": {
           "name": "content_probe",
+        "storage_key": {
+          "name": "storage_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "content_sha256": {
+          "name": "content_sha256",
           "type": "text",
           "primaryKey": false,
           "notNull": false
@@ -63,6 +73,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'pending'"
+        },
+        "failure_code": {
+          "name": "failure_code",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "processing_status": {
           "name": "processing_status",
@@ -105,6 +121,23 @@
         }
       },
       "indexes": {},
+      "indexes": {
+        "idx_document_files_session_id": {
+          "name": "idx_document_files_session_id",
+          "columns": [
+            {
+              "expression": "session_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "document_files_document_id_documents_id_fk": {
           "name": "document_files_document_id_documents_id_fk",
@@ -349,6 +382,25 @@
           "notNull": true,
           "default": "'active'"
         },
+        "lease_owner": {
+          "name": "lease_owner",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lease_epoch": {
+          "name": "lease_epoch",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "lease_expires_at": {
+          "name": "lease_expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "last_heartbeat_at": {
           "name": "last_heartbeat_at",
           "type": "timestamp with time zone",
@@ -401,6 +453,22 @@
             }
           ],
           "isUnique": true,
+          "where": "\"upload_sessions\".\"status\" = 'active'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "idx_upload_sessions_recovery_expires_at_active": {
+          "name": "idx_upload_sessions_recovery_expires_at_active",
+          "columns": [
+            {
+              "expression": "recovery_expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
           "where": "\"upload_sessions\".\"status\" = 'active'",
           "concurrently": false,
           "method": "btree",
@@ -768,6 +836,8 @@
         },
         "not_ready_reason": {
           "name": "not_ready_reason",
+        "question_diagram": {
+          "name": "question_diagram",
           "type": "text",
           "primaryKey": false,
           "notNull": false
@@ -780,6 +850,12 @@
         },
         "solution": {
           "name": "solution",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "solution_diagram": {
+          "name": "solution_diagram",
           "type": "text",
           "primaryKey": false,
           "notNull": false

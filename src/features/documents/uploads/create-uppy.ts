@@ -5,7 +5,71 @@ import Tus from "@uppy/tus";
 import type { HttpRequest, HttpResponse } from "tus-js-client";
 import { env } from "@/config/env/client";
 import { UPPY_UPLOAD_CONFIG } from "./upload.config";
-import { DocumentUploadMeta } from "./upload.types";
+import type { DocumentUploadMeta } from "./upload.types";
+import type { UploadTokenCache } from "./upload-token-cache";
+
+/**
+ * One Uppy instance per upload session.
+ *
+ * A session is the server-owned unit of intent; Uppy is only the local
+ * executor for its bytes. Giving every session its own instance keeps file
+ * limits, fingerprinting and plugin state from bleeding across documents,
+ * and lets a completed session be destroyed without touching another one.
+ */
+
+export interface SessionUppyContext {
+  documentId: string;
+  sessionId: string;
+  /** Lease epoch granted by the server for this session. */
+  leaseEpoch: number;
+  /** Lease owner (per tab load). */
+  clientId: string;
+  tokenCache: UploadTokenCache;
+  /** Persists the TUS resource URL for a file (route handler). */
+  saveUploadRef: (fileId: string, uploadUrl: string) => Promise<void>;
+  onError?: (error: unknown) => void;
+}
+
+export interface SessionUppyFileInput {
+  clientFileId: string;
+  file: File;
+  /** document_files.id — server identity. */
+  serverFileId: string;
+  bucketName: string;
+  /** Canonical storage object key (`document_files.storage_key`). */
+  storageKey: string;
+  contentType: string;
+  /** Existing TUS resource to continue (resume only). */
+  uploadUrl?: string | null;
+}
+
+export interface SessionUppy {
+  uppy: Uppy<DocumentUploadMeta>;
+  /** Adds one file and applies its TUS options in a single state update. */
+  addFile: (input: SessionUppyFileInput) => string;
+}
+
+/**
+ * Extra options `@uppy/tus` merges from `file.tus` into the tus.Upload
+ * constructor. The shipped `UppyFile` type does not model them, so the one
+ * assignment below is narrowed explicitly instead of scattering casts.
+ */
+interface TusFileOptions {
+  uploadUrl?: string | null;
+  onUploadUrlAvailable?: () => void;
+  [key: string]: unknown;
+}
+
+type FileStateWithTus = Partial<
+  UppyFile<DocumentUploadMeta, Record<string, never>>
+> & { tus?: TusFileOptions };
+
+function getTusOptions(
+  uppy: Uppy<DocumentUploadMeta>,
+  uppyFileId: string,
+): TusFileOptions | undefined {
+  return (uppy.getFile(uppyFileId) as FileStateWithTus | undefined)?.tus;
+}
 
 /**
  * Decodes the TUS `Upload-Metadata` header value.
@@ -28,37 +92,86 @@ function parseTusMetadata(headerValue?: string | null): Record<string, string> {
 }
 
 /**
- * Finds the corresponding Uppy file for a TUS request by
- * decoding the TUS `Upload-Metadata` header.
+ * Finds the Uppy file a TUS request belongs to. `serverFileId` is preferred
+ * when present; otherwise the storage object path (`objectName`) — the only
+ * field guaranteed to be in the wire metadata — identifies it.
  */
 export function findFileByRequest(
   req: HttpRequest,
   uppy: Uppy<DocumentUploadMeta>,
-): UppyFile<DocumentUploadMeta, Record<string, never>> | undefined {
+):
+  | UppyFile<DocumentUploadMeta, Record<string, never>>
+  | undefined {
   const metadata = parseTusMetadata(req.getHeader("Upload-Metadata"));
   const files = uppy.getFiles();
 
   if (metadata.serverFileId) {
-    const file = files.find((f) => f.meta.serverFileId === metadata.serverFileId);
+    const file = files.find(
+      (f) => f.meta.serverFileId === metadata.serverFileId,
+    );
     if (file) return file;
   }
 
-  // Matches the object name
   if (metadata.objectName) {
-    const file = files.find((f) => f.meta.objectName?.trim() === metadata.objectName.trim());
+    const file = files.find(
+      (f) => f.meta.objectName?.trim() === metadata.objectName.trim(),
+    );
     if (file) return file;
   }
 
   return undefined;
 }
 
-export function createDocumentUppy(): Uppy<DocumentUploadMeta> {
+function resolveAgainst(base: string, location: string): string {
+  try {
+    return new URL(location, base).toString();
+  } catch {
+    return location;
+  }
+}
+
+export function createSessionUppy(
+  context: SessionUppyContext,
+): SessionUppy {
   /**
-   * Tracks in-flight or completed DB persistence promises for TUS endpoints.
-   * Keyed by serverFileId to prevent redundant network and DB calls.
-   * Scoped to this Uppy instance to prevent state bleeding across batches.
+   * Upload URL captured from the POST 201 `Location` header. tus invokes
+   * `onUploadUrlAvailable` immediately after `onAfterResponse`, so the map is
+   * already populated when the per-file callback runs.
    */
-  const pendingSaveTusRef = new Map<string, Promise<void>>();
+  const latestUploadUrlByUppyId = new Map<string, string>();
+
+  /**
+   * Resource references already persisted for this session. PATCH requests
+   * await the shared save promise, so no byte leaves the browser before the
+   * server knows where the TUS resource lives.
+   */
+  const savedUrlByServerFileId = new Map<string, string>();
+  const pendingRefSaves = new Map<string, Promise<void>>();
+
+  function ensureRefSaved(
+    serverFileId: string,
+    uploadUrl: string,
+  ): Promise<void> {
+    if (savedUrlByServerFileId.get(serverFileId) === uploadUrl) {
+      return Promise.resolve();
+    }
+
+    const pendingKey = `${serverFileId}:${uploadUrl}`;
+    const existing = pendingRefSaves.get(pendingKey);
+    if (existing) return existing;
+
+    const promise = context
+      .saveUploadRef(serverFileId, uploadUrl)
+      .then(() => {
+        savedUrlByServerFileId.set(serverFileId, uploadUrl);
+      })
+      .finally(() => {
+        pendingRefSaves.delete(pendingKey);
+      });
+
+    pendingRefSaves.set(pendingKey, promise);
+    return promise;
+  }
 
   const uppy = new Uppy<DocumentUploadMeta>({
     autoProceed: false,
@@ -68,100 +181,88 @@ export function createDocumentUppy(): Uppy<DocumentUploadMeta> {
       maxFileSize: UPPY_UPLOAD_CONFIG.MAX_FILE_SIZE_MB * 1024 * 1024,
     },
 
-    allowMultipleUploadBatches: false,
+    /**
+     * Resume can add a re-selected file after the first batch already
+     * finished; Uppy blocks `addFile` once `allowNewUpload` flips false, so
+     * keep multiple batches allowed. The coordinator still commits the
+     * session only when every file of the session is accounted for.
+     */
+    allowMultipleUploadBatches: true,
   });
 
   uppy.use(Tus, {
     endpoint: UPPY_UPLOAD_CONFIG.TUS_ENDPOINT,
-    limit: UPPY_UPLOAD_CONFIG.MAX_CONCURRENT_UPLOAD,
+    limit: UPPY_UPLOAD_CONFIG.MAX_UPLOADS_PER_SESSION,
     retryDelays: UPPY_UPLOAD_CONFIG.RETRY_DELAYS,
     chunkSize: UPPY_UPLOAD_CONFIG.CHUNK_SIZE_MB * 1024 * 1024,
-    storeFingerprintForResuming: false,
 
     /**
-     * Only these fields should become TUS metadata.
-     * uploadToken must NOT be sent as TUS metadata.
+     * The session's resume identity is the server file row + sha256. tus's
+     * local fingerprint store is deliberately not used: it leaks file bytes
+     * identifiers into the browser between unrelated attempts.
      */
+    storeFingerprintForResuming: false,
+    removeFingerprintOnSuccess: true,
+    uploadDataDuringCreation: false,
+
+    /** Only these fields become TUS metadata (server wire contract). */
     allowedMetaFields: UPPY_UPLOAD_CONFIG.ALLOWED_METADATA_FIELDS,
 
-    headers: (file) => {
-      const token: string = file.meta.uploadToken as string;
-      if (!token) {
-        throw new Error(`No token available for file: ${file.name}`);
-      }
-      return {
-        apikey: env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,
-        Authorization: `Bearer ${token}`,
-        "x-signature": token,
-        "x-upsert": "true",
-      };
-    },
-
     /**
-     * Captures TUS endpoint immediately when Supabase returns 201 Created
-     * on the initial POST and triggers saving the endpoint reference in parallel.
-     * Uses an API route instead of a Next.js Server Action to allow concurrent requests.
+     * Static headers only. `x-signature` is set per request in
+     * `onBeforeRequest` from the token cache so a refreshed token is used
+     * and the header is never sent twice.
      */
+    headers: () => ({
+      apikey: env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,
+      // Signed-token uploads must allow overwrite-from-scratch: the recovery
+      // table reuses the same storage key for reupload.
+      "x-upsert": "true",
+    }),
+
     onAfterResponse: async (req: HttpRequest, res: HttpResponse) => {
+      // A rejected token is dead: force a refresh on the next attempt.
+      if (res.getStatus() === 401 || res.getStatus() === 403) {
+        const file = findFileByRequest(req, uppy);
+        const serverFileId = file?.meta.serverFileId;
+        if (serverFileId) context.tokenCache.invalidate(serverFileId);
+        return;
+      }
+
       if (req.getMethod() !== "POST" || res.getStatus() !== 201) return;
 
       const location = res.getHeader("Location");
       if (!location) return;
 
       const file = findFileByRequest(req, uppy);
-      if (!file) {
-        console.warn("[uppy:tus] File cannot be identified from request metadata in onAfterResponse");
-        return;
-      }
-      const serverFileId = file.meta.serverFileId;
-      const sessionId = file.meta.sessionId;
+      if (!file) return;
 
-      if (serverFileId && sessionId && !pendingSaveTusRef.has(serverFileId)) {
-        const saveTusRefPromise = (async () => {
-          const response = await fetch("/api/documents/upload-ref", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              sessionId,
-              documentFileId: serverFileId,
-              uploadRef: location,
-            }),
-          });
-
-          const result = await response.json().catch(() => null);
-
-          if (!response.ok || !result?.success) {
-            const errorMsg =
-              result?.error?.message ||
-              `HTTP ${response.status}: Failed to save TUS endpoint`;
-            console.error(
-              "[uppy:tus] Failed to save TUS endpoint reference:",
-              result?.error ?? errorMsg,
-            );
-            throw new Error(errorMsg);
-          }
-        })();
-
-        pendingSaveTusRef.set(serverFileId, saveTusRefPromise);
-      }
+      latestUploadUrlByUppyId.set(
+        file.id,
+        resolveAgainst(req.getURL(), location),
+      );
     },
 
-    /**
-     * Synchronization Barrier:
-     * Never allow ANY byte chunk (PATCH) to be sent until the TUS endpoint
-     * has been confirmed and saved in the database!
-     */
-    onBeforeRequest: async (req, file) => {
+    onBeforeRequest: async (req: HttpRequest, file) => {
+      const serverFileId = file?.meta.serverFileId as string | undefined;
+      if (!serverFileId) return;
+
+      // Fresh token on every request; the cache returns the same value while
+      // it is comfortably valid and shares one refresh across parallel files.
+      const token = await context.tokenCache.getToken(serverFileId);
+      // Always overwrite: after a 401/403 the cache was invalidated and this
+      // request must carry the newly minted token, not a stale value.
+      req.setHeader("x-signature", token);
+
+      // Bytes may only move after the server knows the TUS resource URL.
       if (req.getMethod() === "PATCH") {
-        const serverFileId = (file?.meta as DocumentUploadMeta | undefined)
-          ?.serverFileId;
-        if (serverFileId) {
-          const saveTusRefPromise = pendingSaveTusRef.get(serverFileId);
-          if (saveTusRefPromise) {
-            await saveTusRefPromise;
-          }
+        const uploadUrl =
+          latestUploadUrlByUppyId.get(file.id) ??
+          getTusOptions(uppy, file.id)?.uploadUrl ??
+          req.getURL();
+
+        if (uploadUrl) {
+          await ensureRefSaved(serverFileId, uploadUrl);
         }
       }
     },
@@ -169,22 +270,57 @@ export function createDocumentUppy(): Uppy<DocumentUploadMeta> {
 
   uppy.on("error", (error) => {
     console.error("[uppy:error] Global error:", error);
+    context.onError?.(error);
   });
 
-  uppy.on("upload-error", (file, error, response) => {
-    console.error(
-      "[uppy:upload-error] File:",
-      file?.name,
-      "Error:",
-      error,
-      "Response:",
-      response,
-    );
+  uppy.on("upload-error", (_file, error) => {
+    console.error("[uppy:upload-error]", error);
+    context.onError?.(error);
   });
 
-  uppy.on("cancel-all", () => {
-    pendingSaveTusRef.clear();
+  uppy.on("complete", () => {
+    latestUploadUrlByUppyId.clear();
   });
 
-  return uppy;
+  function addFile(input: SessionUppyFileInput): string {
+    const uppyFileId = uppy.addFile({
+      id: input.clientFileId,
+      name: input.file.name,
+      type: input.contentType,
+      data: input.file,
+      meta: {
+        clientFileId: input.clientFileId,
+        serverFileId: input.serverFileId,
+        sessionId: context.sessionId,
+        documentId: context.documentId,
+        bucketName: input.bucketName,
+        objectName: input.storageKey,
+        contentType: input.contentType,
+        cacheControl: "3600",
+        relativePath: input.file.name,
+      },
+    });
+
+    const onUploadUrlAvailable = () => {
+      const uploadUrl = latestUploadUrlByUppyId.get(uppyFileId);
+      if (!uploadUrl) return;
+
+      // Fire-and-forget: the PATCH barrier in onBeforeRequest awaits the same
+      // promise (or retries it) before any byte is sent.
+      void ensureRefSaved(input.serverFileId, uploadUrl).catch((error) =>
+        console.warn("[uppy:tus] upload-ref save failed:", error),
+      );
+    };
+
+    const tus: TusFileOptions = {
+      onUploadUrlAvailable,
+      ...(input.uploadUrl ? { uploadUrl: input.uploadUrl } : {}),
+    };
+
+    uppy.setFileState(uppyFileId, { tus } as FileStateWithTus);
+
+    return uppyFileId;
+  }
+
+  return { uppy, addFile };
 }

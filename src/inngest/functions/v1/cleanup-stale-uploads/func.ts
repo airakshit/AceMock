@@ -83,9 +83,9 @@ export const cleanupStaleUploads = inngest.createFunction(
               );
             }
 
-            if (file.storagePath) {
+            if (file.storageKey) {
               try {
-                await supabaseStorageClient.deleteFiles([file.storagePath]);
+                await supabaseStorageClient.deleteFiles([file.storageKey]);
               } catch {
                 // Ignored: same object likely already removed above.
               }

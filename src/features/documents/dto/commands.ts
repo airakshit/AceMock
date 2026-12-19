@@ -5,20 +5,13 @@ import {
   DocumentProcessingStatus,
   FileProcessingStatus,
   FilePageOCRStatus,
+  FileUploadStatus,
 } from "../types";
 import type { V3StepName } from "@/inngest/functions/v3";
 
 // ===========================================================================
 // Upload sessions
 // ===========================================================================
-
-export interface CreateUploadSessionCommand {
-  id: string;
-  userId: string;
-  documentId: string;
-  /** Absolute deadline after which the attempt can no longer be resumed. */
-  recoveryExpiresAt: Date;
-}
 
 export interface UpdateUploadSessionStatusCommand {
   sessionId: string;
@@ -28,8 +21,24 @@ export interface UpdateUploadSessionStatusCommand {
 
 export interface TouchUploadSessionCommand {
   sessionId: string;
+  userId: string;
+  leaseOwner: string;
+  leaseEpoch: number;
   /** Optional per-file progress snapshot (documentFileId → state). */
   progress?: Record<string, unknown>;
+}
+
+export interface ReleaseLeaseCommand {
+  sessionId: string;
+  leaseOwner: string;
+  leaseEpoch: number;
+}
+
+export interface ClaimLeaseCommand {
+  sessionId: string;
+  userId: string;
+  leaseOwner: string;
+  leaseEpoch: number;
 }
 
 // ===========================================================================
@@ -48,12 +57,15 @@ export interface CreateDocumentFileCommand {
   documentId: string;
   /** Upload session that owns this in-flight upload. */
   sessionId?: string | null;
-  /** Content fingerprint of the selected file (client-computed). */
-  contentProbe?: string | null;
+  /** Whole-file SHA-256 (v2 identity). */
+  contentSha256?: string | null;
+  /** Canonical storage object key (folder + normalized filename). */
+  storageKey: string;
   filename: string;
   mimeType: string;
   fileSize: number;
-  storagePath: string;
+  /** Machine-readable reason for the last transfer failure, if any. */
+  failureCode?: string | null;
 }
 
 export interface UpdateDocumentCommand {
@@ -71,10 +83,12 @@ export interface UpdateDocumentFileCommand {
   filename?: string;
   mimeType?: string;
   fileSize?: number;
-  storagePath?: string;
+  storageKey?: string;
+  contentSha256?: string | null;
+  failureCode?: string | null;
+  uploadStatus?: FileUploadStatus;
   uploadRef?: string;
   delete?: boolean;
-  uploadStatus?: "uploading" | "uploaded" | "failed";
 }
 
 export interface UpdateDocumentFileProcessingStatusCommand {
@@ -86,26 +100,7 @@ export interface UpdateFilesUploadStatusCommand {
   documentId: string;
   /** Files whose uploadStatus should be flipped. */
   fileIds: string[];
-  uploadStatus:
-    | "pending"
-    | "uploading"
-    | "uploaded"
-    | "failed"
-    | "cancelled"
-    | "expired";
-}
-
-export interface SaveUploadReferenceCommand {
-  fileId: string;
-  documentId: string;
-  /** TUS upload resource URL created by the client. */
-  uploadRef: string;
-}
-
-export interface ReconcileVerifiedFilesCommand {
-  documentId: string;
-  verifiedFileIds: string[];
-  failedFileIds: string[];
+  uploadStatus: FileUploadStatus;
 }
 
 // ===========================================================================

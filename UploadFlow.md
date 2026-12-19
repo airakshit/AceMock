@@ -1,515 +1,818 @@
-# Document Upload Sessions — Architecture & Data Flows (v2)
+# UploadFlow.md: multi-file resumable uploads (v3)
 
-Resumable, direct-to-Supabase document uploads. The **server owns every upload
-attempt** as an *upload session*; the browser is a dumb executor that holds
-files and TUS connections in memory, persists nothing but identity metadata,
-and never decides who may resume.
+Stack: Next.js App Router, Supabase Storage (signed TUS uploads), Uppy `@uppy/tus`, Postgres with Drizzle.
 
-> **The Uppy TUS fingerprint is completely abandoned.** No fingerprint is
-> stored, trusted, or consulted (`storeFingerprintForResuming: false`). All
-> resume decisions come from server actions that return per-file recovery
-> plans (§ Recovery algorithm).
+This is a design specification. The code is illustrative and has not been run against your project. Items to confirm are listed in [section 13](#13-verify-before-relying-on-this).
+
+## Contents
+
+1. [Principles](#1-principles)
+2. [Endpoint map](#2-endpoint-map)
+3. [Data model](#3-data-model)
+4. [Shared server rules](#4-shared-server-rules)
+5. [The core helper: commitFile](#5-the-core-helper-commitfile)
+6. [Client setup](#6-client-setup)
+7. [Create flow](#7-create-flow)
+8. [While uploading](#8-while-uploading)
+9. [Resume and retry](#9-resume-and-retry)
+10. [Cancel, delete, download](#10-cancel-delete-download)
+11. [Background jobs](#11-background-jobs)
+12. [Failure scenarios](#12-failure-scenarios)
+13. [Verify before relying on this](#13-verify-before-relying-on-this)
 
 ---
 
-## 1. Tech stack & invariants
+## 1. Principles
 
-| Concern | Choice |
+1. **The file is the unit of success.** A file is `uploaded` as soon as the server verifies the bytes in storage, whatever happens to its siblings.
+2. **The server decides, the browser executes.** The browser never decides whether it may resume, where to write, or whether an upload succeeded.
+3. **Storage is the truth about bytes. Postgres is the truth about intent.** Before failing or finalizing an unfinished file, ask storage whether it landed.
+4. **Lease state changes are conditional updates** (`UPDATE ... WHERE lease_owner = ... AND lease_epoch = ...`). Zero rows updated means someone else moved the lease first: report the current state (`LEASE_LOST` or `SESSION_ENDED`).
+5. **Transfer and lifecycle requests are safe to repeat.** Each heartbeat, token, upload-ref, commit, completion and resume call is safe to retry. Document creation is always a fresh create; the form locks submission while the create request is in flight.
+6. **A completed object is deleted only by an explicit user delete or stale-upload cleanup.** Storage objects are never deleted by SQL.
+
+### Changes from the earlier design doc
+
+Writing out every step exposed these. Follow this file where they differ.
+
+| Change | Why |
 | --- | --- |
-| Framework | Next.js App Router, Server Actions |
-| Storage | Supabase Storage (TUS protocol endpoints) |
-| Client uploader | Uppy `@uppy/tus` (chunk ≤ 6 MiB, max 3 concurrent files, `x-upsert: true`) |
-| Client persistence | IndexedDB **metadata only** (ids, probes, sizes, FS handles). **Never file bytes.** |
-| Cross-tab claim | Web Locks: `upload-session:{documentId}` |
-| Liveness | heartbeat every 25 s; stale > 120 s |
-| Resumability window | 24 h (`recovery_expires_at`, absolute) |
-| Provider facts (verified against Supabase docs) | signed TUS token lives 2 h; an incomplete TUS upload expires after ~24 h; token renewal does **not** extend a TUS resource |
-| Content identity | SHA-256 content probe (`fileSize ‖ first 256 KiB ‖ last 256 KiB`; whole file when ≤ 512 KiB) |
-
-Rules enforced by this design:
-
-- **R1 — auto-continue within one live session**: network blips recover
-  inside the same session/tabs without user action (Uppy retry delays +
-  coordinator heartbeat).
-- **R2 — resume ONLY on explicit user click** (“Resume Upload” on the card);
-  the click runs `resumeDocumentUploadAction` and obeys its plan.
-- **R3 — a new attempt never hijacks or revives an abandoned session.** A new
-  document attempt is a new upload session; terminal sessions are never
-  revived (partial unique index + terminal guards).
-- **R4 — at most one ACTIVE session per document** (partial unique index,
-  DB-level).
-- **R5 — a document cannot claim resumability from a client fingerprint.**
-  Re-select verification is content-probe based; filename/size matches alone
-  are insufficient.
+| Create takes the lease (epoch 1) | Otherwise another client can claim a brand-new upload |
+| `commitFile` accepts any unfinished file and verifies against storage | The upload can finish even if saving its URL failed |
+| `commitFile` returns the real status after its update | Never report success when storage does not have the object |
+| One Uppy instance per upload session | `pauseAll()` on a 409 would otherwise pause other documents |
+| The epoch is required for heartbeat, upload-ref, token and release | Commit and completion verify against storage instead |
+| `uploaded` is the terminal file upload status | There is no file `completed` status; session completion is separate |
+| Resume plans use `resume`, `reupload` and `verify-commit` | `verify-commit` means bytes already landed; the client does not transfer them |
 
 ---
 
-## 2. Database schema (drizzle)
+## 2. Endpoint map
 
-### `upload_sessions` (new, migration 0023)
+**Use Server Actions for one-off user clicks. Use Route Handlers for anything that runs while bytes are moving.** Next.js [dispatches Server Actions one at a time per client](https://nextjs.org/docs/app/guides/server-actions), so a slow commit would delay heartbeats.
 
-```
-id                  uuid PK
-user_id             uuid NOT NULL → user (cascade)
-document_id         uuid NOT NULL → documents (cascade)
+### Server Actions
+
+| Action | Triggered by |
+| --- | --- |
+| `createDocumentAction` | Form submit |
+| `resumeDocumentUploadAction` | "Resume Upload" button |
+| `deleteDocumentAction` | Delete document |
+| `deleteDocumentFileAction` | Remove one file after upload is no longer active |
+| `updateDocumentAction` | Edit title/description |
+| `processDocumentAction` | Start document processing |
+| `getDocumentFileAccessUrlAction` | Open/download file |
+| `getUserDocumentAction`, `searchUserDocumentsAction`, `getDocumentsSummaryAction` | List/detail reads |
+
+### Route Handlers
+
+| Route | Triggered by |
+| --- | --- |
+| `POST /api/uploads/sessions/[sessionId]/heartbeat` | Every 25 s |
+| `POST /api/uploads/sessions/[sessionId]/release` | `pagehide` |
+| `POST /api/uploads/sessions/[sessionId]/complete` | Uppy batch finished |
+| `POST /api/uploads/files/[fileId]/upload-ref` | TUS upload URL created |
+| `POST /api/uploads/files/[fileId]/token` | Token close to expiry |
+| `POST /api/uploads/files/[fileId]/commit` | One file finished |
+| `GET /api/documents/[documentId]/upload-status` | Card polling (other tabs and devices) |
+
+---
+
+## 3. Data model
+
+```sql
+-- upload_sessions
+id                  uuid PRIMARY KEY
+user_id             uuid NOT NULL REFERENCES "user"(id) ON DELETE CASCADE
+document_id         uuid NOT NULL REFERENCES documents(id) ON DELETE CASCADE
 status              upload_session_status_enum NOT NULL DEFAULT 'active'
-                    ('active' | 'completed' | 'abandoned' | 'cancelled')
+                    -- active | completed | abandoned | cancelled
+lease_owner         uuid
+lease_epoch         integer NOT NULL DEFAULT 0
+lease_expires_at    timestamptz
 last_heartbeat_at   timestamptz NOT NULL DEFAULT now()
-recovery_expires_at timestamptz NOT NULL            -- created_at + 24h
-progress            jsonb DEFAULT '{}'              -- per-file progress cache
+recovery_expires_at timestamptz NOT NULL
+progress            jsonb DEFAULT '{}'::jsonb
 created_at          timestamptz NOT NULL DEFAULT now()
-ended_at            timestamptz NULL
-end_reason          text NULL
+ended_at            timestamptz
+end_reason          text
+
+CREATE UNIQUE INDEX uq_active_upload_session_per_document
+  ON upload_sessions (document_id) WHERE status = 'active';
+CREATE INDEX idx_upload_sessions_recovery_expires_at_active
+  ON upload_sessions (recovery_expires_at) WHERE status = 'active';
+
+-- document_files
+id                   uuid PRIMARY KEY
+document_id          uuid NOT NULL REFERENCES documents(id) ON DELETE CASCADE
+session_id           uuid REFERENCES upload_sessions(id) ON DELETE SET NULL
+filename             text NOT NULL
+file_size            bigint NOT NULL
+mime_type            text NOT NULL
+storage_key          text NOT NULL UNIQUE
+content_sha256       text,   -- whole-file SHA-256 identity
+upload_status        file_upload_status_enum NOT NULL DEFAULT 'pending'
+                     -- pending | uploading | uploaded | failed | cancelled | expired
+failure_code         text
+processing_status    file_processing_status_enum NOT NULL DEFAULT 'pending'
+                     -- pending | running | completed | failed
+upload_ref           text
+upload_ref_created_at timestamptz
+upload_complete_at   timestamptz
+deleted_at           timestamptz
+created_at           timestamptz NOT NULL DEFAULT now()
+
+CREATE INDEX idx_document_files_session_id ON document_files (session_id);
 ```
 
-Partial unique index — the R4 business rule at the DB level:
+### File status
 
-```
-uq_active_upload_session_per_document
-  UNIQUE (document_id) WHERE status = 'active'
-```
-
-### `document_files` (changed)
-
-| Column | Change |
+| Status | Meaning |
 | --- | --- |
-| `upload_status` | enum extended: `pending, uploading, uploaded, completed, failed, cancelled, expired`; default now `'pending'` |
-| `session_id` (new) | uuid NULL → `upload_sessions.id`, ON DELETE SET NULL. Binds the file to the attempt that owns it. |
-| `content_probe` (new) | text NULL — client-computed content fingerprint stored server-side for re-select verification |
-| `upload_ref` (new) | text NULL — **suggested column**: the TUS resource URL persisted via `saveUploadReference`. Required by the recovery algorithm (§8.2/§11). |
-| `upload_ref_created_at` (new) | timestamptz NULL — **suggested column**: when the TUS resource was created. Providers expire TUS uploads after ~24 h; this is the cheap lifetime pre-check before spending a network probe. |
-| `last_activity_at` | **removed** (superseded by session-level `last_heartbeat_at`) |
+| `pending` | Row exists, no TUS URL saved |
+| `uploading` | TUS URL saved |
+| `uploaded` | Object verified in storage. Transfer terminal state |
+| `failed` | Attempt failed. Resume plans a fresh upload |
+| `cancelled` | Transfer cancelled. Resume plans a fresh upload |
+| `expired` | Transfer expired. Resume plans a fresh upload |
 
-### Session state machine
+There is no file `completed` upload status. Document processing has its own `processing_status` column (`pending`, `running`, `completed`, `failed`).
 
-```
-            createDocument
-                 │  (status='active', recovery_expires_at=now+24h)
-                 ▼
-   ┌───────── active ─────────┐
-   │   live = fresh heartbeat │
-   │   interrupted = stale    │
-   ▼            │              ▼
-completed   heartbeat stops    abandoned (recovery window elapsed)
-(verify     & user resumes     (cron sweep or lazy expiry on any touch)
- bytes ✔)   → R2 path
-                │
-                ▼ (explicit user cancel)
-            cancelled
-```
+**Unfinished** below means `pending`, `uploading` or `failed`.
 
-- `completed` / `abandoned` / `cancelled` are **terminal**; nothing revives
-  them (`updateStatus` stamps `ended_at` + `end_reason`, guards are
-  idempotent).
-- `live` / `interrupted` / `expired` are *derived views* of an `active`
-  session (heartbeat freshness / recovery window), never stored.
+### Session status
 
-### File state machine (per session)
+`active`, then one of `completed`, `cancelled` or `abandoned` (all final). "Live", "interrupted" and "expired" are computed from timestamps and never stored.
 
-```
-pending ──(TUS resource created, saveUploadReference)──▶ uploading
-uploading ──(final offset confirmed, completeDocumentFileUpload)──▶ uploaded
-uploaded ──(storage verification ✔, completeUploadSession)──▶ completed
-any live state ──(terminal failure of attempt)──▶ cancelled | expired | failed
+### Storage key
 
-Network error is NOT a file state: it keeps the file "uploading" and is
-recovered by retry (R1) or resume (R2).
-```
+Built by the server from the stored file row; client-supplied paths are never trusted. The filename is stored in Postgres and normalized server-side before it appears in `storage_key`.
+
+- `storage_key` — canonical storage object key (folder + normalized filename): `user/{userId}/documents/{documentId}/files/{fileId}/{filename}`. This is the path passed to Supabase signed upload, TUS `objectName`, object-exists, and access-URL calls. Documents are not public objects; `storage_key` is the single storage location source.
+
+`storage_key` is what the storage provider sees during uploads and verification; a TUS upload URL must resolve under `{bucket}/{storage_key}`, so a folder-only upload reference can never write bytes beside the expected object.
 
 ---
 
-## 3. Where everything lives
+## 4. Shared server rules
 
-```
-src/db/schemas/documents/upload-sessions.ts        table + enum + partial unique index
-src/db/schemas/documents/document-files.ts         files (+ probe/refs/session_id)
-drizzle/0023_upload_sessions_and_file_lifecycle.sql
+Every action and route does these, in order:
 
-src/features/documents/
-  service.ts                                       all session services (§5)
-  actions/types.ts                                 payloads/responses (contract §6)
-  actions/create-document.ts                       createDocumentAction
-  actions/save-upload-reference.ts                 saveUploadReferenceAction
-  actions/heartbeat-upload-session.ts              heartbeatUploadSessionAction
-  actions/get-upload-session-status.ts             getUploadSessionStatusAction
-  actions/resume-document-upload.ts                resumeDocumentUploadAction
-  actions/complete-document-file-upload.ts         completeDocumentFileUploadAction
-  actions/complete-upload-session.ts               completeUploadSessionAction
-  actions/cancel-upload-session.ts                 cancelUploadSessionAction
-  repositories/upload-sessions.repository.ts       session CRUD/queries
-  repositories/documents.repository.ts             files (incl. saveUploadReference,
-                                                   reconcileVerifiedFiles)
-  uploads/upload-session-constants.ts              timing knobs (25s/120s/24h/3)
-  uploads/upload-probe.ts                          SHA-256 probe + isProbeVerified
-  uploads/upload-session-storage.ts                metadata-only IndexedDB + sweep
-  uploads/upload-coordinator.ts                    Web Lock owner: heartbeat, ref-sync,
-                                                   per-file complete, session commit
-  uploads/recovery-decision.ts                     §11 decision table (pure, tested)
-  uploads/document-uploader-provider.tsx           owns Uppy; create/resume/reselect flows
-  uploads/use-document-uploader.ts                 Uppy bindings (addFiles, credentials…)
-  uploads/create-uppy.ts                           6 MiB chunks, x-upsert, no fingerprints
-                                                   + immediate upload-ref sync hook (§4.2)
-  components/DocumentForm.tsx                      PURE create form - no upload
-                                                     state; fires documents:created
-                                                     (instant list insert with the
-                                                     create response DTO) and hands
-                                                     off to the provider
-  components/DocumentCard.tsx                      orchestrator: resolves ONE of
-                                                     three modes (display /
-                                                     uploading / resuming); status
-                                                     badge; animated border beam in
-                                                     live modes; explicit resume
-  components/document-card-view.ts                PURE card logic (no JSX): mode
-                                                     resolver, status view resolver,
-                                                     file summary, live badge map
-  components/DocumentFilesList.tsx                expanded files section: server
-                                                     rows + live overlay (per-file
-                                                     progress, pause/resume/retry,
-                                                     batch panel, re-select rows)
-  components/FileDropzone.tsx                      FS handle capture (drag & drop + FS Access picker)
-src/lib/supabase/tus-probe.ts                      server-side HEAD probe of a TUS ref
-src/inngest/functions/v1/cleanup-stale-uploads/    24h abandonment sweep (hourly cron)
-tests/resumable-uploads.test.ts                    unit tests (constants, probe, §11)
+1. **Authenticate.** No session: `UNAUTHENTICATED` (`401` on routes).
+2. **Check origin (routes only).** Server Actions have a built-in Origin check; your own routes need one. Require `Origin` to equal your app origin and `Content-Type: application/json`.
+3. **Validate the body** with zod. Reject unknown fields.
+4. **Authorize by query**, for example `WHERE id = $fileId AND user_id = $userId` (or session-scoped file lookup). Return `NOT_FOUND` for someone else's row, so ids cannot be probed.
+5. **Rate limit** per user (create and token especially).
+6. **Use database time** (`now()`), never a client timestamp.
+
+Never log tokens or full upload URLs. The Supabase secret key stays on the server.
+
+### Result shape
+
+```ts
+type Result<T> =
+  | { ok: true; data: T }
+  | { ok: false; code: ErrorCode; message: string; retryAfterSeconds?: number }
 ```
 
----
-
-## 4. The upload session coordinator (browser)
-
-One coordinator runs per in-flight attempt, **inside the Web Lock callback**
-so the lock is held for its entire lifetime:
-
-```
-navigator.locks.request(`upload-session:${documentId}`, { ifAvailable: true },
-  async (lock) => {
-    if (!lock) → refuse: "upload is already running in another tab"
-    …coordinator loop…
-  })
-```
-
-While holding `upload-session:{documentId}` the coordinator:
-
-1. **Heartbeats** `heartbeatUploadSessionAction` every **25 s** with a
-   per-file progress snapshot (`{documentFileId, status, offsetBytes}`) —
-   derived from Uppy file state, never from fingerprints.
-2. **Ref-sync** (two paths, mutually idempotent via
-   `serverFileId:uploadRef` keys in the coordinator):
-   - **Immediate (authoritative)**: tus-js-client invokes the per-file
-     `onUploadUrlAvailable` callback inside `_createUpload`
-     synchronously right after the create request returns `201` and the
-     client parses its `Location` header — i.e., **the moment the TUS
-     endpoint exists**, before any chunk is sent. `setCredentials`
-     attaches a per-file closure per file (`attachOnUploadUrlAvailable`
-     in `create-uppy.ts`, carried to tus-js-client through @uppy/tus's
-     per-file merge `...(file.tus || {})`), which reads the fresh URL
-     from the plugin's public `uploaders[uppyFileId].url` (assigned
-     before the callback fires) and dispatches (`serverFileId`, URL)
-     into the coordinator's `saveUploadRef`. Without this, a queued
-     file's ref could stay server-unknown for a full heartbeat cycle,
-     and a tab close in that window would degrade a perfectly good ~24h
-     resource to the re-upload path.
-     Fire-and-forget by construction — the sink owns the server action,
-     the callback itself never delays a request.
-     Resumed resources are unaffected: `_createUpload` only runs for
-     fresh creates and upload-retry fallbacks; resuming an EXISTING
-     resource via HTTP HEAD does not fire the hook, and those refs are
-     already server-owned anyway.
-   - **Fallback sweep**: the heartbeat tick still pushes any
-     `file.tus.uploadUrl` known to Uppy's file state that the immediate
-     hook has not covered (restored states, plugin-version gaps) —
-     deduped by the same key inside `saveUploadRef`.
-   The uppy option merge (`...(file.tus || {})`) is the ONLY per-file
-   channel the plugin gets (both continuation URLs and the immediate
-   ref-sync callback live per file); nothing is read from
-   `localStorage`. The sink is registered per active coordinator via
-   `setUploadRefHandler` (WeakMap keyed by the uppy instance — no
-   React refs); no handler registered → only the fallback sweep runs.
-3. **Per-file completion**: Uppy `upload-success` →
-   `completeDocumentFileUploadAction` (uploading → uploaded).
-4. **Commit**: Uppy `complete` with zero failures → awaits all in-flight
-   completions → `completeUploadSessionAction` → on success the IndexedDB
-   record is deleted; on unreconciled files the user is told to re-upload.
-5. **pagehide flush**: one last heartbeat (progress snapshot only) so a
-   tab close leaves the freshest offsets behind.
-
-Failures inside the heartbeat (server said “terminal / expired”) end the
-lifecycle gracefully with a toast; the session on the server already decided
-that.
-
----
-
-## 5. Server action contracts
-
-All actions follow the repo pattern (`requireSession`, `ServerActionError`,
-`handleActionError` → `ServerActionResult<T>`). Exact payload/response shapes:
-`src/features/documents/actions/types.ts`.
-
-| Action | Semantics |
-| --- | --- |
-| `createDocumentAction` | Creates document + files (+ `contentProbe` per file) + the ACTIVE session in ONE transaction; mints short-lived signed TUS credentials after commit. Response: `{documentId, sessionId, files: SignedUrlResponseObject[]}`. |
-| `saveUploadReferenceAction` | Stores the client’s TUS resource URL for one file (`session_id`-scoped, ownership-checked), `pending → uploading`. Rejects non-active sessions (409). |
-| `heartbeatUploadSessionAction` | Refreshes `last_heartbeat_at` (and the progress cache). **409** when the session is terminal or its recovery window elapsed (lazy abandonment). |
-| `getUploadSessionStatusAction` | Read-only: the document’s relevant session (active one, else most recent terminal one). |
-| `resumeDocumentUploadAction` | THE recovery algorithm (§7). Accepts only explicit user intent (the card button). Returns `canResume`, `reason ∈ {no-session, session-terminal, session-expired}` or a per-file plan. |
-| `completeDocumentFileUploadAction` | `uploading → uploaded` for one file. Idempotent; scoped to the session. |
-| `completeUploadSessionAction` | Verifies every `uploaded` file actually exists in storage (`objectExists`), flips verified files `uploaded → completed`, then marks the session **completed** (terminal). Reports `unreconciledFiles` (verification failures are demoted to `failed` and the session stays open for recovery). |
-| `cancelUploadSessionAction` | Explicit user cancel — terminal immediately (409-safe, idempotent). In-flight files → `cancelled`; their partial storage folders are deleted best-effort; uploaded files keep their bytes (deleting user data on cancel would be destructive). |
-
-Why tokens are minted *after* the create commit: if minting fails, the
-session already exists — the client recovers through
-`resumeDocumentUploadAction` instead of racing a second attempt.
-
----
-
-## 6. Client flows
-
-### 6.1 Normal upload (happy path)
-
-```
-User picks files (click or drag & drop)
-  → click: File System Access picker (Chromium) returns restorable handles
-    for every picked file; legacy input is used elsewhere
-  → drop: dropzone captures FS handles from DataTransferItems where supported
-    (Chromium drag & drop) and generates clientFileIds. In memory only.
-User submits (Create)
-  → DocumentForm computes the content probe per file (SHA-256)
-  → createDocumentAction({title, description, files+probes})
-      server: doc + files + ACTIVE session (one transaction) → signed URLs
-  → beginUploadSession:
-      • persist IndexedDB record (metadata + FS handles — no bytes)
-      • uppy.addFiles + setCredentials(credentials, documentId)
-        (attaches the per-file onUploadUrlAvailable ref-sync callback)
-      • coordinator.start() — Web Lock acquired; provider sets
-        activeDocumentId (the card's live-progress switch)
-      • uppy.upload() — TUS: POST → 201 + Location →
-        onUploadUrlAvailable → saveUploadReference fires IMMEDIATELY
-        (server owns the ref before any chunk) →
-        PATCH chunks (≤6 MiB, 3 concurrent)
-  → the FORM is done: it resets and closes the popup. Closing the popup
-    at ANY point (even immediately after Create) changes nothing — the
-    create flow runs in a closure and the upload is provider-owned.
-    BEFORE the bootstrap the form fires `documents:created` carrying the
-    create response's full DocumentItemDTO (same query + mapper as
-    get-user-documents): YourDocuments inserts the card instantly with a
-    subtle entrance animation — no refetch wait, correct files and
-    aggregates from the first paint. (`documents:refresh` is fired only
-    in the lock-unavailable branch, to reconcile with the other tab.)
-    The card starts in display mode ("Uploading Files" via the
-    fresh-heartbeat fallback) and flips to live mode the moment the
-    coordinator acquires the lock.
-  → per-file: upload-success → completeDocumentFileUploadAction
-  → batch complete → completeUploadSessionAction → session COMPLETED
-  → IndexedDB record deleted; the provider fires `documents:refresh`
-    and the card flips to the committed server statuses
-    ("uploaded"/"completed").
-```
-
-#### Card display modes (DocumentCard)
-
-The card renders in exactly ONE of three modes, resolved in one place
-(`resolveDocumentCardMode`, pure module `document-card-view.ts`):
-
-- `display` — pure server DTO; this tab holds no live state for the
-  document. Status badge comes from `resolveDocumentStatusView` (the
-  server snapshot + heartbeat staleness).
-- `uploading` — THIS tab's coordinator owns the session
-  (`activeDocumentId === document.id`): animated border beam
-  (`.upload-beam-border`), live overall/per-file progress, batch
-  pause/resume/retry, badge overridden to "Uploading Files".
-- `resuming` — a resume bootstrap is running for this document, or it is
-  waiting for content-verified re-selections (`resumeTarget`).
-
-Live Uppy state is joined onto the server file rows by
-`document_files.id` (`uploadStatesByServerFileId` — the hook mirrors each
-Uppy file's `meta.serverFileId`). All live UI lives in
-`DocumentFilesList.tsx`; the card shell stays mode-wiring only. New cards
-enter the list with a subtle one-shot animation
-(`.document-card-enter`); both effects are decorative and collapse under
-`prefers-reduced-motion`.
-
-### 6.2 Network failure during upload (R1, same session, no user action)
-
-```
-chunk PATCH fails → tus client retries per retryDelays [0,3s,5s,10s,20s]
-  → if browser fires offline event: uppy.pauseAll(); resumeAll() on online
-  → heartbeats may fail: coordinator only logs (transient), next tick retries
-  → restore: tus PATCH continues at the resource's Upload-Offset
-  → in-memory session keeps running; NO file is ever marked "failed" by a
-    network error; no server state change.
-```
-
-### 6.3 Browser / tab close (mid-transfer)
-
-```
-pagehide → one flushed heartbeat (fresh offsets)
-lock released automatically; heartbeats stop.
-Server view: session stays active, last_heartbeat_at freezes.
-  Derived states: interrupted (heartbeat >120s stale) → later abandoned
-  (recovery window elapsed at 24h).
-Card shows "Upload Interrupted" + Resume Upload button (R2 only).
-Client leftovers: IndexedDB record (metadata + FS handles). No bytes stored.
-```
-
-Two tabs racing: the second tab’s lock request resolves `null` → it refuses
-with "already running in another tab" and nothing races the storage.
-
-### 6.4 Explicit resume (R2 — user clicked)
-
-```
-Resume Upload click → startResume(documentId)
-  → resumeDocumentUploadAction        ← ALL eligibility decided SERVER-side
-  → per-file plan (§7) + fresh 2h tokens + document meta
-  → provider loads IndexedDB record:
-      • FS-handle files: BATCHED permission wave first — all
-        queryPermission calls concurrent, then all pending
-        requestPermission calls fire together inside the Resume-click
-        user activation (Chromium coalesces the prompts) — granted
-        handles → getFile() → probe re-verified →
-        addFiles + setCredentials + (plan="resume") inject
-        uppy.setFileState(id, {tus: {uploadUrl: plan.uploadRef}})
-      • files without handles → re-select rows rendered on the DOCUMENT
-        CARD (the card owns all upload UI now)
-  → files with probe-matched bytes: upload continues the server-probed TUS
-    resource at plan.offsetBytes (or reuploads from scratch, incl. x-upsert)
-  → the card auto-expands (activeDocumentId) and shows live per-file
-    progress; reselect rows sit under the file grid until every file is
-    re-picked → isProbeVerified (exact content expected) → enqueued with
-    the same server plan → batch resumes.
-  → One active session keeps its identity; no new session is created.
-```
-
-Notably **nothing** about the continuation depends on client fingerprints:
-the TUS URL to continue comes from `document_files.upload_ref`, HEAD-probed
-and re-authorized server-side with a fresh token.
-
-### 6.5 Re-select fallback (no handle available)
-
-Only picks that could not yield a handle need re-selection: the legacy
-`<input type="file">` path on browsers without the File System Access API
-(click-picks there) and non-Chromium browsers — the persisted record
-therefore stores only the probe. A handle whose read permission was
-refused on resume (the MDN query → request flow returned non-granted, e.g.
-user dismissal) also lands here. On re-select the probe proves identity
-(same fingerprint as stored, or the server plan's `contentProbe`); wrong
-file → red toast, nothing starts.
-
-### 6.6 User cancel
-
-An explicit cancel (card menu → Planned / `cancelUploadSessionAction`):
-session → `cancelled` (terminal), in-flight files → `cancelled`, partial
-folders deleted. Already-uploaded files keep their bytes (safe cleanup
-policy). The IndexedDB record is swept by the next `notifyKnownDocuments`
-pass or on document deletion.
-
-### 6.7 Abandonment + cleanup (R3 enforcement, cron)
-
-```
-Inngest hourly cron (cleanup-abandoned-upload-sessions):
-  find ACTIVE sessions with recovery_expires_at < now
-  per session (Inngest steps):
-    • mark non-terminal files 'failed'
-    • delete partial storage folders + direct objects (best-effort)
-    • session → 'abandoned' (ended_at, end_reason='recovery-window-elapsed')
-Document row is KEPT so the attempt remains visible and deletable by the user.
-Lazy abandonment also happens on touch: any heartbeat / resume call against
-an expired session flips it and 409s.
-```
-
----
-
-## 7. Recovery decision table (the §11 table, implemented in `recovery-decision.ts`)
-
-Inputs: file row (status, `upload_ref`, `upload_ref_created_at`) + optional
-server-side HEAD probe result.
-
-| File status | TUS reference condition | Probe (HEAD with fresh token) | Decision |
-| --- | --- | --- | --- |
-| `completed` | — | — | **skip** (terminal) |
-| `uploaded` | — | — | **verify-commit** (no transfer; verified at commit) |
-| `uploading` | ref exists within provider lifetime (≤23.5 h old) | `200` + `Upload-Offset: N` | **resume** — continue at N with the same ref |
-| `uploading` | ref exists within lifetime | `404/410` (resource gone) | **reupload** (same storagePath, x-upsert) |
-| `uploading` | ref exists within lifetime | `401/403` | **reupload** with fresh credentials |
-| `uploading` | ref exists within lifetime | unknown HEAD failure | **reupload** (safe) |
-| `uploading` | older than provider lifetime | *(no probe — cheap check)* | **reupload** (token renewal never extended the resource) |
-| `uploading` | no stored ref | — | **reupload** |
-| `pending` | — | — | **reupload** (first transfer) |
-| `failed` | any | — | **reupload** while the session is still in-window |
-| `cancelled` / `expired` | — | — | **reupload** only via a NEW attempt (cancelled) — `expired` marks safe reupload in-session |
-
-Two guarantees fall out:
-
-1. **Validity unknown → the server performs a resource check** (HEAD with a
-   re-minted token) *before* returning instructions; the client never probes.
-2. **Network error ≠ failed** — no table row ever transitions a file to
-   `failed` because a chunk didn’t land.
-
-The probe (`src/lib/supabase/tus-probe.ts`) sends
-`HEAD {uploadRef}` with `Authorization: Bearer`, `x-signature`,
-`apikey`, `Tus-Resumable: 1.0.0` and reads `Upload-Offset`.
-
----
-
-## 8. Identity & security
-
-- Every action re-verifies ownership (`user_id` on the document/session).
-- Session/file scoping: file mutations require BOTH the session id and the
-  document id to match the file row.
-- Signed TUS tokens are 2 h and only exist in memory; `uploadToken` is
-  never sent as TUS metadata (`ALLOWED_METADATA_FIELDS`).
-- The probe is executed server-side with a freshly minted token — the client
-  never sees long-lived credentials.
-- Content probes are stored server-side; a re-select must present the exact
-  content (`isProbeVerified`) before continuing.
-- Storage paths are deterministic (`user/{u}/documents/{d}/files/{f}/{name}`)
-  and `x-upsert: true` makes restart-from-scratch safe for every re-upload
-  path in the table.
-
----
-
-## 9. Data-flow cheat sheet (who writes what)
-
-| Store | Writers | Reads |
+| Code | HTTP | Client reaction |
 | --- | --- | --- |
-| `upload_sessions` | createDocument, heartbeat, resume (lazy abandon), complete, cancel, cron | status actions, card staleness, resume |
-| `document_files` | createDocument, saveUploadReference, completeDocumentFileUpload, complete/cancel/reconcile, cron | resume plan, document views |
-| Storage bucket | Uppy chunks (browser, signed) | verification (`objectExists`), deletion (cancel/cron/document delete) |
-| IndexedDB | beginUploadSession / reselect (metadata + FS handles) | resume/reselect; swept by `notifyKnownDocuments` |
-| Web Lock (`upload-session:{documentId}`) | coordinator | every other tab’s start attempts |
+| `UNAUTHENTICATED` | 401 | Pause, ask to sign in |
+| `NOT_FOUND` | 404 | Drop local state |
+| `VALIDATION` | 422 | Show the message |
+| `QUOTA_EXCEEDED` | 409 | Show the message |
+| `LEASE_HELD` | 409 | Show "uploading elsewhere", offer retry after the delay |
+| `LEASE_LOST` | 409 | Pause/stop this session, release the Web Lock |
+| `SESSION_ENDED` | 409 | Stop, refresh the card |
+| `OBJECT_EXISTS` | 409 | Call commit |
+| `RATE_LIMITED` | 429 | Back off |
+| `TRANSIENT` | 503 | Retry with backoff |
+
+Non-upload document actions (such as `deleteDocumentFileAction` refusal cases) use separate legacy codes (`FORBIDDEN`, `FAILED`); those are not part of the upload taxonomy.
+
+### Lease check
+
+Used by heartbeat, upload-ref, token and release:
+
+```sql
+SELECT 1 FROM upload_sessions
+WHERE id = :session_id AND user_id = :user_id
+  AND status = 'active'
+  AND lease_owner = :client_id AND lease_epoch = :epoch
+  AND recovery_expires_at > now();
+```
+
+It deliberately does not require `lease_expires_at > now()`. If a laptop slept and **nobody else claimed**, the epoch still matches and the same tab carries on. If someone else claimed, the epoch moved and the old tab is rejected.
 
 ---
 
-## 10. Validation
+## 5. The core helper: commitFile
 
-```bash
-npx tsc --noEmit                                    # clean
-npx eslint src/features/documents src/inngest       # no new issues (2 pre-existing)
-npx vitest run tests/resumable-uploads.test.ts      # 23 unit tests
+Used by the commit route and mirrored by session completion and resume verification.
+
+1. Load the session by id and owner (`user_id`). Missing: `NOT_FOUND`; not `active`: `SESSION_ENDED`.
+2. Load the file by id and `session_id`. Missing: `NOT_FOUND`.
+3. Ask storage whether the object exists at `storageKey`.
+   - Not found: leave the row untouched and return its current `uploadStatus`.
+   - Storage error: surface `TRANSIENT`; **never treat an error as "not found"**.
+4. When the object exists, update the file:
+
+```sql
+UPDATE document_files
+SET upload_status = 'uploaded',
+    failure_code = NULL,
+    upload_complete_at = now()
+WHERE id = :file_id AND document_id = :document_id
+RETURNING upload_status;
 ```
 
-### Manual test script
+5. Return the real `uploadStatus` after the update. `OBJECT_EXISTS` from the token route means "stop minting, call commit": the bytes are already in storage.
 
-1. **Happy path** — create a document, watch chunks upload, see session
-   complete; a storage-sweep shows objects exist; IndexedDB record removed
-   after completion.
-2. **Network failure** — DevTools → Network → Offline mid-chunk; resume
-   Online; the same TUS resource continues (verify `Upload-Offset` in
-   request; no duplicate objects, no `failed` rows).
-3. **Tab close + resume** — close the tab mid-batch; wait for the card’s
-   "Upload Interrupted"; open DevTools → Application → IndexedDB, confirm
-   the record has **no file bytes**; click Resume Upload with files with
-   FS handles (click/FS-Access-picker or drag & dropped originally) →
-   continue with no reselect.
-4. **Cross-tab** — start resuming the same attempt in tab B while tab A is
-   running: tab B must show "already running in another tab" and the batch
-   must not start.
-5. **Re-select identity** — re-select a *different* file of identical
-   size/name at the reselect prompt → must be rejected; the exact file →
-   accepted and uploaded.
-6. **Cancellation** — cancel mid-batch (console call to
-   `cancelUploadSessionAction`): status `cancelled`, partial folders gone,
-   uploaded files intact; further heartbeats 409.
-7. **Abandonment** — push `recovery_expires_at` into the past (SQL) and run
-   the Inngest cron: session `abandoned`, unfinished files `failed`, storage
-   swept, document row intact; Resume after that reports
-   "cannot be resumed".
+The full hash is supplied by the client at create time (`content_sha256`) and re-verified on re-selection by the client before resuming; this implementation does not run a separate server-side full-file hash/malware scan during commit.
+
+---
+
+## 6. Client setup
+
+### Identifiers
+
+| Id | Created | Lives in | Purpose |
+| --- | --- | --- | --- |
+| `clientId` | Once per tab load | Memory only | Lease owner. A shared or persisted value would let two tabs pass as one |
+| `clientFileId` | When a file is picked | Memory | Match response rows to picked files and Uppy files |
+
+### Local persistence (IndexedDB)
+
+```ts
+type StoredUpload = {
+  userId: string
+  documentId: string
+  sessionId: string
+  title?: string
+  description?: string | null
+  createdAt?: number
+  updatedAt: number
+  files: {
+    fileId: string          // document_files.id (server identity)
+    name: string
+    size: number
+    type: string
+    lastModified: number
+    sha256: string          // whole-file SHA-256 (lowercase hex)
+    handle?: FileSystemFileHandle // where the browser supports it
+  }[]
+}
 ```
+
+No file bytes, no tokens, no upload URLs. Clear it on sign-out and ignore records whose `userId` is not the current user. Treat IndexedDB as optional: if it fails, the user re-selects files. `sweepStoredUploads` removes records for documents the server no longer lists.
+
+### Uppy: one instance per session
+
+```ts
+function createSessionUppy(ctx: SessionContext) {
+  const uppy = new Uppy({
+    autoProceed: false,
+    allowMultipleUploadBatches: true,
+    restrictions: { maxNumberOfFiles: 20, maxFileSize: 50 * 1024 * 1024 },
+  })
+  uppy.use(Tus, {
+    endpoint: TUS_ENDPOINT, // Supabase resumable endpoint
+    chunkSize: 6 * 1024 * 1024,          // Supabase requires 6 MB
+    limit: 3,
+    retryDelays: [0, 3000, 5000, 10000, 20000],
+    uploadDataDuringCreation: false,     // get the URL before sending bytes
+    storeFingerprintForResuming: false,
+    removeFingerprintOnSuccess: true,
+    allowedMetaFields: ['bucketName', 'objectName', 'contentType', 'cacheControl'],
+    headers: () => ({
+      apikey: SUPABASE_PUBLISHABLE_KEY,
+      'x-upsert': 'true',
+    }),
+    async onAfterResponse(req, res) {
+      if (res.getStatus() === 401 || res.getStatus() === 403) {
+        // Invalidate the cached token; the next onBeforeRequest refreshes it.
+      }
+      if (req.getMethod() === 'POST' && res.getStatus() === 201) {
+        // Capture Location as the TUS upload URL for this file.
+      }
+    },
+    async onBeforeRequest(req, file) {
+      // Fresh token from the cache; set x-signature here only.
+      req.setHeader('x-signature', await ctx.tokens.getFresh(file.meta.serverFileId))
+      // Before the first PATCH, require the server to know the upload URL.
+      if (req.getMethod() === 'PATCH') await ctx.ensureRefSaved(file)
+    },
+  })
+  return uppy
+}
+```
+
+With several documents uploading, total concurrency is 3 per document. `SessionUploadManager` caps the tab at 3 active sessions; extra sessions wait in a queue and still upload up to 3 files each.
+
+Adding a file:
+
+```ts
+const uppyId = uppy.addFile({
+  id: clientFileId,
+  name: file.name,
+  type: contentType,
+  data: file,
+  meta: {
+    clientFileId,
+    serverFileId: server.fileId,
+    sessionId: ctx.sessionId,
+    documentId: ctx.documentId,
+    bucketName: BUCKET,
+    objectName: server.storageKey, // server object path: storage_key (folder + normalized filename)
+    contentType: server.mimeType,
+    cacheControl: '3600',
+    relativePath: file.name,
+  },
+})
+
+uppy.setFileState(uppyId, {
+  tus: {
+    onUploadUrlAvailable: () => ctx.saveUploadRef(uppyId),
+    ...(plan.uploadRef ? { uploadUrl: plan.uploadRef } : {}),
+  },
+})
+```
+
+Set both `tus` options in one object. A second `setFileState` with a new `tus` object would replace the first. A PATCH waits for `saveUploadRef` so bytes never move before the server knows the TUS resource URL.
+
+### Token cache
+
+```ts
+type Token = { token: string; expiresAt: number } // Date.now() + expiresInSeconds * 1000
+```
+
+`getFresh(fileId)` returns the cached token if more than 10 minutes remain. Otherwise it calls the token route. Share one in-flight promise per file. The server sends `expiresInSeconds`, so a wrong device clock does not matter.
+
+### Web Lock
+
+Hold `upload-session:{documentId}` with `ifAvailable: true` for the whole run. It gives an instant answer between tabs. The server lease is what protects across browsers and devices.
+
+---
+
+## 7. Create flow
+
+### 7.1 Client, before the call
+
+1. User picks or drops files. Capture File System Access handles where available.
+2. Check count, size, type and empty files for fast feedback (`MAX_PDFS = 2`, `MAX_IMAGES = 10`, 50 MB per file). The server repeats every check.
+3. Hash each **whole file** with SHA-256 in a Web Worker (or streaming main-thread fallback), reading in 2 MiB slices (for example with `hash-wasm`). Show "Preparing". `crypto.subtle.digest` is not incremental, so it would load the whole file into memory.
+4. Lock the form submit while the create action is in flight. A successful create closes/resets the form, and a failed submit lets the user try again.
+
+### 7.2 Data sent
+
+```ts
+createDocumentAction({
+  clientId: 'uuid',
+  title: 'Q4 contracts',
+  description: '...',
+  files: [
+    { clientFileId: 'uuid', name: 'contract.pdf', size: 1048576,
+      mimeType: 'application/pdf', sha256: '64 hex chars' },
+  ],
+})
+```
+
+File bytes never go through the action. The browser sends them straight to storage.
+
+### 7.3 Server: `createDocumentAction`
+
+1. Run the shared rules.
+2. Validate:
+   - `title`: trimmed, 1 to 200 characters. `description`: 2000 characters or less.
+   - `clientId`: UUID.
+   - `files`: non-empty, unique `clientFileId` UUIDs.
+   - `name`: Unicode-normalized (NFC), control characters removed, non-empty, at most 255 characters.
+   - `size`: integer, above 0, at most 50 MB.
+   - `mimeType`: PDF (`application/pdf`) or image (`image/*`); enforce `MAX_PDFS = 2` and `MAX_IMAGES = 10`.
+   - `sha256`: 64 lowercase hex characters.
+3. Open a transaction:
+   1. Count unfinished bytes across the user's active sessions (`pending`, `uploading`, `failed`) and compare `unfinished + new total` against the 5 GB user quota. Over quota: `QUOTA_EXCEEDED`.
+   2. Generate document, session and file ids (UUIDv7).
+   3. Insert the document.
+   4. Insert the session: `active`, `lease_owner = clientId`, `lease_epoch = 1`, `recovery_expires_at = now() + 24h`; `lease_expires_at` starts null and is extended by heartbeats/resume.
+   5. Insert each file: `pending`, `session_id`, `storage_key`, `content_sha256`, `file_size`.
+   6. Commit.
+4. **After** commit, mint a signed upload token per file (`createSignedUploadUrl(storageKey, { upsert: true })`), a few at a time. If minting misses a file, return `TRANSIENT`.
+5. Revalidate the list and return.
+
+```ts
+type CreateResult = {
+  documentId: string
+  title: string
+  description: string | null
+  processingStatus: DocumentProcessingStatus
+  createdAt: Date
+  session: {
+    sessionId: string
+    status: UploadSessionStatus
+    lastHeartbeatAt: Date
+    recoveryExpiresAt: Date
+    progress: Record<string, unknown>
+    leaseEpoch: number
+  }
+  files: {
+    clientFileId: string
+    fileId: string
+    filename: string
+    size: number
+    mimeType: string
+    storageKey: string
+    contentSha256: string | null
+    uploadStatus: FileUploadStatus
+    failureCode: string | null
+    token: string | null
+    signedUrl: string | null
+    expiresInSeconds: number
+  }[]
+}
+```
+
+Each accepted create is a new document. A repeated click is prevented by the form's in-flight lock.
+
+### 7.4 Client, after the response
+
+1. Close/reset the form and dispatch `documents:refresh` so the new document card appears.
+2. Call `beginUploadSession`, which:
+   - persists the IndexedDB metadata record (never bytes),
+   - acquires the Web Lock through `SessionUploadManager` and starts the coordinator (heartbeat, ref-sync, per-file commit, session completion),
+   - builds one Uppy instance for the session, seeds the token cache from the returned credentials,
+   - adds each file and calls `uppy.upload()`.
+3. The upload now belongs to the page-level uploader provider above the form, so closing the dialog changes nothing.
+
+---
+
+## 8. While uploading
+
+### 8.1 Sequence per file
+
+```text
+Uppy                       Your server                Supabase Storage
+ |-- POST resumable endpoint ------------------------------>|
+ |<------------------------------ 201 + Location -----------|
+ |-- upload-ref ------------>|                              |
+ |-- PATCH 6 MB chunks ------------------------------------>|
+ |   (token near expiry) --->| token                        |
+ |-- upload-success -------->| commit: object exists? ----->|
+ |<------ uploaded ----------|                              |
+```
+
+### 8.2 `POST /files/[fileId]/upload-ref`
+
+Body: `{ sessionId, clientId, leaseEpoch, uploadRef }`
+
+Client: fired by `onUploadUrlAvailable` / captured `Location` header. PATCH requests wait for this save to finish (or retry it) before sending bytes. Do not block the upload on it forever; retry with backoff.
+
+Server:
+
+1. Shared rules. Load session by id + user. Missing: `NOT_FOUND`; not `active`: `SESSION_ENDED`; owner or epoch mismatch: `LEASE_LOST` (`409`).
+2. Load the file by id + `sessionId`. Missing: `NOT_FOUND`.
+3. **Validate the URL.** Exact storage/TUS origin (for Supabase the `*.storage.supabase.co` host, not the API host), pathname under `/storage/v1/upload/resumable/`, no credentials/query/fragment, and a base64url-decoded upload id equal to `{bucket}/{storageKey}` or starting with `{bucket}/{storageKey}/`.
+4. Update the file: `upload_ref`, `upload_ref_created_at = now()`, `upload_status = 'uploading'` (allowing replacement of an earlier URL).
+5. Touch the session heartbeat (`last_heartbeat_at = now()`).
+6. Return `{ fileId, sessionId, uploadStatus }`.
+
+```ts
+export function isExpectedUploadRef(
+  raw: string,
+  opts: { origin: string; bucket: string; storageKey: string },
+) {
+  let url: URL
+  try { url = new URL(raw) } catch { return false }
+
+  const { origin, bucket, storageKey } = opts
+  const prefix = '/storage/v1/upload/resumable/'
+  if (!bucket || !storageKey) return false
+  if (url.origin !== origin || url.username || url.password) return false
+  if (url.search || url.hash) return false
+  if (!url.pathname.startsWith(prefix)) return false
+
+  const id = url.pathname.slice(prefix.length)
+  if (!/^[A-Za-z0-9_-]+={0,2}$/.test(id)) return false
+  const decoded = Buffer.from(id, 'base64url').toString('utf8')
+  const expected = `${bucket}/${storageKey}`
+  return decoded === expected || decoded.startsWith(`${expected}/`)
+}
+```
+
+### 8.3 `POST /files/[fileId]/token`
+
+Body: `{ sessionId, leaseEpoch, clientId }`
+
+1. Shared rules and rate limit. Load session by id + user; missing: `NOT_FOUND`; not `active`: `SESSION_ENDED`; owner or epoch mismatch: `LEASE_LOST`.
+2. Load file by id + `sessionId`; missing: `NOT_FOUND`.
+3. Mint a fresh signed upload token with `upsert: true`. If none: `TRANSIENT`.
+4. If storage reports the object exists at `storageKey`, return `OBJECT_EXISTS` (`409`). The client calls commit. A storage HEAD failure is transient here and does not block minting.
+5. Return `{ fileId, uploadRef, token, expiresInSeconds }`. Do not store the token.
+
+Signed tokens for resumable uploads [last 2 hours](https://supabase.com/docs/guides/storage/uploads/faq); the client refreshes when less than 10 minutes remain.
+
+### 8.4 `POST /sessions/[sessionId]/heartbeat`
+
+Every 25 s (immediate tick when the coordinator starts):
+
+```ts
+{
+  clientId: 'uuid',
+  leaseEpoch: number,
+  files: [{ documentFileId: 'uuid', status: 'uploading' | 'uploaded', offsetBytes?: number }]
+}
+```
+
+1. Shared rules. Load session by id + user. Missing: `NOT_FOUND`.
+2. Not `active`: `SESSION_ENDED`. Owner or epoch mismatch: `LEASE_LOST`.
+3. If `recovery_expires_at` has elapsed: mark the session `abandoned` with reason `recovery-window-elapsed` and return `SESSION_ENDED`.
+4. Persist progress and refresh the lease in one conditional update:
+
+```sql
+UPDATE upload_sessions
+SET last_heartbeat_at = now(),
+    lease_expires_at = now() + interval '120 seconds',
+    progress = :progress
+WHERE id = :session_id AND user_id = :user_id AND status = 'active'
+  AND lease_owner = :client_id AND lease_epoch = :epoch
+RETURNING lease_epoch, last_heartbeat_at, recovery_expires_at;
+```
+
+5. No row: `LEASE_LOST` (`409`).
+6. Return `{ sessionId, leaseEpoch, lastHeartbeatAt, recoveryExpiresAt, accepted: true }`.
+
+Progress is for display only and never proves completion. Each offset is optional and recorded as given.
+
+Client (`UploadSessionCoordinator`):
+
+- Start an immediate heartbeat tick and repeat every 25 s with `setInterval`.
+- On `SESSION_ENDED` or `LEASE_LOST`: stop the coordinator, release the Web Lock, tear down this tab's Uppy instance and show a "resume from the document list" message.
+- On `UNAUTHENTICATED`: stop and ask the user to sign in again.
+- On a network error: ignore and try again next tick.
+- On `pagehide`: send a `keepalive` heartbeat flush and release the lease.
+
+### 8.5 `POST /files/[fileId]/commit`
+
+Body: `{ sessionId }`. No lease needed, because the server checks storage itself.
+
+1. Shared rules.
+2. Load session by id + user. Missing: `NOT_FOUND`; not `active`: `SESSION_ENDED`.
+3. Load file by id + `sessionId`. Missing: `NOT_FOUND`.
+4. Ask storage whether the object exists at `storageKey`. If not: return the current `{ fileId, uploadStatus }` unchanged.
+5. If it exists: set `upload_status = 'uploaded'`, clear `failure_code`, stamp `upload_complete_at`, and return `{ fileId, uploadStatus }` with the real status.
+
+Client, on `upload-success`: call commit. `OBJECT_EXISTS` means the bytes are already there — repeat commit once. If commit still fails, report the error; the session stays active and resumable. Network failures during the TUS transfer use Uppy's `retryDelays`.
+
+### 8.6 Errors during transfer
+
+| Event | What the client does |
+| --- | --- |
+| Offline | `pauseAll()`; `resumeAll()` when online |
+| 5xx, timeout | Uppy retries using `retryDelays` `[0, 3000, 5000, 10000, 20000]` |
+| Retries used up (`upload-error`) | Keep the file in the session; `retryFile` calls `uppy.retryUpload(id)` |
+| 401, 403 or a signature error | Drop the cached token for that file; `onBeforeRequest` mints a fresh one |
+| `OBJECT_EXISTS` | Call commit (the object may already exist) |
+| `LEASE_LOST`, `SESSION_ENDED` | Stop the coordinator, release the lock, tell the user to resume |
+
+A network error never marks a file `failed`. Only the server changes file status, after checking.
+
+### 8.7 `POST /sessions/[sessionId]/complete`
+
+Client: on Uppy `complete`, the coordinator waits until every expected session file has settled and no file has an error, awaits all in-flight per-file commit calls, then calls this route with the server file ids as a hint.
+
+Server (no lease required; storage is the authority):
+
+1. Shared rules. Load session by id + user. Missing: `NOT_FOUND`.
+2. A session already `completed` returns `{ sessionId, status: 'completed', unreconciledFiles: [] }`. Any other non-`active` status: `SESSION_ENDED`.
+3. Load every non-deleted file in the session. For each file whose status is not `cancelled` or `expired`:
+   - Probe storage with `objectExists(file.storageKey)`.
+   - Probe error: leave the row untouched and add it to `unreconciledFiles`.
+   - Object exists and status is not `uploaded`: set `uploaded`, clear `failureCode`. If the update misses, add the file to `unreconciledFiles`.
+   - Object missing and status was `uploaded`: demote to `failed` with `failureCode: "storage_object_missing"` and add it to `unreconciledFiles`.
+   - Object missing and status was not `uploaded`: add it to `unreconciledFiles` unchanged.
+4. If `unreconciledFiles` is non-empty, return the current session status and the list. The session stays `active`.
+5. Reload files. In order:
+   - Every file is `uploaded` → session `completed`, `end_reason = 'all-files-completed'`.
+   - Every file is `cancelled` or `expired` → session `cancelled`, `end_reason = 'all-files-cancelled'`.
+   - At least one file is `uploaded` (mixed with cancelled/expired) → session `completed`, `end_reason = 'files-finalized'`.
+   - Otherwise return the session status with the remaining files as `unreconciledFiles`.
+6. Return `{ sessionId, status, unreconciledFiles }`.
+
+Client, when `completed`:
+
+- Stop the coordinator (releases the Web Lock and server lease), delete the IndexedDB record, destroy this session's Uppy instance, and dispatch `documents:refresh`.
+- When `unreconciledFiles` is non-empty: surface the error; the session stays active and resumable.
+- On `SESSION_ENDED` or `LEASE_LOST`: treat as lost and stop.
+
+### 8.8 Leaving the page: `POST /sessions/[sessionId]/release`
+
+```ts
+addEventListener('pagehide', () => {
+  // Flush one heartbeat with keepalive, then release the lease conditionally.
+  heartbeatSession(sessionId, { clientId, leaseEpoch, files: progress }, { keepalive: true })
+  releaseSession(sessionId, { clientId, leaseEpoch }, { keepalive: true })
+})
+```
+
+Body: `{ clientId, leaseEpoch }`
+
+Server: load the session by id and user (missing: `NOT_FOUND`), then conditionally clear the lease:
+
+```sql
+UPDATE upload_sessions
+SET lease_owner = NULL,
+    lease_expires_at = NULL,
+    last_heartbeat_at = now()
+WHERE id = :session_id AND user_id = :user_id
+  AND lease_owner = :client_id AND lease_epoch = :epoch
+RETURNING id;
+```
+
+Return `{ sessionId, released: Boolean(row) }`. A stale tab cannot clear a lease that was legitimately re-acquired elsewhere; it gets `released: false`. If the request never arrives (crash, power loss), the lease lapses after 120 s.
+
+Do this on `pagehide`, not `visibilitychange`: a hidden tab is still uploading.
+
+---
+
+## 9. Resume and retry
+
+### 9.1 Client
+
+1. User clicks **Resume Upload**. Resume never starts by itself.
+2. Call `resumeDocumentUploadAction({ documentId, clientId })`.
+3. If the response has `canResume: false`, show the matching reason (`session-expired`, `no-session`, `session-ended`) and stop.
+4. Load the IndexedDB record for this user and map persisted files by `serverFileId`.
+5. Split the server plan:
+   - `verify-commit` → `skippedServerFileIds` (bytes already in storage; client transfers nothing).
+   - `resume` / `reupload` → `restorePlans`.
+6. For all restorable persisted handles, run `ensureFSHandlesReadAccess` (concurrent `queryPermission`, then one concurrent `requestPermission` burst while the click's user activation is alive). Refused handles fall back to re-selection.
+7. For each plan in `restorePlans`, compute `expectedSha256 = plan.contentSha256 ?? persistedFile?.sha256 ?? null`. Missing identity fails closed (re-select). Then try restoring from the persisted handle only if permission was granted, size matches `plan.fileSize`, and whole-file `isProbeVerified(file, expectedSha256)` passes. Give each view a fresh `clientFileId`; restored files go to the restorable list, everything else to `filesNeedingReselect`.
+8. If `restorePlans.length === 0` (all files are `verify-commit`), call `completeSession(result.sessionId, { files: ... })`, delete the stored record, toast success and refresh the list.
+9. Save a refreshed StoredUpload record built from all plan views (server ids, names, sizes, types, SHA-256 and handles) so a browser close mid-resume keeps current truth.
+10. Publish `resumeTarget` (restorable files, files needing re-selection, skipped ids) and enqueue the restorable files into a new session runtime using the server-returned lease epoch. If none need re-selection, clear the pending resume context.
+11. Re-selection fallback (`attachReselectedFile`):
+    - Verify the picked file with `isProbeVerified(file, view.sha256)`; mismatch rejects that file.
+    - Use a fresh `clientFileId` so Uppy never reuses a completed object's id, while keeping the server file identity.
+    - If a runtime already exists, `addFiles` adds the descriptor and refreshes the stored record; when the last re-selection lands, call `uploadSession`.
+    - If no runtime exists yet and this was the last re-selection, enqueue the full file list.
+    - For `reupload`, no `uploadUrl` is passed; for `resume`, the stored `uploadRef` is passed so Uppy continues at the probed offset.
+
+### 9.2 Server: `resumeDocumentUploadAction`
+
+1. Shared rules. Validate `clientId` as UUID.
+2. Load the document by id + user. Missing: `NOT_FOUND`.
+3. Find the latest session for the document + user. None:
+
+```ts
+{ document, sessionId: '', leaseEpoch: 0, canResume: false, reason: 'no-session', files: [] }
+```
+
+4. Latest session not `active`:
+   `{ document, sessionId, leaseEpoch, canResume: false, reason: 'session-ended', files: [] }`.
+5. If `recovery_expires_at <= now()`: lazily mark it `abandoned` (`recovery-window-elapsed`) and return `reason: 'session-expired'`.
+6. **Claim the lease before anything else:**
+
+```sql
+UPDATE upload_sessions
+SET lease_owner = :client_id,
+    lease_epoch = lease_epoch + 1,
+    lease_expires_at = now() + interval '120 seconds',
+    last_heartbeat_at = now()
+WHERE id = :session_id AND user_id = :user_id AND status = 'active'
+  AND lease_epoch = :previous_epoch
+  AND (lease_owner IS NULL OR lease_owner = :client_id
+       OR lease_expires_at IS NULL OR lease_expires_at <= now())
+RETURNING lease_epoch;
+```
+
+   No row: `LEASE_HELD` (`409`).
+
+7. Load the session files and mint fresh tokens for files whose status is not `uploaded`.
+8. For each file, build the recovery plan:
+   - A TUS resource is probeable only when status is `uploading`, `upload_ref` exists, `upload_ref_created_at` is within the provider lifetime (23.5 h), and a fresh token was minted.
+   - Probe with `HEAD` using `redirect: 'error'`, a short timeout, `apikey` (publishable), `Authorization: Bearer <token>`, `x-signature`, and `Tus-Resumable: 1.0.0`. Return `{ ok: true, offsetBytes }` or a failure reason (`missing`, `unauthorized`, `unknown`).
+
+| Condition | Plan action |
+| --- | --- |
+| File status `uploaded` | `verify-commit` |
+| `uploading`, probeable and HEAD succeeds | `resume` at `Upload-Offset` |
+| `uploading` and no valid `upload_ref` or older than 23.5 h | `reupload` |
+| `uploading`, HEAD 404/410/401/403 or unknown failure | `reupload` |
+| `pending`, `failed`, `cancelled`, `expired` | `reupload` |
+
+9. Plan entry shape:
+
+```ts
+type DocumentFileRecoveryPlan = {
+  serverFileId: string
+  filename: string
+  mimeType: string
+  fileSize: number
+  contentSha256: string | null
+  storageKey: string
+  action: 'resume' | 'reupload' | 'verify-commit'
+  token: string | null       // resume/reupload only
+  uploadRef: string | null   // resume only
+  offsetBytes: number | null // resume with successful probe only
+}
+```
+
+10. Return `{ document, sessionId, leaseEpoch, canResume: true, files: plans }`.
+
+The client never decides resume/reupload/verify-commit; it only executes the server's plan. Uppy fingerprints are never trusted.
+
+### 9.3 Failed and cancelled files
+
+There is no separate retry-upload action. A file in `failed`, `cancelled` or `expired` gets `action: 'reupload'` from the resume plan and must be re-selected (verified by whole-file SHA-256) before it transfers again. A re-selected file reuses the same server file row and `storageKey`; no new attempt counter or storage key is minted.
+
+---
+
+## 10. Cancel, delete, download
+
+### 10.1 Cancel upload session
+
+There is no cancel-upload Server Action in this implementation. An upload session ends by:
+
+- **completion** — all files verified/cancelled (section 8.7), or
+- **abandonment** — the hourly cleanup job marks sessions past `recovery_expires_at` as `abandoned` and fails their unfinished files (section 11), or
+- **document deletion** — deleting the document cascades its sessions and files.
+
+The document row of an abandoned attempt is intentionally kept so the user can see and delete it.
+
+### 10.2 Remove a file: `deleteDocumentFileAction({ documentId, fileId })`
+
+1. Load the document file and its latest session, scoped to the user.
+2. Reject with legacy `FORBIDDEN` if the session is `active` or the document `processingStatus` is not `pending`.
+3. Soft-delete the file (`document_files.deleted_at = now()`); queries exclude soft-deleted files.
+4. Return `{ documentId, fileId }`.
+
+### 10.3 `deleteDocumentAction({ documentId })`
+
+1. Shared rules. The action calls `deleteDocument` with `softDelete = false` (permanent delete).
+2. In one transaction: delete the document row (`upload_sessions` and `document_files` cascade), then best-effort delete the document folder `user/{userId}/documents/{documentId}` through the Storage API. A storage error is logged, not thrown.
+3. Client: stop any running uploader/session for that document and refresh the list. Access ends at once because the row is gone; object bytes are removed via the storage API call.
+
+### 10.4 `getDocumentFileAccessUrlAction({ documentId, fileId })`
+
+1. Shared rules.
+2. Load the file scoped to `user_id`, `documentId` and `fileId`. Missing: `NOT_FOUND`.
+3. Mint a signed URL for `file.storageKey` (default 3600 s).
+4. Return `{ fileId, filename, mimeType, fileSize, signedUrl }`.
+
+---
+
+## 11. Background jobs
+
+Use Inngest or any scheduler. Each job must be safe to run twice.
+
+### 11.1 Expired sessions (hourly)
+
+`cleanupStaleUploads` runs on cron `0 * * * *`:
+
+1. Select active sessions whose `recovery_expires_at < now()` (`findStaleActiveSessions`).
+2. For each session, load its files.
+3. For each file in `pending`, `uploading` or `failed`:
+   - best-effort delete the file folder `user/{userId}/documents/{documentId}/files/{fileId}` via the Storage API,
+   - best-effort delete `file.storageKey`,
+   - batch-set the file to `failed`.
+4. Mark the session `abandoned` with `end_reason = 'recovery-window-elapsed'`, stamping `ended_at`.
+5. Files already `uploaded` and the document row are kept; the user can delete them explicitly. A storage deletion error is logged and must not resurrect the session.
+
+### 11.2 Document processing handoff
+
+Once files are `uploaded`, `processDocumentAction({ documentId })` sets `documents.processing_status = 'queued'` and sends the v2 `process-document` Inngest event. Per-file `processing_status` (`pending`, `running`, `completed`, `failed`) and document processing states (`pending`, `queued`, `processing_files`, `extracting_questions`, `merging_questions`, `completed`, `failed`) belong to the processing pipeline, not the upload session.
+
+---
+
+## 12. Failure scenarios
+
+| What happens | Outcome |
+| --- | --- |
+| Create response lost | The form is unlocked for a fresh submit; the list refetch shows any document that was created |
+| Tab closes before upload URL saved | Resume plan has no valid `upload_ref` → `reupload` for that file |
+| Upload finishes, tab closes before commit | Resume plan returns `verify-commit` if the row is already `uploaded`; otherwise the next probe/completion checks storage and commits what landed |
+| Network drops mid-chunk | Uppy continues from the stored offset or restarts on the same `storageKey` |
+| Upload runs past 2 h | Token route refreshes `x-signature` via `onBeforeRequest` |
+| Laptop sleeps, phone resumes | Epoch moves; laptop gets `LEASE_LOST`, releases its lock and stops |
+| Laptop sleeps, nobody else resumes | Same epoch; it carries on, ignoring the stale expiry |
+| One file keeps failing | Other files can be `uploaded`; the session stays active and resumable until all files settle |
+| Database fails after storage succeeded | Next commit, completion or resume verifies storage and repairs the row |
+| Completion probe conflicts with storage | Unreconciled files are reported; uploaded files whose object vanished are demoted to `failed` (`storage_object_missing`) |
+| IndexedDB unavailable or cleared | User re-selects files; whole-file SHA-256 gates re-selection |
+| Sign-out / account switch in same tab | Stored upload records are cleared and active sessions stopped before the next user can inherit ids or handles |
+
+---
+
+## 13. Verify before relying on this
+
+- [ ] A freshly minted token passes HEAD and PATCH on an upload URL created with an older token. The whole refresh and resume design depends on this.
+- [ ] The resumable endpoint accepts the `apikey` and `x-upsert` headers and returns a `Location` URL whose decoded id matches `{bucket}/{storageKey}[/...]`.
+- [ ] `createSignedUploadUrl` with `upsert: true` works for re-uploading the same `storageKey`, and `upsert: false` / object-exists checks behave as expected for your bucket policy.
+- [ ] Your `@uppy/tus` version passes per-file `tus.onUploadUrlAvailable` and `tus.uploadUrl` through, supports `allowMultipleUploadBatches`, and awaits `onBeforeRequest` / `onAfterResponse`.
+- [ ] `HEAD` against the TUS resource with a fresh token returns 200/offset or 404/410 as expected, and respects the 23.5 h reference lifetime.
+- [ ] Your storage client can check object existence at `storageKey` and delete folders/files through the Storage API.
+- [ ] Bucket is private, with size and MIME limits set.
+- [ ] A batch throttled past 2 hours completes.
+- [ ] The single-active-session unique index and lease conditional updates behave correctly under concurrent tabs/devices.
+
+The limits used here are starting values to tune: 25 s heartbeat, 120 s lease, 24 h recovery window, 2 h token TTL with 10 min refresh margin, 23.5 h TUS reference lifetime, 6 MB chunks, `limit: 3` concurrent files per session, 3 active sessions per tab, `MAX_PDFS = 2`, `MAX_IMAGES = 10`, 50 MB per file, 5 GB user quota.

@@ -11,10 +11,10 @@ import type { FileUploadStatus } from "../types";
 export type FileRecoveryAction =
   /** Existing TUS resource is valid — continue from the probed offset. */
   | "resume"
-  /** No valid TUS resource — start a fresh upload (same storagePath, upsert). */
+  /** No valid TUS resource — start a fresh upload (same storageKey, upsert). */
   | "reupload"
-  /** File is terminal — nothing to do. */
-  | "skip";
+  /** Bytes are in storage — server verifies the object and commits the file. */
+  | "verify-commit";
 
 export interface RecoveryFileSnapshot {
   uploadStatus: FileUploadStatus;
@@ -34,7 +34,9 @@ export function decideFileRecoveryAction(
   snapshot: RecoveryFileSnapshot,
   probe: TusProbeOutcome,
 ): FileRecoveryAction {
-  if (snapshot.uploadStatus === "uploaded") return "skip";
+  // `uploaded` is the terminal transfer state in the DB enum; commit verifies
+  // the stored object and never re-transfers it.
+  if (snapshot.uploadStatus === "uploaded") return "verify-commit";
 
   if (snapshot.uploadStatus === "uploading") {
     const mayProbe =
@@ -46,7 +48,7 @@ export function decideFileRecoveryAction(
 
     // Otherwise — missing reference, expired provider lifetime, dead
     // resource (404/410), refused access, or an unknown HEAD failure —
-    // the safe path is a fresh upload into the same storagePath
+    // the safe path is a fresh upload into the same storageKey
     // (x-upsert: true makes overwrite-from-scratch safe).
     return "reupload";
   }
