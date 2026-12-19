@@ -5,7 +5,6 @@ import {
   timestamp,
   text,
   bigint,
-  integer,
   index,
 } from "drizzle-orm/pg-core";
 import { documents } from "./documents";
@@ -44,27 +43,16 @@ export const documentFiles = pgTable(
       onDelete: "set null",
     }),
 
-    /** 1-based transfer attempt counter for this logical file. */
-    attemptNo: integer("attempt_no").notNull().default(1),
-
     filename: text("filename").notNull(),
     fileSize: bigint("file_size", { mode: "number" }).notNull(),
 
     mimeType: text("mime_type").notNull(),
-    storagePath: text("storage_path").notNull(),
 
     /**
-     * Canonical storage key. Nullable during the backfill window; becomes
-     * NOT NULL UNIQUE once every row has been migrated.
+     * Canonical storage object key (folder + normalized filename). This is
+     * the path passed to Supabase Storage, never a public URL.
      */
-    storageKey: text("storage_key"),
-
-    /**
-     * Legacy partial content probe. Kept alongside `content_sha256` while
-     * older rows/read paths are backfilled; new uploads write the full
-     * SHA-256 to both columns.
-     */
-    contentProbe: text("content_probe"),
+    storageKey: text("storage_key").notNull(),
 
     /** Whole-file SHA-256 of the original bytes (identity for re-select). */
     contentSha256: text("content_sha256"),

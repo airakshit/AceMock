@@ -48,6 +48,7 @@ export interface CompleteSessionRoutePayload {
  *
  * Reports the TUS upload URL Uppy created for one file. The epoch is
  * required because this advances the lease holder's session state.
+ * `fileId` is passed by the route handler from the URL path.
  */
 export interface SaveUploadReferenceRoutePayload {
   sessionId: string;

@@ -21,7 +21,7 @@ import {
   UPLOAD_MAX_CONCURRENCY,
 } from "../src/features/documents/uploads/upload-session-constants";
 import {
-  computeContentProbe,
+  computeFileSha256,
   isProbeVerified,
 } from "../src/features/documents/uploads/upload-probe";
 import {
@@ -89,16 +89,16 @@ describe("content probe", () => {
 
   it("is stable across renames and re-selections of the same content", async () => {
     const data = bytes(10_000);
-    const a = await computeContentProbe(makeFile(data, "a.pdf"));
-    const b = await computeContentProbe(makeFile(data, "totally-different-name.pdf"));
+    const a = await computeFileSha256(makeFile(data, "a.pdf"));
+    const b = await computeFileSha256(makeFile(data, "totally-different-name.pdf"));
 
     expect(a).toBe(b);
     expect(a).toMatch(/^[0-9a-f]{64}$/); // hex SHA-256
   });
 
   it("separates files of identical size but different content", async () => {
-    const a = await computeContentProbe(makeFile(bytes(10_000, 7)));
-    const b = await computeContentProbe(makeFile(bytes(10_000, 8)));
+    const a = await computeFileSha256(makeFile(bytes(10_000, 7)));
+    const b = await computeFileSha256(makeFile(bytes(10_000, 8)));
 
     expect(a).not.toBe(b);
   });
@@ -108,8 +108,8 @@ describe("content probe", () => {
     const edited = Uint8Array.from(original);
     edited[200] ^= 0xff;
 
-    const a = await computeContentProbe(makeFile(original));
-    const b = await computeContentProbe(makeFile(edited));
+    const a = await computeFileSha256(makeFile(original));
+    const b = await computeFileSha256(makeFile(edited));
 
     expect(a).not.toBe(b);
   });
@@ -121,9 +121,9 @@ describe("content probe", () => {
     const editedTail = Uint8Array.from(original);
     editedTail[editedTail.length - 10] ^= 0xff;
 
-    const base = await computeContentProbe(makeFile(original));
-    expect(await computeContentProbe(makeFile(editedHead))).not.toBe(base);
-    expect(await computeContentProbe(makeFile(editedTail))).not.toBe(base);
+    const base = await computeFileSha256(makeFile(original));
+    expect(await computeFileSha256(makeFile(editedHead))).not.toBe(base);
+    expect(await computeFileSha256(makeFile(editedTail))).not.toBe(base);
   });
 
   it("hashes the whole content when the file is <= 512 KiB", async () => {
@@ -133,20 +133,20 @@ describe("content probe", () => {
     // for whole-file hashing ANY interior change must be detected.
     edited[300 * 1024] ^= 0xff;
 
-    const a = await computeContentProbe(makeFile(original));
-    const b = await computeContentProbe(makeFile(edited));
+    const a = await computeFileSha256(makeFile(original));
+    const b = await computeFileSha256(makeFile(edited));
 
     expect(a).not.toBe(b);
   });
 
   it("empty files get a deterministic probe too", async () => {
-    const empty = await computeContentProbe(makeFile(new Uint8Array(0)));
+    const empty = await computeFileSha256(makeFile(new Uint8Array(0)));
     expect(empty).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it("re-select verification accepts only exact content", async () => {
     const original = bytes(1_000, 4);
-    const probe = await computeContentProbe(makeFile(original));
+    const probe = await computeFileSha256(makeFile(original));
 
     const impostor = makeFile(bytes(1_000, 5), "original.pdf");
 
@@ -175,12 +175,6 @@ describe("recovery decision table", () => {
     expect(
       decideFileRecoveryAction(snapshot({ uploadStatus: "uploaded" }), null),
     ).toBe("verify-commit");
-  });
-
-  it("completed → skip (terminal, never revived)", () => {
-    expect(
-      decideFileRecoveryAction(snapshot({ uploadStatus: "completed" }), null),
-    ).toBe("skip");
   });
 
   it("uploading + live resource probe → resume", () => {
@@ -251,14 +245,8 @@ describe("recovery decision table", () => {
   });
 
   it("an over-probing server must never 'resume' a terminal session", () => {
-    // Even a maximally-positive probe signature cannot rescue terminal rows.
+    // Even a maximally-positive probe signature cannot rescue uploaded rows.
     const positiveProbe: TusProbeOutcome = { ok: true, offsetBytes: 42 };
-    expect(
-      decideFileRecoveryAction(
-        snapshot({ uploadStatus: "completed" }),
-        positiveProbe,
-      ),
-    ).toBe("skip");
     expect(
       decideFileRecoveryAction(
         snapshot({ uploadStatus: "uploaded" }),

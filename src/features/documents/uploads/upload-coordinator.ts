@@ -284,6 +284,12 @@ export class UploadSessionCoordinator {
           this.failLost("Your session expired. Sign in again to resume.");
           return;
         }
+        if (error.code === "NOT_FOUND") {
+          this.failLost(
+            "The upload session was not found on the server. Resume it from the document list.",
+          );
+          return;
+        }
       }
 
       // Transient network failure is NOT fatal — the next tick reconciles.

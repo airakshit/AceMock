@@ -123,9 +123,7 @@ export function DocumentCard({
 
   // Processing & Files state
   const [processingStatus, setProcessingStatus] =
-    useState<DocumentProcessingStatus>(
-      document.processingStatus as DocumentProcessingStatus,
-    );
+    useState<DocumentProcessingStatus>(document.processingStatus);
   const [isProcessing, setIsProcessing] = useState(false);
   const [isRefreshingStatus, setIsRefreshingStatus] = useState(false);
   const [files, setFiles] = useState<DocumentFileDTO[]>(document.files);
@@ -135,9 +133,7 @@ export function DocumentCard({
     setTitle(document.title);
     setDescription(document.description || "");
     setFiles(document.files);
-    setProcessingStatus(
-      document.processingStatus as DocumentProcessingStatus,
-    );
+    setProcessingStatus(document.processingStatus);
   }, [document]);
 
   // Loading & dialog states
@@ -226,9 +222,7 @@ export function DocumentCard({
         return;
       }
 
-      setProcessingStatus(
-        res.data.document.processingStatus as DocumentProcessingStatus,
-      );
+      setProcessingStatus(res.data.document.processingStatus);
       setFiles(res.data.document.files);
       onDocumentUpdated?.(res.data.document);
       toast.success("Document status refreshed");

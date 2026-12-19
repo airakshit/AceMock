@@ -69,6 +69,5 @@ export interface DocumentUploadStatusRouteResponse {
     fileSize: number;
     mimeType: string;
     uploadStatus: FileUploadStatus;
-    attemptNo: number;
   }>;
 }

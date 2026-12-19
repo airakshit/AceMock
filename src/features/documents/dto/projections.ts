@@ -35,7 +35,7 @@ export interface DocumentDTO {
 }
 export type DocumentFileDTO = DocumentSearchData["files"][0];
 
-export type UploadSessionDTO = DocumentSearchData["session"];
+export type UploadSessionDTO = DocumentUploadSessionSearchData;
 
 export interface SingleDocumentFileAndSessionProjection {
   documentId: string;
@@ -44,7 +44,7 @@ export interface SingleDocumentFileAndSessionProjection {
   processingStatus: DocumentProcessingStatus;
   createdAt: Date;
   file: DocumentFileSearchData;
-  session: DocumentUploadSessionSearchData;
+  session: DocumentUploadSessionSearchData | null;
 }
 
 export interface DocumentWithFilesDTO {
@@ -65,27 +65,16 @@ export type DocumentWithPagesDTO = Omit<DocumentWithFilesDTO, "files"> & {
 };
 
 /**
- * Internal-only read model for the document-processing pipeline. Carries
- * `storagePath`, deliberately excluded from the user-facing `DocumentFileDTO`
- * (search results never expose storage paths).
+ * Internal-only read model for the document-processing pipeline. Exposes the
+ * raw file row identity plus its processing status.
  */
 export interface DocumentFileProcessingRow {
   id: string;
   filename: string;
   mimeType: string;
-  storagePath: string;
+  storageKey: string;
   processingStatus: FileProcessingStatus;
 }
-
-export interface UploadFileProgressSnapshot {
-  status: FileUploadStatus;
-  offsetBytes: number | null;
-}
-
-export type UploadSessionProgressSnapshot = Record<
-  string,
-  UploadFileProgressSnapshot
->;
 
 /**
  * Read model projection for a file page.
@@ -96,9 +85,9 @@ export interface FilePageProjection {
   pageNo: number;
   ocrText: string | null;
   ocrStatus: FilePageOCRStatus;
-  survivedValidation: boolean | null;
+  survivedValidation: boolean;
   ocrModel: string | null;
-  isRelevant: boolean | null;
+  isRelevant: boolean;
   createdAt: Date;
 }
 
@@ -125,8 +114,9 @@ export const documentFileDTOReturning = {
   size: documentFiles.fileSize,
   mimeType: documentFiles.mimeType,
   uploadStatus: documentFiles.uploadStatus,
-  contentProbe: documentFiles.contentProbe,
-  storagePath: documentFiles.storagePath,
+  contentSha256: documentFiles.contentSha256,
+  storageKey: documentFiles.storageKey,
+  failureCode: documentFiles.failureCode,
 };
 
 export const filePageProjectionReturning = {
@@ -147,4 +137,5 @@ export const uploadSessionDTOReturning = {
   lastHeartbeatAt: uploadSessions.lastHeartbeatAt,
   recoveryExpiresAt: uploadSessions.recoveryExpiresAt,
   progress: uploadSessions.progress,
+  leaseEpoch: uploadSessions.leaseEpoch,
 };

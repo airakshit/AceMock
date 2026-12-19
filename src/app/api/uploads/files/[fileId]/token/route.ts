@@ -1,4 +1,5 @@
-import { requireRouteSession, routeErrorResponse, notImplemented } from "@/features/shared/actions/route-helpers";
+import { assertTrustedUploadRequest, requireRouteSession, routeErrorResponse, routeSuccessResponse } from "@/features/shared/actions/route-helpers";
+import { documentsService } from "@/features/documents/service";
 import type { MintUploadTokenRoutePayload } from "@/features/documents/dto/route-payloads";
 
 /**
@@ -15,14 +16,19 @@ export async function POST(
   { params }: { params: Promise<{ fileId: string }> },
 ) {
   try {
-    await requireRouteSession();
+    assertTrustedUploadRequest(request, { requireJson: true });
+    const session = await requireRouteSession();
 
     const { fileId } = await params;
     const body = (await request.json()) as MintUploadTokenRoutePayload;
 
-    // TODO(upload-v2): verify lease, mint token for the stored uploadRef,
-    // return MintUploadTokenRouteResponse.
-    notImplemented(`token for file ${fileId} (epoch ${body.leaseEpoch})`);
+    const data = await documentsService.mintUploadTokenRoute(
+      session.user.id,
+      fileId,
+      body,
+    );
+
+    return routeSuccessResponse(data);
   } catch (error) {
     return routeErrorResponse(error);
   }

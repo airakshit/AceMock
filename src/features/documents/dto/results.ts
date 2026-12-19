@@ -1,9 +1,5 @@
 import { SignedUrlResponseObject } from "@/features/shared/storage-service";
-import {
-  DocumentProcessingStatus,
-  FileUploadStatus,
-  UploadSessionStatus,
-} from "../types";
+import type { DocumentProcessingStatus } from "../types";
 import type {
   DocumentUploadSessionSearchData,
   DocumentSearchData,
@@ -14,13 +10,18 @@ import type {
 import { FileRecoveryAction } from "../types";
 
 export interface DocumentFileWithSignedUrls
-  extends SignedUrlResponseObject, DocumentFileSearchData {}
+  extends Omit<SignedUrlResponseObject, "storageKey" | "token" | "signedUrl">,
+    DocumentFileSearchData {
+  /** Null for files that are already committed (no transfer needed). */
+  token: string | null;
+  signedUrl: string | null;
+}
 
 export interface CreateDocumentActionResponse {
   documentId: string;
   title: string;
   description: string | null;
-  processingStatus: string;
+  processingStatus: DocumentProcessingStatus;
   createdAt: Date;
 
   session: DocumentUploadSessionSearchData;
@@ -39,36 +40,6 @@ export interface GetUserDocumentActionResponse {
   document: DocumentSearchData;
 }
 
-export interface SaveUploadReferenceActionResponse {
-  fileId: string;
-  sessionId: string;
-  uploadStatus: FileUploadStatus;
-}
-
-export interface HeartbeatUploadSessionActionResponse {
-  sessionId: string;
-  lastHeartbeatAt: Date;
-  /** recoveryExpiresAt of the session — lets the client show a countdown. */
-  recoveryExpiresAt: Date;
-  /** Whether the heartbeat was accepted or the recovery window elapsed. */
-  accepted: boolean;
-}
-
-export type GetUploadSessionStatusActionResponse =
-  DocumentUploadSessionSearchData | null;
-
-export interface ToUploadFilesResponse {
-  fileId: string;
-  filename: string;
-  fileSize: number;
-  mimeType: string;
-  contentProbe: string | null;
-  storagePath: string;
-  uploadRef: string;
-  token: string; // The signed token for upload from supabase
-  uploadStatus: FileUploadStatus;
-}
-
 /**
  * One per-file entry in the server-owned recovery plan. The server has
  * already applied the recovery decision table (including HEAD probes), so the
@@ -79,11 +50,9 @@ export interface DocumentFileRecoveryPlan {
   filename: string;
   mimeType: string;
   fileSize: number;
-  contentProbe: string | null;
-  sha256?: string | null;
-  storagePath: string;
-  storageKey?: string | null;
-  attemptNo?: number;
+  /** Whole-file SHA-256 of the original bytes (DB: content_sha256). */
+  contentSha256: string | null;
+  storageKey: string;
   action: FileRecoveryAction;
   /** Fresh, short-lived token minted by the resume action. */
   token: string | null;
@@ -96,26 +65,11 @@ export interface DocumentFileRecoveryPlan {
 export interface ResumeDocumentUploadActionResponse {
   document: DocumentDTO;
   sessionId: string;
-  /** Lease epoch granted to this resume attempt. */
-  leaseEpoch?: number;
+  /** Lease epoch currently held for the session (0 when no session exists). */
+  leaseEpoch: number;
   canResume: boolean;
   reason?: "session-expired" | "no-session" | "session-ended";
   files: DocumentFileRecoveryPlan[];
-}
-
-export interface CompleteDocumentFileUploadActionResponse {
-  documentFileId: string;
-  uploadStatus: FileUploadStatus;
-}
-
-export interface CompleteUploadSessionActionResponse {
-  sessionId: string;
-  status: UploadSessionStatus;
-  // Files that could not be reconciled to "completed" — empty on success.
-  unreconciledFiles: Array<{
-    serverFileId: string;
-    uploadStatus: FileUploadStatus;
-  }>;
 }
 
 export type GetDocumentsSummaryActionResponse =
@@ -147,24 +101,4 @@ export interface GetDocumentFileAccessUrlActionResponse {
   signedUrl: string;
 }
 
-/**
- * Result of the explicit "Retry" button. A retry starts a fresh attempt
- * (new idempotency key / lease) for the document's failed files.
- */
-export interface RetryDocumentUploadActionResponse {
-  documentId: string;
-  sessionId: string;
-  sessionStatus: UploadSessionStatus;
-  recoveryExpiresAt: Date;
-}
 
-export interface CancelUploadSessionActionResponse {
-  sessionId: string;
-  status: UploadSessionStatus;
-}
-
-export interface CancelUploadFileActionResponse {
-  sessionId: string;
-  documentFileId: string;
-  uploadStatus: FileUploadStatus;
-}

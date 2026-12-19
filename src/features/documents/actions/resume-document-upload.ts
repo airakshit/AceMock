@@ -13,7 +13,7 @@ import { ResumeDocumentUploadActionResponse } from "../dto/results";
  * Called only by the explicit "Resume upload" button. The server runs the
  * recovery decision table — including live HEAD probes of stored TUS
  * resources with re-minted tokens — and returns a per-file plan
- * (resume / reupload / verify-commit / skip) that the client executes
+ * (resume / reupload / verify-commit) that the client executes
  * mechanically. Uppy fingerprints are never trusted for any of this.
  */
 export async function resumeDocumentUploadAction(

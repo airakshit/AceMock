@@ -52,15 +52,6 @@ export const uploadSessions = pgTable(
     leaseEpoch: integer("lease_epoch").notNull().default(0),
     leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
 
-    /**
-     * Idempotency of session creation: a repeated create request with the
-     * same (user, key) resolves to the same session instead of a duplicate.
-     * `request_hash` fingerprints the request body so a key reused with a
-     * different payload can be rejected.
-     */
-    idempotencyKey: uuid("idempotency_key"),
-    requestHash: text("request_hash"),
-
     /** Last heartbeat accepted from the uploading client. */
     lastHeartbeatAt: timestamp("last_heartbeat_at", {
       withTimezone: true,
@@ -88,12 +79,6 @@ export const uploadSessions = pgTable(
     uniqueIndex("uq_active_upload_session_per_document")
       .on(table.documentId)
       .where(sql`${table.status} = 'active'`),
-
-    // Idempotency: one session per (user, idempotency key).
-    uniqueIndex("uq_upload_session_idempotency").on(
-      table.userId,
-      table.idempotencyKey,
-    ),
 
     // Sweep queue: active sessions past their recovery deadline.
     index("idx_upload_sessions_recovery_expires_at_active")

@@ -3,25 +3,19 @@
 /**
  * Per-tab upload identifiers.
  *
- * These intentionally live in different places:
+ * These intentionally live in memory:
  *
  * - `clientId`      → module memory (one per tab load). The lease owner.
  *                     Persisting it would let two tabs impersonate one writer.
- * - `idempotencyKey`→ sessionStorage (survives reloads in the same tab) until
- *                     the create succeeds. Makes a repeated create safe.
  * - `clientFileId`  → memory, created when a file is picked. Matches response
  *                     rows back to the picked File objects.
  *
- * Every helper degrades gracefully when storage/crypto is unavailable (SSR,
- * private mode, locked-down browsers): the upload then behaves like a fresh
- * attempt and the user can re-select files.
+ * Every helper degrades gracefully when crypto is unavailable (SSR, private
+ * mode, locked-down browsers): ids still remain unique for in-memory
+ * correlation and the user can re-select files.
  */
 
-const IDEMPOTENCY_KEY_PREFIX = "ace:upload:idempotency:";
-
 let clientIdMemory: string | null = null;
-/** Fallback when sessionStorage is unavailable (Safari private, SSR). */
-const idempotencyMemory = new Map<string, string>();
 
 /** URL-safe random id with a deterministic fallback for old browsers. */
 export function createClientFileId(): string {
@@ -69,81 +63,3 @@ export function getClientId(): string {
   }
   return clientIdMemory;
 }
-
-function idempotencyStorageKey(scope: string): string {
-  return `${IDEMPOTENCY_KEY_PREFIX}${scope}`;
-}
-
-/**
- * First call for a form creates and persists the key; retries for the same
- * form reuse it. Callers clear it after the create succeeds.
- */
-export function getOrCreateIdempotencyKey(
-  scope = "create-document",
-): string {
-  const storageKey = idempotencyStorageKey(scope);
-
-  try {
-    if (typeof sessionStorage !== "undefined") {
-      const existing = sessionStorage.getItem(storageKey);
-      if (existing) return existing;
-
-      const key = randomId();
-      sessionStorage.setItem(storageKey, key);
-      return key;
-    }
-  } catch {
-    // Storage may be disabled — use the in-memory fallback.
-  }
-
-  const fallback = idempotencyMemory.get(scope);
-  if (fallback) return fallback;
-
-  const key = randomId();
-  idempotencyMemory.set(scope, key);
-  return key;
-}
-
-/** Called when the create finally succeeds (or the form is abandoned). */
-export function clearIdempotencyKey(scope = "create-document"): void {
-  const storageKey = idempotencyStorageKey(scope);
-
-  try {
-    if (typeof sessionStorage !== "undefined") {
-      sessionStorage.removeItem(storageKey);
-    }
-  } catch {
-    // ignore
-  }
-
-  idempotencyMemory.delete(scope);
-}
-
-/**
- * Lightweight client-side fingerprint of the create payload. It is not a
- * security boundary — the server's `request_hash` is. It only lets this form
- * notice that the payload changed after a failed attempt and start a fresh
- * idempotency key instead of reusing one with different content.
- */
-export function fingerprintCreatePayload(input: {
-  title: string;
-  description?: string;
-  files: Array<{ clientFileId: string; name: string; size: number }>;
-}): string {
-  const body = JSON.stringify({
-    title: input.title,
-    description: input.description ?? "",
-    files: input.files.map((f) => [f.clientFileId, f.name, f.size]),
-  });
-
-  // Cheap deterministic 53-bit hash (FNV-1a-ish). Collisions are harmless:
-  // the server still compares the authoritative request hash.
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < body.length; i += 1) {
-    hash ^= body.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return `${(hash >>> 0).toString(16)}:${body.length}`;
-}
-
-export const CREATE_DOCUMENT_IDEMPOTENCY_SCOPE = "create-document";

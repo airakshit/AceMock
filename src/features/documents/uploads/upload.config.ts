@@ -10,8 +10,8 @@ export const UPPY_UPLOAD_CONFIG = {
   CHUNK_SIZE_MB: 6,
   /**
    * Wire metadata fields only. Internal identity (`serverFileId`,
-   * `attemptNo`, `clientFileId`) stays in Uppy meta and is never sent to the
-   * storage provider; the storage key (`objectName`) identifies the object.
+   * `clientFileId`) stays in Uppy meta and is never sent to the
+   * storage provider; the object path (`objectName`) identifies the object.
    */
   ALLOWED_METADATA_FIELDS: [
     "bucketName",

@@ -15,12 +15,7 @@ import { toast } from "sonner";
 import { authClient } from "@/lib/auth/auth-client";
 import { env } from "@/config/env/client";
 import { isProbeVerified } from "./upload-probe";
-import {
-  clearIdempotencyKey,
-  createClientFileId,
-  CREATE_DOCUMENT_IDEMPOTENCY_SCOPE,
-  getClientId,
-} from "./upload-identifiers";
+import { createClientFileId, getClientId } from "./upload-identifiers";
 import {
   clearStoredUploads,
   deleteStoredUpload,
@@ -54,7 +49,6 @@ export interface ResumableFileView {
   clientFileId: string;
   serverFileId: string;
   storageKey: string;
-  attemptNo: number;
   filename: string;
   mimeType: string;
   fileSize: number;
@@ -127,8 +121,8 @@ export interface BeginUploadSessionParams {
   /** File System Access handles per clientFileId (drop/picker, Chromium). */
   fileHandles: Map<string, FileSystemFileHandle | null>;
   credentials: DocumentFileWithSignedUrls[];
-  /** Lease epoch granted by the create action (0 until server v2 lands). */
-  leaseEpoch?: number;
+  /** Lease epoch granted by the create action. */
+  leaseEpoch: number;
   onLocked?: () => void;
 }
 
@@ -204,7 +198,6 @@ function viewToDescriptor(view: ResumableFileView): SessionFileDescriptor {
     clientFileId: view.clientFileId,
     file: view.file,
     serverFileId: view.serverFileId,
-    attemptNo: view.attemptNo,
     storageKey: view.storageKey,
     token: view.token,
     uploadUrl: view.action === "resume" ? view.uploadRef : null,
@@ -225,7 +218,6 @@ function buildRecordFromViews(
     updatedAt: Date.now(),
     files: views.map<StoredUploadFile>((view) => ({
       fileId: view.serverFileId,
-      attemptNo: view.attemptNo,
       name: view.filename,
       size: view.fileSize,
       type: view.mimeType,
@@ -280,12 +272,11 @@ export function DocumentUploaderProvider({
     const previous = previousUserIdRef.current;
     if (previous && previous !== userId) {
       // Signed out (or switched accounts) in the same tab: never let the next
-      // account inherit server ids, idempotency keys or FS handles. Stop the
-      // old sessions first so no heartbeat/commit is sent for the new user.
+      // account inherit server ids or FS handles. Stop the old sessions first
+      // so no heartbeat/commit is sent for the new user.
       manager.stopAll();
       setResumeTarget(null);
       pendingResumeRef.current = null;
-      clearIdempotencyKey(CREATE_DOCUMENT_IDEMPOTENCY_SCOPE);
       void clearStoredUploads();
     }
     previousUserIdRef.current = userId;
@@ -372,24 +363,21 @@ export function DocumentUploaderProvider({
         }
 
         const sha256 =
-          credential.sha256 ??
+          credential.contentSha256 ??
           params.probes.get(item.clientFileId) ??
           "";
-        const attemptNo = credential.attemptNo ?? 1;
 
         files.push({
           clientFileId: item.clientFileId,
           file: item.file,
           serverFileId: credential.fileId,
-          attemptNo,
-          storageKey: credential.storageKey ?? credential.storagePath,
+          storageKey: credential.storageKey,
           token: credential.token,
           expiresInSeconds: credential.expiresInSeconds,
         });
 
         recordFiles.push({
           fileId: credential.fileId,
-          attemptNo,
           name: item.file.name,
           size: item.file.size,
           type: item.file.type || "application/octet-stream",
@@ -419,7 +407,7 @@ export function DocumentUploaderProvider({
         userId: currentUserId,
         documentId: params.documentId,
         sessionId: params.sessionId,
-        leaseEpoch: params.leaseEpoch ?? 0,
+        leaseEpoch: params.leaseEpoch,
         clientId: getClientId(),
         bucketName: env.NEXT_PUBLIC_SUPABASE_STORAGE_BUCKET_NAME,
         files,
@@ -440,7 +428,7 @@ export function DocumentUploaderProvider({
    * button on the document card.
    *
    * The recovery plan comes from the SERVER (it decides resume/reupload/
-   * verify-commit/skip after HEAD-probing stored TUS resources) — local
+   * verify-commit after HEAD-probing stored TUS resources) — local
    * state only supplies restorable files, never resume decisions.
    */
   const startResume = useCallback(
@@ -492,7 +480,7 @@ export function DocumentUploaderProvider({
         for (const plan of plans) {
           // `verify-commit` means the bytes are already in storage; the
           // server finalizes it, so the client has nothing to transfer.
-          if (plan.action === "skip" || plan.action === "verify-commit") {
+          if (plan.action === "verify-commit") {
             skippedServerFileIds.push(plan.serverFileId);
           }
         }
@@ -516,20 +504,17 @@ export function DocumentUploaderProvider({
         for (const [entryIndex, plan] of restorePlans.entries()) {
           const persistedFile = persistedByFileId.get(plan.serverFileId);
           /**
-           * Identity priority: server-computed SHA-256 → locally persisted
-           * SHA-256 → legacy `contentProbe` (old rows). A legacy partial probe
-           * can only ever fail closed (re-select), never falsely pass.
+           * Identity priority: server-computed whole-file SHA-256 → locally
+           * persisted SHA-256. Missing identity fails closed (re-select), it
+           * never falsely passes.
            */
           const expectedSha256 =
-            plan.sha256 ?? persistedFile?.sha256 ?? plan.contentProbe ?? null;
+            plan.contentSha256 ?? persistedFile?.sha256 ?? null;
 
           const view: ResumableFileView = {
-            clientFileId: persistedFile
-              ? `${plan.serverFileId}:${persistedFile.attemptNo}`
-              : createClientFileId(),
+            clientFileId: createClientFileId(),
             serverFileId: plan.serverFileId,
-            storageKey: plan.storageKey ?? plan.storagePath,
-            attemptNo: plan.attemptNo ?? persistedFile?.attemptNo ?? 1,
+            storageKey: plan.storageKey,
             filename: plan.filename,
             mimeType: plan.mimeType,
             fileSize: plan.fileSize,
@@ -561,19 +546,21 @@ export function DocumentUploaderProvider({
           }
         }
 
-        const pendingPlans = plans.filter(
-          (plan) => plan.action === "resume" || plan.action === "reupload",
-        );
-
-        if (pendingPlans.length === 0) {
+        if (restorePlans.length === 0) {
           // Bytes are all in storage; ask the server to verify + commit the
           // session (files caught in `verify-commit` need no transfer).
           try {
-            await completeSession(result.data.sessionId, {
+            const completed = await completeSession(result.data.sessionId, {
               files: plans.map((plan) => ({
                 documentFileId: plan.serverFileId,
               })),
             });
+            if (completed.unreconciledFiles.length > 0) {
+              toast.error(
+                `${completed.unreconciledFiles.length} file(s) could not be verified in storage — resume again to retry.`,
+              );
+              return;
+            }
             await deleteStoredUpload(documentId);
             toast.success(
               "All files of this attempt are uploaded — document is ready.",
@@ -595,7 +582,7 @@ export function DocumentUploaderProvider({
           userId: currentUserId,
           documentId,
           sessionId: result.data.sessionId,
-          leaseEpoch: result.data.leaseEpoch ?? 0,
+          leaseEpoch: result.data.leaseEpoch,
           title: document.title,
           description: document.description,
           createdAt: persisted?.createdAt ?? Date.now(),
@@ -683,9 +670,8 @@ export function DocumentUploaderProvider({
         const pending = pendingResumeRef.current;
 
         /**
-         * A re-selected file is a NEW transfer attempt for the same server
-         * row: keep a fresh clientFileId so Uppy never reuses a completed
-         * object's id, but retain the server identity/attempt for the DTO.
+         * A re-selected file gets a fresh clientFileId so Uppy never reuses
+         * a completed object's id, while retaining the server file identity.
          */
         const reselectedDescriptor = {
           ...viewToDescriptor(updatedView),

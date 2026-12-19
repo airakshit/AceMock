@@ -1,4 +1,10 @@
-import { requireRouteSession, routeErrorResponse, notImplemented } from "@/features/shared/actions/route-helpers";
+import {
+  assertTrustedUploadRequest,
+  requireRouteSession,
+  routeErrorResponse,
+  routeSuccessResponse,
+} from "@/features/shared/actions/route-helpers";
+import { documentsService } from "@/features/documents/service";
 import type { CommitFileRoutePayload } from "@/features/documents/dto/route-payloads";
 
 /**
@@ -15,14 +21,19 @@ export async function POST(
   { params }: { params: Promise<{ fileId: string }> },
 ) {
   try {
-    await requireRouteSession();
+    assertTrustedUploadRequest(request, { requireJson: true });
+    const session = await requireRouteSession();
 
     const { fileId } = await params;
     const body = (await request.json()) as CommitFileRoutePayload;
 
-    // TODO(upload-v2): verify the object in storage, conditionally flip the
-    // file row, and return its REAL status after the update.
-    notImplemented(`commit for file ${fileId} in session ${body.sessionId}`);
+    const data = await documentsService.commitFileRoute(
+      session.user.id,
+      fileId,
+      body,
+    );
+
+    return routeSuccessResponse(data);
   } catch (error) {
     return routeErrorResponse(error);
   }

@@ -71,9 +71,9 @@ async function requestJson<T>(
     );
   }
 
-  const payload = (await response.json().catch(() => null)) as
-    | ServerActionResult<T>
-    | null;
+  const payload = (await response
+    .json()
+    .catch(() => null)) as ServerActionResult<T> | null;
 
   if (!response.ok || !payload || payload.success !== true) {
     const code =

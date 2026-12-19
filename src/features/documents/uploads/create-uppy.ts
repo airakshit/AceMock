@@ -35,9 +35,8 @@ export interface SessionUppyFileInput {
   file: File;
   /** document_files.id — server identity. */
   serverFileId: string;
-  attemptNo: number;
   bucketName: string;
-  /** Server storage key — NEVER a filename. */
+  /** Canonical storage object key (`document_files.storage_key`). */
   storageKey: string;
   contentType: string;
   /** Existing TUS resource to continue (resume only). */
@@ -94,8 +93,8 @@ function parseTusMetadata(headerValue?: string | null): Record<string, string> {
 
 /**
  * Finds the Uppy file a TUS request belongs to. `serverFileId` is preferred
- * when present; otherwise the storage key (`objectName`) — the only field
- * guaranteed to be in the wire metadata — identifies it.
+ * when present; otherwise the storage object path (`objectName`) — the only
+ * field guaranteed to be in the wire metadata — identifies it.
  */
 export function findFileByRequest(
   req: HttpRequest,
@@ -292,7 +291,6 @@ export function createSessionUppy(
       meta: {
         clientFileId: input.clientFileId,
         serverFileId: input.serverFileId,
-        attemptNo: input.attemptNo,
         sessionId: context.sessionId,
         documentId: context.documentId,
         bucketName: input.bucketName,

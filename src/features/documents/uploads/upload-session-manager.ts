@@ -25,7 +25,6 @@ export interface SessionFileDescriptor {
   clientFileId: string;
   file: File;
   serverFileId: string;
-  attemptNo: number;
   storageKey: string;
   /** Pre-minted token (create/resume response). */
   token?: string | null;
@@ -546,7 +545,6 @@ function toUppyFileInput(
     clientFileId: descriptor.clientFileId,
     file: descriptor.file,
     serverFileId: descriptor.serverFileId,
-    attemptNo: descriptor.attemptNo,
     bucketName: source.bucketName,
     storageKey: descriptor.storageKey,
     contentType:

@@ -1,5 +1,5 @@
-import { requireRouteSession, routeErrorResponse, notImplemented } from "@/features/shared/actions/route-helpers";
-import type { CompleteSessionRoutePayload } from "@/features/documents/dto/route-payloads";
+import { assertTrustedUploadRequest, requireRouteSession, routeErrorResponse, routeSuccessResponse } from "@/features/shared/actions/route-helpers";
+import { documentsService } from "@/features/documents/service";
 
 /**
  * POST /api/uploads/sessions/[sessionId]/complete
@@ -15,15 +15,17 @@ export async function POST(
   { params }: { params: Promise<{ sessionId: string }> },
 ) {
   try {
-    await requireRouteSession();
+    assertTrustedUploadRequest(request);
+    const session = await requireRouteSession();
 
     const { sessionId } = await params;
-    const body = (await request.json()) as CompleteSessionRoutePayload;
 
-    // TODO(upload-v2): verify + commit every file, then transition the
-    // session; return CompleteSessionRouteResponse.
-    void body;
-    notImplemented(`complete for session ${sessionId}`);
+    const data = await documentsService.completeSessionRoute(
+      session.user.id,
+      sessionId,
+    );
+
+    return routeSuccessResponse(data);
   } catch (error) {
     return routeErrorResponse(error);
   }

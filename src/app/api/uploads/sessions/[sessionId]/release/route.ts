@@ -1,4 +1,5 @@
-import { requireRouteSession, routeErrorResponse, notImplemented } from "@/features/shared/actions/route-helpers";
+import { assertTrustedUploadRequest, requireRouteSession, routeErrorResponse, routeSuccessResponse } from "@/features/shared/actions/route-helpers";
+import { documentsService } from "@/features/documents/service";
 import type { ReleaseSessionRoutePayload } from "@/features/documents/dto/route-payloads";
 
 /**
@@ -15,13 +16,19 @@ export async function POST(
   { params }: { params: Promise<{ sessionId: string }> },
 ) {
   try {
-    await requireRouteSession();
+    assertTrustedUploadRequest(request, { requireJson: true });
+    const session = await requireRouteSession();
 
     const { sessionId } = await params;
     const body = (await request.json()) as ReleaseSessionRoutePayload;
 
-    // TODO(upload-v2): clear the lease when body.leaseEpoch still matches.
-    notImplemented(`release for session ${sessionId} (epoch ${body.leaseEpoch})`);
+    const data = await documentsService.releaseSessionRoute(
+      session.user.id,
+      sessionId,
+      body,
+    );
+
+    return routeSuccessResponse(data);
   } catch (error) {
     return routeErrorResponse(error);
   }

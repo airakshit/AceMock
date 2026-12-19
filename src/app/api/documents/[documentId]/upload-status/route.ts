@@ -1,5 +1,10 @@
 import type { NextRequest } from "next/server";
-import { requireRouteSession, routeErrorResponse, notImplemented } from "@/features/shared/actions/route-helpers";
+import {
+  requireRouteSession,
+  routeErrorResponse,
+  routeSuccessResponse,
+} from "@/features/shared/actions/route-helpers";
+import { documentsService } from "@/features/documents/service";
 import type { UploadStatusRouteQuery } from "@/features/documents/dto/route-payloads";
 
 /**
@@ -15,18 +20,20 @@ export async function GET(
   { params }: { params: Promise<{ documentId: string }> },
 ) {
   try {
-    await requireRouteSession();
+    const session = await requireRouteSession();
 
     const { documentId } = await params;
     const query: UploadStatusRouteQuery = {
       sessionId: request.nextUrl.searchParams.get("sessionId") ?? undefined,
     };
 
-    // TODO(upload-v2): load the document's current session + file states and
-    // return DocumentUploadStatusRouteResponse.
-    notImplemented(
-      `upload-status for document ${documentId}${query.sessionId ? ` (session ${query.sessionId})` : ""}`,
+    const data = await documentsService.getDocumentUploadStatus(
+      session.user.id,
+      documentId,
+      query.sessionId,
     );
+
+    return routeSuccessResponse(data);
   } catch (error) {
     return routeErrorResponse(error);
   }

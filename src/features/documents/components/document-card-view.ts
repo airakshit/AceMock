@@ -14,10 +14,7 @@ import type {
   DocumentFileDTO,
   DocumentUploadSessionSearchData,
 } from "../dto/projections";
-import type {
-  DocumentProcessingStatus,
-  FileUploadStatus,
-} from "../types";
+import type { DocumentProcessingStatus } from "../types";
 import type { UploadStatus } from "../uploads/upload.types";
 import { UPLOAD_HEARTBEAT_STALE_MS } from "../uploads/upload-session-constants";
 
@@ -58,21 +55,6 @@ export function resolveDocumentCardMode(params: {
 // File-level status + aggregates
 // ---------------------------------------------------------------------------
 
-/**
- * Client-facing file status. The server lifecycle intentionally separates
- * "all bytes transferred" (`uploaded`) from "verified + committed"
- * (`completed`) — but that is bookkeeping the user should not have to
- * interpret: if the bytes are in storage, the file is simply uploaded.
- * See UploadFlow.md.
- */
-export function clientFacingFileStatus(
-  status: FileUploadStatus,
-): FileUploadStatus {
-  // `completed` is the fully committed state described by UploadFlow.md;
-  // older rows may still carry it while the DB enum catches up.
-  return (status as string) === "completed" ? "uploaded" : status;
-}
-
 export interface DocumentFilesSummary {
   pdfCount: number;
   imageCount: number;
@@ -86,11 +68,7 @@ export interface DocumentFilesSummary {
  */
 export function areAllFilesUploaded(files: DocumentFileDTO[]): boolean {
   return (
-    files.length > 0 &&
-    files.every((f) => {
-      const status = f.uploadStatus as string;
-      return status === "uploaded" || status === "completed";
-    })
+    files.length > 0 && files.every((f) => f.uploadStatus === "uploaded")
   );
 }
 

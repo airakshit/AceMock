@@ -30,15 +30,11 @@ import {
   DocumentWithQuestionCountProjection,
   documentDTOReturning,
   documentFileDTOReturning,
-  filePageProjectionReturning,
   uploadSessionDTOReturning,
   SingleDocumentFileAndSessionProjection,
 } from "../dto/projections";
-import { validateDocumentSearchRows } from "../validators";
-import {
-  DocumentFilterProcessingStatus,
-  DocumentProcessingStatus,
-} from "../types";
+import { validateDocumentSearchRows } from "../validators/document-search-rows";
+import { DocumentFilterProcessingStatus, UploadSessionStatus } from "../types";
 
 
 const documentFilesAggregate = sql<unknown>`
@@ -49,9 +45,10 @@ const documentFilesAggregate = sql<unknown>`
         'filename', ${documentFiles.filename},
         'size', ${documentFiles.fileSize},
         'mimeType', ${documentFiles.mimeType},
-        'storagePath', ${documentFiles.storagePath},
+        'storageKey', ${documentFiles.storageKey},
+        'contentSha256', ${documentFiles.contentSha256},
         'uploadStatus', ${documentFiles.uploadStatus},
-        'contentProbe', ${documentFiles.contentProbe}
+        'failureCode', ${documentFiles.failureCode}
       )
       ORDER BY ${documentFiles.createdAt} DESC
     ) FILTER (
@@ -105,12 +102,43 @@ export class DocumentQueries {
       .where(
         and(
           eq(documentFiles.id, fileId),
-          excludeDeleted ? this.applyDeletedAtIsNullForDocument : undefined,
+          excludeDeleted ? this.applyDeletedAtIsNullForDocumentFile : undefined,
         ),
       )
       .limit(1);
 
     return file || null;
+  }
+
+  /**
+   * File row scoped to its owning user + document. Used where the caller
+   * receives both ids from the client (preview/delete) so ownership is
+   * enforced in the same query.
+   */
+  async findFileByIdForUser(
+    db: DbExecutor,
+    userId: string,
+    documentId: string,
+    fileId: string,
+    excludeDeleted: boolean = true,
+  ) {
+    const [row] = await db
+      .select({ file: documentFiles })
+      .from(documentFiles)
+      .innerJoin(documents, eq(documents.id, documentFiles.documentId))
+      .where(
+        and(
+          eq(documentFiles.id, fileId),
+          eq(documentFiles.documentId, documentId),
+          eq(documents.userId, userId),
+          eq(documents.id, documentId),
+          excludeDeleted ? this.applyDeletedAtIsNullForDocument : undefined,
+          excludeDeleted ? this.applyDeletedAtIsNullForDocumentFile : undefined,
+        ),
+      )
+      .limit(1);
+
+    return row?.file ?? null;
   }
 
   /**
@@ -145,20 +173,12 @@ export class DocumentQueries {
     excludeDeleted: boolean = true,
   ): Promise<DocumentFileDTO[]> {
     const data = await db
-      .select({
-        fileId: documentFiles.id,
-        filename: documentFiles.filename,
-        size: documentFiles.fileSize,
-        mimeType: documentFiles.mimeType,
-        storagePath: documentFiles.storagePath,
-        uploadStatus: documentFiles.uploadStatus,
-        contentProbe: documentFiles.contentProbe,
-      })
+      .select(documentFileDTOReturning)
       .from(documentFiles)
       .where(
         and(
           eq(documentFiles.documentId, documentId),
-          excludeDeleted ? this.applyDeletedAtIsNullForDocument : undefined,
+          excludeDeleted ? this.applyDeletedAtIsNullForDocumentFile : undefined,
         ),
       );
 
@@ -182,10 +202,30 @@ export class DocumentQueries {
       .where(
         and(
           eq(documentFiles.sessionId, sessionId),
-          excludeDeleted ? this.applyDeletedAtIsNullForDocument : undefined,
+          excludeDeleted ? this.applyDeletedAtIsNullForDocumentFile : undefined,
         ),
       )
       .orderBy(desc(documentFiles.createdAt));
+  }
+
+  async findFileByIdForSession(
+    db: DbExecutor,
+    fileId: string,
+    sessionId: string,
+  ) {
+    const [file] = await db
+      .select()
+      .from(documentFiles)
+      .where(
+        and(
+          eq(documentFiles.id, fileId),
+          eq(documentFiles.sessionId, sessionId),
+          this.applyDeletedAtIsNullForDocumentFile,
+        ),
+      )
+      .limit(1);
+
+    return file || null;
   }
 
   async findDocumentsWithQuestionsCount(
@@ -200,7 +240,13 @@ export class DocumentQueries {
         questionCount: count(questions.id),
       })
       .from(documents)
-      .leftJoin(documentFiles, eq(documentFiles.documentId, documents.id))
+      .leftJoin(
+        documentFiles,
+        and(
+          eq(documentFiles.documentId, documents.id),
+          isNull(documentFiles.deletedAt),
+        ),
+      )
       .leftJoin(questions, eq(questions.fileId, documentFiles.id))
       .groupBy(documents.id, documents.title, documents.createdAt)
       .orderBy(desc(documents.createdAt))
@@ -232,7 +278,13 @@ export class DocumentQueries {
         questionCount: count(questions.id),
       })
       .from(documents)
-      .leftJoin(documentFiles, eq(documentFiles.documentId, documents.id))
+      .leftJoin(
+        documentFiles,
+        and(
+          eq(documentFiles.documentId, documents.id),
+          isNull(documentFiles.deletedAt),
+        ),
+      )
       .leftJoin(questions, eq(questions.fileId, documentFiles.id))
       .where(
         and(
@@ -287,60 +339,45 @@ export class DocumentQueries {
     documentId: string,
     fileId: string,
   ): Promise<SingleDocumentFileAndSessionProjection | null> {
-    const singleFile = db
-      .select(documentFileDTOReturning)
-      .from(documentFiles)
-      .where(
-        and(
-          eq(documentFiles.documentId, documentId),
-          eq(documentFiles.id, fileId),
-          this.applyDeletedAtIsNullForDocumentFile,
-        ),
-      )
-      .limit(1)
-      .as("single_doc_file");
-
-    const latestSession = db
-      .select(uploadSessionDTOReturning)
-      .from(uploadSessions)
-      .where(eq(uploadSessions.documentId, documentId))
-      .orderBy(desc(uploadSessions.createdAt))
-      .limit(1)
-      .as("doc_latest_session");
-
-    const data = await db
+    const [row] = await db
       .select({
-        ...documentDTOReturning,
-        file: {
-          fileId: singleFile.fileId,
-          filename: singleFile.filename,
-          size: singleFile.size,
-          mimeType: singleFile.mimeType,
-          uploadStatus: singleFile.uploadStatus,
-          contentProbe: singleFile.contentProbe,
-          storagePath: singleFile.storagePath,
-        },
-        session: {
-          sessionId: latestSession.sessionId,
-          status: latestSession.status,
-          lastHeartbeatAt: latestSession.lastHeartbeatAt,
-          recoveryExpiresAt: latestSession.recoveryExpiresAt,
-          progress: latestSession.progress,
-        },
+        document: documentDTOReturning,
+        file: documentFileDTOReturning,
       })
       .from(documents)
-      .innerJoin(singleFile, sql`true`)
-      .innerJoin(latestSession, sql`true`)
+      .innerJoin(documentFiles, eq(documentFiles.documentId, documents.id))
       .where(
         and(
           eq(documents.id, documentId),
           eq(documents.userId, userId),
-          isNull(documents.deletedAt),
+          this.applyDeletedAtIsNullForDocument,
+          eq(documentFiles.id, fileId),
+          this.applyDeletedAtIsNullForDocumentFile,
         ),
       )
       .limit(1);
 
-    return data[0] || null;
+    if (!row) return null;
+
+    // A document may not have an upload session (e.g. rows created before
+    // the session lifecycle); callers must handle a null session.
+    const [session] = await db
+      .select(uploadSessionDTOReturning)
+      .from(uploadSessions)
+      .where(
+        and(
+          eq(uploadSessions.documentId, documentId),
+          eq(uploadSessions.userId, userId),
+        ),
+      )
+      .orderBy(desc(uploadSessions.createdAt))
+      .limit(1);
+
+    return {
+      ...row.document,
+      file: row.file,
+      session: session ?? null,
+    };
   }
 
   async getDocumentWithFiles(
@@ -358,7 +395,13 @@ export class DocumentQueries {
         files: documentFilesAggregate,
       })
       .from(documents)
-      .leftJoin(documentFiles, eq(documentFiles.documentId, documents.id))
+      .leftJoin(
+        documentFiles,
+        and(
+          eq(documentFiles.documentId, documents.id),
+          this.applyDeletedAtIsNullForDocumentFile,
+        ),
+      )
       .where(
         and(
           eq(documents.id, documentId),
@@ -425,7 +468,13 @@ export class DocumentQueries {
           `.as("pages"),
         })
         .from(doc)
-        .innerJoin(documentFiles, eq(documentFiles.documentId, doc.documentId))
+        .innerJoin(
+          documentFiles,
+          and(
+            eq(documentFiles.documentId, doc.documentId),
+            this.applyDeletedAtIsNullForDocumentFile,
+          ),
+        )
         .leftJoin(filePages, eq(filePages.fileId, documentFiles.id))
         .groupBy(documentFiles.id),
     );
@@ -446,9 +495,10 @@ export class DocumentQueries {
                 'filename', ${documentFiles.filename},
                 'size', ${documentFiles.fileSize},
                 'mimeType', ${documentFiles.mimeType},
-                'storagePath', ${documentFiles.storagePath},
+                'storageKey', ${documentFiles.storageKey},
+                'contentSha256', ${documentFiles.contentSha256},
                 'uploadStatus', ${documentFiles.uploadStatus},
-                'contentProbe', ${documentFiles.contentProbe},
+                'failureCode', ${documentFiles.failureCode},
                 'pages', ${docPages.pages}
               )
               ORDER BY ${documentFiles.createdAt} DESC
@@ -460,7 +510,13 @@ export class DocumentQueries {
         `.as("files"),
       })
       .from(doc)
-      .leftJoin(documentFiles, eq(documentFiles.documentId, doc.documentId))
+      .leftJoin(
+        documentFiles,
+        and(
+          eq(documentFiles.documentId, doc.documentId),
+          isNull(documentFiles.deletedAt),
+        ),
+      )
       .leftJoin(docPages, eq(docPages.fileId, documentFiles.id))
       .groupBy(
         doc.documentId,
@@ -494,9 +550,15 @@ export class DocumentQueries {
         lastHeartbeatAt: uploadSessions.lastHeartbeatAt,
         recoveryExpiresAt: uploadSessions.recoveryExpiresAt,
         progress: uploadSessions.progress,
+        leaseEpoch: uploadSessions.leaseEpoch,
       })
       .from(uploadSessions)
-      .where(eq(uploadSessions.documentId, documents.id))
+      .where(
+        and(
+          eq(uploadSessions.documentId, documents.id),
+          eq(uploadSessions.userId, documents.userId),
+        ),
+      )
       .orderBy(desc(uploadSessions.createdAt))
       .limit(1)
       .as("latest_session");
@@ -523,6 +585,7 @@ export class DocumentQueries {
           lastHeartbeatAt: latestUploadSession.lastHeartbeatAt,
           recoveryExpiresAt: latestUploadSession.recoveryExpiresAt,
           progress: latestUploadSession.progress,
+          leaseEpoch: latestUploadSession.leaseEpoch,
         },
         files: sql<unknown>`COALESCE(${docFiles.files}, '[]'::jsonb)`.as(
           "files",
@@ -540,7 +603,103 @@ export class DocumentQueries {
       )
       .limit(1);
 
-    return validateDocumentSearchRows(rows)[0] || null;
+    // A LEFT JOIN yields all-null session columns when the document has no
+    // upload session; normalize that to `null` before Zod validation.
+    const normalized = rows.map((row) => ({
+      ...row,
+      session: row.session?.sessionId ? row.session : null,
+    }));
+
+    return validateDocumentSearchRows(normalized)[0] || null;
+  }
+
+  /**
+   * Polled by document cards in other tabs/devices. Returns derived,
+   * user-safe state only (no storage paths or signed credentials).
+   */
+  async getDocumentUploadStatus(
+    db: DbExecutor,
+    userId: string,
+    documentId: string,
+    sessionId?: string,
+  ): Promise<{
+    documentId: string;
+    sessionId: string | null;
+    sessionStatus: UploadSessionStatus | null;
+    lastHeartbeatAt: Date | null;
+    recoveryExpiresAt: Date | null;
+    files: Array<{
+      documentFileId: string;
+      filename: string;
+      fileSize: number;
+      mimeType: string;
+      uploadStatus: DocumentFileDTO["uploadStatus"];
+    }>;
+  } | null> {
+    const [document] = await db
+      .select({ id: documents.id })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.id, documentId),
+          eq(documents.userId, userId),
+          isNull(documents.deletedAt),
+        ),
+      )
+      .limit(1);
+
+    if (!document) return null;
+
+    const sessionConditions = [
+      eq(uploadSessions.documentId, documentId),
+      eq(uploadSessions.userId, userId),
+    ];
+    if (sessionId) {
+      sessionConditions.push(eq(uploadSessions.id, sessionId));
+    }
+
+    const [session] = await db
+      .select({
+        id: uploadSessions.id,
+        status: uploadSessions.status,
+        lastHeartbeatAt: uploadSessions.lastHeartbeatAt,
+        recoveryExpiresAt: uploadSessions.recoveryExpiresAt,
+      })
+      .from(uploadSessions)
+      .where(and(...sessionConditions))
+      .orderBy(desc(uploadSessions.createdAt))
+      .limit(1);
+
+    if (sessionId && !session) return null;
+
+    const fileConditions = [
+      eq(documentFiles.documentId, documentId),
+      isNull(documentFiles.deletedAt),
+    ];
+    if (session) {
+      fileConditions.push(eq(documentFiles.sessionId, session.id));
+    }
+
+    const files = await db
+      .select({
+        documentFileId: documentFiles.id,
+        filename: documentFiles.filename,
+        fileSize: documentFiles.fileSize,
+        mimeType: documentFiles.mimeType,
+        uploadStatus: documentFiles.uploadStatus,
+      })
+      .from(documentFiles)
+      .where(and(...fileConditions))
+      .orderBy(desc(documentFiles.createdAt));
+
+    return {
+      documentId,
+      sessionId: session?.id ?? null,
+      sessionStatus: session?.status ?? null,
+      lastHeartbeatAt: session?.lastHeartbeatAt ?? null,
+      recoveryExpiresAt: session?.recoveryExpiresAt ?? null,
+      files,
+    };
   }
 
   async searchUserDocuments(
@@ -580,13 +739,14 @@ export class DocumentQueries {
     }
     if (query.pagination.cursor) {
       const date = query.pagination.cursor.createdAt;
+      const cursorDate = typeof date === "string" ? new Date(date) : date;
       conditions.push(
-        and(
-          lt(
-            documents.createdAt,
-            typeof date === "string" ? new Date(date) : date,
+        or(
+          lt(documents.createdAt, cursorDate),
+          and(
+            eq(documents.createdAt, cursorDate),
+            lt(documents.id, query.pagination.cursor.id),
           ),
-          lt(documents.id, query.pagination.cursor.id),
         )!,
       );
     }
@@ -598,9 +758,15 @@ export class DocumentQueries {
         lastHeartbeatAt: uploadSessions.lastHeartbeatAt,
         recoveryExpiresAt: uploadSessions.recoveryExpiresAt,
         progress: uploadSessions.progress,
+        leaseEpoch: uploadSessions.leaseEpoch,
       })
       .from(uploadSessions)
-      .where(eq(uploadSessions.documentId, documents.id))
+      .where(
+        and(
+          eq(uploadSessions.documentId, documents.id),
+          eq(uploadSessions.userId, documents.userId),
+        ),
+      )
       .orderBy(desc(uploadSessions.createdAt))
       .limit(1)
       .as("latest_session");
@@ -627,6 +793,7 @@ export class DocumentQueries {
           lastHeartbeatAt: latestUploadSession.lastHeartbeatAt,
           recoveryExpiresAt: latestUploadSession.recoveryExpiresAt,
           progress: latestUploadSession.progress,
+          leaseEpoch: latestUploadSession.leaseEpoch,
         },
         files: sql<unknown>`COALESCE(${docFiles.files}, '[]'::jsonb)`.as(
           "files",
@@ -638,12 +805,17 @@ export class DocumentQueries {
       .where(
         conditions.length
           ? and(...conditions, isNull(documents.deletedAt))
-          : undefined,
+          : isNull(documents.deletedAt),
       )
       .orderBy(desc(documents.createdAt), desc(documents.id))
       .limit(query.pagination.pageSize + 1);
 
-    return { documents: validateDocumentSearchRows(rows) };
+    const normalized = rows.map((row) => ({
+      ...row,
+      session: row.session?.sessionId ? row.session : null,
+    }));
+
+    return { documents: validateDocumentSearchRows(normalized) };
   }
 }
 

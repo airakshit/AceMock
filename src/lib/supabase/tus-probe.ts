@@ -1,5 +1,3 @@
-"use server";
-
 /**
  * Server-side TUS resource probe ("supported resource check" from the
  * recovery decision table).
@@ -34,6 +32,7 @@ export async function probeTusResource(
         "x-signature": uploadToken,
         "Tus-Resumable": "1.0.0",
       },
+      redirect: "error",
       signal: AbortSignal.timeout(10_000),
     });
 

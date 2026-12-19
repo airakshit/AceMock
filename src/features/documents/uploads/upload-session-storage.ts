@@ -19,8 +19,6 @@
 export interface StoredUploadFile {
   /** document_files.id (server-side identity). */
   fileId: string;
-  /** 1-based transfer attempt counter for this file. */
-  attemptNo: number;
   name: string;
   size: number;
   /** MIME type captured at pick time. */
