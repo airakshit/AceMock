@@ -25,11 +25,11 @@ import {
   ReportedQuestionProjection,
 } from "./dto/projections";
 import { DocumentWithQuestionCountProjection } from "@/features/documents/dto/projections";
+import type { QuestionOptionKey } from "./types";
 import { questionsRepository } from "./repositories/questions.repository";
 import { questionBookmarksRepository } from "./repositories/question-bookmarks.repository";
 import { questionReportsRepository } from "./repositories/question-reports.repository";
 import { documentRepository } from "@/features/documents/repositories/documents.repository";
-import { OptionKey } from "../shared/components/question-card";
 import {
   QUESTION_REPORT_OPTIONS,
   isQuestionReportType,
@@ -42,7 +42,12 @@ import {
   encodeReportedQuestionCursor,
 } from "./utils";
 import { AdminQuestionStoragePathRetriever } from "@/lib/supabase/storage-paths";
-import { generateUUIDv7, isValidUUID } from "../shared/utils";
+import {
+  generateUUIDv7,
+  isValidUUID,
+  splitDiagramPaths,
+  joinSignedDiagramPaths,
+} from "../shared/utils";
 import { supabaseStorageClient } from "@/features/shared/storage-service";
 import { ServerActionError } from "../shared/actions/error";
 
@@ -97,7 +102,8 @@ class QuestionsService {
       id: questionId,
       chapterId: chapter.id,
       question: payload.question,
-      options: payload.options,
+      // Admin-created questions carry no per-option diagram uploads yet.
+      options: payload.options.map((opt) => ({ ...opt, diagram: null })),
       correctOption: payload.correctOption,
       marks: payload.marks,
       difficulty: payload.difficulty,
@@ -142,22 +148,29 @@ class QuestionsService {
       documentId,
     );
 
-    // Collect diagram paths so they can be signed in one batch
+    // Collect diagram paths so they can be signed in one batch. The TEXT
+    // columns store comma-separated paths — split before signing.
     const pathsToSign = new Set<string>();
     for (const q of rawQuestions) {
-      if (q.questionDiagram) pathsToSign.add(q.questionDiagram);
-      if (q.solutionDiagram) pathsToSign.add(q.solutionDiagram);
+      for (const path of splitDiagramPaths(q.questionDiagram)) {
+        pathsToSign.add(path);
+      }
+      for (const path of splitDiagramPaths(q.solutionDiagram)) {
+        pathsToSign.add(path);
+      }
     }
 
     const urlMap = await this.signStoragePaths(pathsToSign);
 
     return rawQuestions.map((q): QuestionDetailsProjection => {
-      const questionDiagram = q.questionDiagram
-        ? urlMap.get(q.questionDiagram) || q.questionDiagram
-        : null;
-      const solutionDiagram = q.solutionDiagram
-        ? urlMap.get(q.solutionDiagram) || q.solutionDiagram
-        : null;
+      const questionDiagram = joinSignedDiagramPaths(
+        q.questionDiagram,
+        urlMap,
+      );
+      const solutionDiagram = joinSignedDiagramPaths(
+        q.solutionDiagram,
+        urlMap,
+      );
 
       return {
         ...q,
@@ -355,12 +368,14 @@ class QuestionsService {
     const page = hasMore ? rows.slice(0, BOOKMARKS_PAGE_SIZE) : rows;
 
     // Sign question diagrams always; solution diagrams only when they
-    // will actually appear in the payload.
+    // will actually appear in the payload. The TEXT columns store
+    // comma-separated paths — split before signing.
     const pathsToSign: string[] = [];
     for (const q of page) {
-      if (q.questionDiagram) pathsToSign.push(q.questionDiagram);
-      if (includeSolution && q.solutionDiagram)
-        pathsToSign.push(q.solutionDiagram);
+      pathsToSign.push(...splitDiagramPaths(q.questionDiagram));
+      if (includeSolution) {
+        pathsToSign.push(...splitDiagramPaths(q.solutionDiagram));
+      }
     }
     const urlMap = await this.signStoragePaths(pathsToSign);
 
@@ -373,9 +388,7 @@ class QuestionsService {
         options: q.options,
         marks: q.marks,
         difficulty: q.difficulty,
-        questionDiagram: q.questionDiagram
-          ? urlMap.get(q.questionDiagram) || q.questionDiagram
-          : null,
+        questionDiagram: joinSignedDiagramPaths(q.questionDiagram, urlMap),
         hasSolution: q.hasSolution,
         chapterName: q.chapterName,
         sectionName: q.sectionName,
@@ -387,11 +400,9 @@ class QuestionsService {
 
       return {
         ...base,
-        correctOption: q.correctOption as OptionKey,
+        correctOption: q.correctOption as QuestionOptionKey | null,
         solution: q.solution,
-        solutionDiagramUrl: q.solutionDiagram
-          ? urlMap.get(q.solutionDiagram) || q.solutionDiagram
-          : null,
+        solutionDiagramUrl: joinSignedDiagramPaths(q.solutionDiagram, urlMap),
       };
     });
 
@@ -438,14 +449,18 @@ class QuestionsService {
 
     let solutionDiagramUrl: string | null = question.solutionDiagram;
     if (question.solutionDiagram) {
-      const urlMap = await this.signStoragePaths([question.solutionDiagram]);
-      solutionDiagramUrl =
-        urlMap.get(question.solutionDiagram) ?? question.solutionDiagram;
+      const urlMap = await this.signStoragePaths(
+        splitDiagramPaths(question.solutionDiagram),
+      );
+      solutionDiagramUrl = joinSignedDiagramPaths(
+        question.solutionDiagram,
+        urlMap,
+      );
     }
 
     return {
       questionId: question.id,
-      correctOption: question.correctOption as OptionKey,
+      correctOption: question.correctOption as QuestionOptionKey | null,
       solution: question.solution,
       solutionDiagramUrl,
     };
@@ -517,11 +532,12 @@ class QuestionsService {
     const page = hasMore ? rows.slice(0, REPORTED_QUESTIONS_PAGE_SIZE) : rows;
 
     // Admin pages always carry the answer, so sign question and solution
-    // diagrams together in one batch.
+    // diagrams together in one batch. The TEXT columns store comma-separated
+    // paths — split before signing.
     const pathsToSign: string[] = [];
     for (const q of page) {
-      if (q.questionDiagram) pathsToSign.push(q.questionDiagram);
-      if (q.solutionDiagram) pathsToSign.push(q.solutionDiagram);
+      pathsToSign.push(...splitDiagramPaths(q.questionDiagram));
+      pathsToSign.push(...splitDiagramPaths(q.solutionDiagram));
     }
     const urlMap = await this.signStoragePaths(pathsToSign);
 
@@ -534,17 +550,13 @@ class QuestionsService {
         reporterCount: q.reporterCount,
         question: q.question,
         options: q.options,
-        correctOption: q.correctOption as OptionKey,
+        correctOption: q.correctOption as QuestionOptionKey | null,
         marks: q.marks,
         difficulty: q.difficulty,
-        questionDiagramUrl: q.questionDiagram
-          ? urlMap.get(q.questionDiagram) || q.questionDiagram
-          : null,
+        questionDiagramUrl: joinSignedDiagramPaths(q.questionDiagram, urlMap),
         hasSolution: q.hasSolution,
         solution: q.solution,
-        solutionDiagramUrl: q.solutionDiagram
-          ? urlMap.get(q.solutionDiagram) || q.solutionDiagram
-          : null,
+        solutionDiagramUrl: joinSignedDiagramPaths(q.solutionDiagram, urlMap),
         chapterName: q.chapterName,
         sectionName: q.sectionName,
         subjectName: q.subjectName,

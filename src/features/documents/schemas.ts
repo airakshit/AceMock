@@ -1,4 +1,8 @@
 import { z } from "zod";
+
+const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB
+const MAX_PDFS = 4;
+const MAX_IMAGES = 20;
 import {
   ALLOWED_FILE_TYPE_MESSAGE,
   EMPTY_FILE_MESSAGE,

@@ -2,26 +2,49 @@
 // Accessed by: services and repositories
 
 import {
+  QuestionFailureReason,
+} from "@/db/schemas/questions/questions";
+import {
   QuestionDifficulty,
-  QuestionOption,
+  QuestionOptionData,
   QuestionReportType,
 } from "../types";
 
 
 export interface CreateQuestionItemCommand {
   id: string;
-  question: string;
-  options: QuestionOption[];
-  correctOption: string;
+  /** Null when the page carries no question text for this row — never a placeholder. */
+  question: string | null;
+  options: QuestionOptionData[];
+  /** Null when no printed key / cross-checked answer exists — never defaulted. */
+  correctOption: string | null;
   marks: number;
-  difficulty: QuestionDifficulty;
+  /** Omitted = whatever the questions table default is ("medium"). */
+  difficulty?: QuestionDifficulty;
   chapterId?: string | null;
   fileId?: string | null;
   passageId?: string | null;
   hint?: string | null;
   solution?: string | null;
-  questionDiagram?: string | null; // Diagrams will either be a url or <svg> text
+  /**
+   * Comma-separated storage paths of the cropped question-stem diagrams
+   * (TEXT column — never an array). Null when the question has no diagram.
+   */
+  questionDiagram?: string | null;
+  /** Comma-separated storage paths of the cropped solution diagrams; null when none. */
   solutionDiagram?: string | null;
+  /**
+   * Machine-readable failure codes evaluated for this row (array of
+   * `failure_reason_enum` values), persisted into the `not_ready_reason`
+   * array column. Empty when nothing failed. This array is the source of
+   * truth: the repository de-duplicates it and derives `isReady` from it.
+   */
+  failureReasons?: QuestionFailureReason[];
+  /**
+   * Optional cross-check only. The repository derives `is_ready` as
+   * `failureReasons.length === 0`; a value that disagrees throws.
+   */
+  isReady?: boolean;
 }
 
 

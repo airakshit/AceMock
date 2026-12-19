@@ -3,7 +3,7 @@
 
 // Accessed by: services and repositories
 
-import { QuestionDifficulty, QuestionOption, QuestionOptionKey, QuestionReportType } from "../types";
+import { QuestionDifficulty, QuestionOptionData, QuestionOptionKey, QuestionReportType } from "../types";
 
 /**
  * Base read model projection representing a row in the `questions` table.
@@ -13,11 +13,14 @@ export interface QuestionProjection {
   chapterId: string | null;
   passageId: string | null;
   fileId: string | null;
-  question: string;
-  options: QuestionOption[] | unknown;
-  correctOption: string;
+  /** Null when the page carried no question text — never a placeholder. */
+  question: string | null;
+  options: QuestionOptionData[] | unknown;
+  /** Null when no printed key / cross-checked answer exists. */
+  correctOption: string | null;
   marks: number;
   difficulty: QuestionDifficulty;
+  /** Comma-separated storage paths (TEXT column). */
   questionDiagram: string | null;
   hint: string | null;
   solution: string | null;
@@ -32,9 +35,11 @@ export interface QuestionProjection {
  */
 export interface QuestionDetailsProjection {
   id: string;
-  question: string;
-  options: QuestionOption[] | unknown;
-  correctOption: string;
+  /** Null when the page carried no question text — never a placeholder. */
+  question: string | null;
+  options: QuestionOptionData[] | unknown;
+  /** Null when no printed key / cross-checked answer exists. */
+  correctOption: string | null;
   marks: number;
   difficulty: QuestionDifficulty;
   questionDiagram: string | null;
@@ -116,11 +121,12 @@ export interface BookmarkedQuestionProjection {
   /** When the question was bookmarked — the keyset sort key. */
   bookmarkedAt: Date;
   id: string;
-  question: string;
-  options: QuestionOption[] | unknown;
+  /** Null when the page carried no question text — never a placeholder. */
+  question: string | null;
+  options: QuestionOptionData[] | unknown;
   marks: number;
   difficulty: QuestionDifficulty;
-  /** Signed URL after the service signs storage paths. */
+  /** Comma-separated signed URLs after the service signs storage paths. */
   questionDiagram: string | null;
   /** Whether a written solution exists (drives the solution badge). */
   hasSolution: boolean;
@@ -128,8 +134,8 @@ export interface BookmarkedQuestionProjection {
   sectionName: string | null;
   subjectName: string | null;
   subjectSlug: string | null;
-  /** Present only when solutions were loaded with this page. */
-  correctOption?: QuestionOptionKey;
+  /** Present only when solutions were loaded with this page; null when the question has no answer key. */
+  correctOption?: QuestionOptionKey | null;
   /** Present only when solutions were loaded with this page. */
   solution?: string | null;
   /** Signed URL; present only when solutions were loaded with this page. */
@@ -146,10 +152,12 @@ export interface BookmarkedQuestionRow {
   bookmarkId: string;
   bookmarkedAt: Date;
   id: string;
-  question: string;
-  options: QuestionOption[] | unknown;
+  /** Null when the page carried no question text — never a placeholder. */
+  question: string | null;
+  options: QuestionOptionData[] | unknown;
   marks: number;
   difficulty: QuestionDifficulty;
+  /** Comma-separated storage paths (TEXT column). */
   questionDiagram: string | null;
   /** Whether a written solution exists — always real, never a NULL fill. */
   hasSolution: boolean;
@@ -203,16 +211,19 @@ export interface ReportedQuestionRow {
   reportCount: number;
   /** Distinct reporters across the matching reports. */
   reporterCount: number;
-  question: string;
-  options: QuestionOption[] | unknown;
-  correctOption: string;
+  /** Null when the page carried no question text — never a placeholder. */
+  question: string | null;
+  options: QuestionOptionData[] | unknown;
+  /** Null when the question has no printed key / cross-checked answer. */
+  correctOption: string | null;
   marks: number;
   difficulty: QuestionDifficulty;
+  /** Comma-separated storage paths (TEXT column). */
   questionDiagram: string | null;
   /** Whether a written solution exists (drives the solution badge). */
   hasSolution: boolean;
   solution: string | null;
-  /** Raw storage path — signed by the service before it leaves the server. */
+  /** Raw comma-separated storage paths — signed by the service. */
   solutionDiagram: string | null;
   chapterName: string | null;
   sectionName: string | null;
@@ -230,12 +241,14 @@ export interface ReportedQuestionProjection {
   reports: ReportedQuestionTypeProjection[];
   reportCount: number;
   reporterCount: number;
-  question: string;
-  options: QuestionOption[] | unknown;
-  correctOption: QuestionOptionKey;
+  /** Null when the page carried no question text — never a placeholder. */
+  question: string | null;
+  options: QuestionOptionData[] | unknown;
+  /** Null when the question has no printed key / cross-checked answer. */
+  correctOption: QuestionOptionKey | null;
   marks: number;
   difficulty: QuestionDifficulty;
-  /** Signed URL after the service signs storage paths. */
+  /** Comma-separated signed URLs after the service signs storage paths. */
   questionDiagramUrl: string | null;
   hasSolution: boolean;
   solution: string | null;

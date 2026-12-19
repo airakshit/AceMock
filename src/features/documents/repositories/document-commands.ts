@@ -1,5 +1,6 @@
-import { documents, documentFiles, filePages } from "@/db/schemas";
-import { and, eq, inArray } from "drizzle-orm";
+import { documents, documentFiles, filePages, extractionSteps, type ExtractionStepRow } from "@/db/schemas";
+import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { generateUUIDv7 } from "@/features/shared/utils";
 import {
   CreateDocumentCommand,
   CreateDocumentFileCommand,
@@ -12,9 +13,11 @@ import {
   UpdateFilePageCommand,
   DeleteFilePageCommand,
   UpdateFilesUploadStatusCommand,
+  ReconcileVerifiedFilesCommand,
+  UpsertExtractionStepCommand,
 } from "../dto/commands";
 import { DbExecutor } from "../../shared/types";
-import { FilePageOCRStatus } from "../types";
+import { FilePageOCRStatus, FileProcessingStatus } from "../types";
 import {
   DocumentDTO,
   DocumentFileDTO,
@@ -130,6 +133,7 @@ export class DocumentCommands {
           id: page.id,
           fileId: page.fileId,
           pageNo: page.pageNo,
+          ...(page.fnVersion !== undefined && { fnVersion: page.fnVersion }),
         })),
       )
       .returning(filePageProjectionReturning);
@@ -224,6 +228,52 @@ export class DocumentCommands {
       .returning(documentFileDTOReturning);
   }
 
+  /**
+   * Storage-verification reconciliation: flip verified uploads to
+   * `completed` in one shot; `failedFileIds` are files that FAILED
+   * verification and must not be committed.
+   */
+  async reconcileVerifiedFiles(
+    db: DbExecutor,
+    data: ReconcileVerifiedFilesCommand,
+  ): Promise<DocumentFileDTO[]> {
+    if (data.verifiedFileIds.length === 0 && data.failedFileIds.length === 0) {
+      return [];
+    }
+
+    const verified =
+      data.verifiedFileIds.length > 0
+        ? await db
+          .update(documentFiles)
+          .set({ uploadStatus: "uploaded" })
+          .where(
+            and(
+              eq(documentFiles.documentId, data.documentId),
+              inArray(documentFiles.id, data.verifiedFileIds),
+              eq(documentFiles.uploadStatus, "uploaded"),
+            ),
+          )
+          .returning(documentFileDTOReturning)
+        : [];
+
+    const failed =
+      data.failedFileIds.length > 0
+        ? await db
+          .update(documentFiles)
+          .set({ uploadStatus: "failed" })
+          .where(
+            and(
+              eq(documentFiles.documentId, data.documentId),
+              inArray(documentFiles.id, data.failedFileIds),
+              eq(documentFiles.uploadStatus, "uploaded"),
+            ),
+          )
+          .returning(documentFileDTOReturning)
+        : [];
+
+    return [...verified, ...failed];
+  }
+
   async updateFileProcessingStatus(
     db: DbExecutor,
     data: UpdateDocumentFileProcessingStatusCommand,
@@ -235,6 +285,25 @@ export class DocumentCommands {
       })
       .where(eq(documentFiles.documentId, data.documentId))
       .returning(documentFileProcessingRowReturning);
+  }
+
+  /**
+   * Per-file processing status. The document-wide variant above flips every
+   * file at once; this one lets the orchestrator mark a single unsupported or
+   * failed file without touching the files that are still running.
+   */
+  async updateFileProcessingStatusByFileId(
+    db: DbExecutor,
+    fileId: string,
+    status: FileProcessingStatus,
+  ): Promise<DocumentFileProcessingRow | null> {
+    const [file] = await db
+      .update(documentFiles)
+      .set({ processingStatus: status })
+      .where(eq(documentFiles.id, fileId))
+      .returning(documentFileProcessingRowReturning);
+
+    return file || null;
   }
 
   async updateFilePage(
@@ -356,6 +425,76 @@ export class DocumentCommands {
       .returning(filePageProjectionReturning);
 
     return page || null;
+  }
+
+  /**
+   * Batch delete of page rows that no longer correspond to the source file
+   * (duplicates or pages beyond a shrunken page count). Cascades to any
+   * page-scoped `extraction_steps`, so stale OCR caches disappear with them.
+   */
+  async deleteFilePagesByIds(
+    db: DbExecutor,
+    pageIds: string[],
+  ): Promise<string[]> {
+    if (pageIds.length === 0) return [];
+
+    const deleted = await db
+      .delete(filePages)
+      .where(inArray(filePages.id, pageIds))
+      .returning({ id: filePages.id });
+
+    return deleted.map((row) => row.id);
+  }
+
+  async upsertExtractionStep(
+    db: DbExecutor,
+    data: UpsertExtractionStepCommand,
+  ): Promise<ExtractionStepRow> {
+    const id = generateUUIDv7();
+    const updateSet = {
+      ...(data.stepInput !== undefined && { stepInput: data.stepInput }),
+      ...(data.stepOutput !== undefined && { stepOutput: data.stepOutput }),
+      ...(data.stepMeta !== undefined && { stepMeta: data.stepMeta }),
+      ...(data.fnVersion !== undefined && { fnVersion: data.fnVersion }),
+      updatedAt: new Date(),
+    };
+
+    const [row] = await db
+      .insert(extractionSteps)
+      .values({
+        id,
+        documentId: data.documentId,
+        fileId: data.fileId ?? null,
+        pageId: data.pageId ?? null,
+        stepName: data.stepName,
+        fnVersion: data.fnVersion ?? 3,
+        stepInput: data.stepInput ?? null,
+        stepOutput: data.stepOutput ?? null,
+        stepMeta: data.stepMeta ?? null,
+      })
+      .onConflictDoUpdate(
+        data.pageId
+          ? {
+            target: [
+              extractionSteps.documentId,
+              extractionSteps.fileId,
+              extractionSteps.pageId,
+              extractionSteps.stepName,
+            ],
+            targetWhere: isNotNull(extractionSteps.pageId),
+            set: updateSet,
+          }
+          : {
+            target: [
+              extractionSteps.documentId,
+              extractionSteps.stepName,
+            ],
+            targetWhere: isNull(extractionSteps.pageId),
+            set: updateSet,
+          },
+      )
+      .returning();
+    return row;
   }
 }
 

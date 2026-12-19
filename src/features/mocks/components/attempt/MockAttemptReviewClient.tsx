@@ -378,16 +378,17 @@ export function MockAttemptReviewClient({
                   "General") as QuestionCardType["subject"],
                 difficulty:
                   currentQuestion.difficulty as QuestionCardType["difficulty"],
-                questionText: currentQuestion.question,
+                questionText: currentQuestion.question ?? "",
                 options: currentQuestion.options.map((opt) => ({
                   key: opt.key.toUpperCase() as QuestionCardType["options"][number]["key"],
-                  content: opt.text,
+                  content: opt.text ?? "",
                   isCorrect:
                     opt.key.toUpperCase() ===
-                    currentQuestion.correctOption.toUpperCase(),
+                    currentQuestion.correctOption?.toUpperCase(),
                 })),
                 correctOption:
-                  currentQuestion.correctOption as QuestionCardType["correctOption"],
+                  (currentQuestion.correctOption ??
+                    undefined) as QuestionCardType["correctOption"],
                 explanation: currentQuestion.solution ?? undefined,
                 marks: currentQuestion.marks,
                 negativeMarks: currentQuestion.negativeMarks,

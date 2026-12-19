@@ -7,6 +7,7 @@ import {
   FilePageOCRStatus,
   FileUploadStatus,
 } from "../types";
+import type { V3StepName } from "@/inngest/functions/v3";
 
 // ===========================================================================
 // Upload sessions
@@ -110,6 +111,8 @@ export interface CreateFilePageCommand {
   id: string;
   fileId: string;
   pageNo: number;
+  /** Pipeline version that created the row. Defaults to the DB default. */
+  fnVersion?: number;
 }
 
 export interface UpdateFilePageCommand {
@@ -161,4 +164,19 @@ export interface DeleteDocumentFileCommand {
 export interface DeleteFilePageCommand {
   pageId: string;
   fileId: string;
+}
+
+// ===========================================================================
+// Extraction Steps
+// ===========================================================================
+
+export interface UpsertExtractionStepCommand {
+  documentId: string;
+  fileId?: string | null;
+  pageId?: string | null;
+  stepName: V3StepName;
+  fnVersion?: number;
+  stepInput?: Record<string, unknown> | null;
+  stepOutput?: Record<string, unknown> | null;
+  stepMeta?: Record<string, unknown> | null;
 }

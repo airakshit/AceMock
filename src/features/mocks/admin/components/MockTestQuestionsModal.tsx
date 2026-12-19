@@ -193,7 +193,7 @@ export function MockTestQuestionsModal({
                   {/* Options */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
                     {q.options.map((opt) => {
-                      const isCorrect = opt.key.toUpperCase() === q.correctOption.toUpperCase();
+                      const isCorrect = opt.key.toUpperCase() === (q.correctOption?.toUpperCase() ?? "");
 
                       return (
                         <div

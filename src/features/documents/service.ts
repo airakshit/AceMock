@@ -59,7 +59,7 @@ import {
   UPLOAD_TUS_RESOURCE_LIFETIME_MS,
   UPLOAD_INITIAL_TOKEN_TTL_SECONDS,
 } from "./uploads/upload-session-constants";
-import { PROCESS_DOCUMENT_EVENT as PROCESS_DOCUMENT_EVENT_V2 } from "@/inngest/functions/v2/process-document";
+import { EXTRACT_DOCUMENT_EVENT } from "@/inngest/functions/v3/extract-document/events";
 import { decodeSearchCursor, encodeSearchCursor } from "../shared/pagination";
 import { isExpectedUploadRef } from "@/lib/supabase/upload-ref";
 import { generateRandomString } from "better-auth/crypto";
@@ -1341,7 +1341,7 @@ class DocumentsService {
     }
 
     await inngest.send({
-      name: PROCESS_DOCUMENT_EVENT_V2,
+      name: EXTRACT_DOCUMENT_EVENT,
       data: {
         userId,
         documentId: validated.documentId,

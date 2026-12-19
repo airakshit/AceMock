@@ -92,11 +92,11 @@ export function BookmarkedQuestionItem({
     id: item.id,
     subject: (item.subjectSlug || "general").toLowerCase(),
     difficulty: item.difficulty,
-    questionText: item.question,
+    questionText: item.question ?? "",
     options: formattedOptions,
     // Answer data only reaches the card while the solution is revealed —
     // hidden solutions stay in memory but render exam-style.
-    correctOption: solution && isVisible ? solution.correctOption : undefined,
+    correctOption: solution && isVisible ? (solution.correctOption ?? undefined) : undefined,
     explanation:
       solution && isVisible ? (solution.solution ?? undefined) : undefined,
     marks: item.marks,

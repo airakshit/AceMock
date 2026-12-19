@@ -1,4 +1,6 @@
 {
+  "id": "1dc11181-4669-4453-99b0-dacab9df755e",
+  "prevId": "e17564d5-fd01-44ef-a7f9-664e2fe64740",
   "id": "8a5ba992-9783-4aff-a9c2-601c3b4f7d24",
   "prevId": "e9e8ec65-6d55-4196-b5a5-e3392f9fdd70",
   "version": "7",
@@ -50,6 +52,8 @@
           "primaryKey": false,
           "notNull": true
         },
+        "content_probe": {
+          "name": "content_probe",
         "storage_key": {
           "name": "storage_key",
           "type": "text",
@@ -116,6 +120,7 @@
           "default": "now()"
         }
       },
+      "indexes": {},
       "indexes": {
         "idx_document_files_session_id": {
           "name": "idx_document_files_session_id",
@@ -803,6 +808,34 @@
           "notNull": true,
           "default": "'medium'"
         },
+        "question_diagrams": {
+          "name": "question_diagrams",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "solution_diagram": {
+          "name": "solution_diagram",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "figure_resolved": {
+          "name": "figure_resolved",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
+        "is_ready": {
+          "name": "is_ready",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "not_ready_reason": {
+          "name": "not_ready_reason",
         "question_diagram": {
           "name": "question_diagram",
           "type": "text",

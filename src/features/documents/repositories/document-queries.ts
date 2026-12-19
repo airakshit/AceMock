@@ -2,6 +2,8 @@ import {
   documentFiles,
   documents,
   filePages,
+  extractionSteps,
+  type ExtractionStepRow,
   questions,
   uploadSessions,
 } from "@/db/schemas";
@@ -30,6 +32,17 @@ import {
   DocumentWithQuestionCountProjection,
   documentDTOReturning,
   documentFileDTOReturning,
+  filePageProjectionReturning,
+  FilePageProjection,
+  uploadSessionDTOReturning,
+  SingleDocumentFileAndSessionProjection,
+} from "../dto/projections";
+import { validateDocumentSearchRows } from "../validators";
+import {
+  DocumentFilterProcessingStatus,
+  DocumentProcessingStatus,
+} from "../types";
+import type { V3StepName } from "@/inngest/functions/v3";
   uploadSessionDTOReturning,
   SingleDocumentFileAndSessionProjection,
 } from "../dto/projections";
@@ -816,6 +829,71 @@ export class DocumentQueries {
     }));
 
     return { documents: validateDocumentSearchRows(normalized) };
+  }
+
+  /**
+   * Batch read of the page rows for several files. Used by the extraction
+   * orchestrator to reconcile the existing `file_pages` rows with the page
+   * count of each uploaded file before fanning out preprocessing.
+   */
+  async findFilePagesByFileIds(
+    db: DbExecutor,
+    fileIds: string[],
+  ): Promise<FilePageProjection[]> {
+    if (fileIds.length === 0) return [];
+
+    return db
+      .select(filePageProjectionReturning)
+      .from(filePages)
+      .where(inArray(filePages.fileId, fileIds));
+  }
+
+  async getPageExtractionSteps(
+    db: DbExecutor,
+    pageId: string,
+  ): Promise<ExtractionStepRow[]> {
+    return await db
+      .select()
+      .from(extractionSteps)
+      .where(eq(extractionSteps.pageId, pageId));
+  }
+
+  async getDocumentExtractionSteps(
+    db: DbExecutor,
+    documentId: string,
+  ): Promise<ExtractionStepRow[]> {
+    return await db
+      .select()
+      .from(extractionSteps)
+      .where(eq(extractionSteps.documentId, documentId));
+  }
+
+  async getExtractionStep(
+    db: DbExecutor,
+    params: {
+      documentId: string;
+      fileId?: string | null;
+      pageId?: string | null;
+      stepName: V3StepName;
+    },
+  ): Promise<ExtractionStepRow | null> {
+    const [row] = await db
+      .select()
+      .from(extractionSteps)
+      .where(
+        and(
+          eq(extractionSteps.documentId, params.documentId),
+          params.fileId
+            ? eq(extractionSteps.fileId, params.fileId)
+            : isNull(extractionSteps.fileId),
+          params.pageId
+            ? eq(extractionSteps.pageId, params.pageId)
+            : isNull(extractionSteps.pageId),
+          eq(extractionSteps.stepName, params.stepName),
+        ),
+      )
+      .limit(1);
+    return row ?? null;
   }
 }
 

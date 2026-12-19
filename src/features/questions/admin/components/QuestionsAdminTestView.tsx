@@ -662,7 +662,7 @@ export function QuestionsAdminTestView() {
               id: q.id,
               subject: (q.subjectSlug || "general").toLowerCase(),
               difficulty: q.difficulty,
-              questionText: q.question,
+              questionText: q.question ?? "",
               options: formattedOptions,
               correctOption: (q.correctOption || "A") as OptionKey,
               explanation: q.solution || undefined,

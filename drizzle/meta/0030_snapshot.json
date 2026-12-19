@@ -1,4 +1,6 @@
 {
+  "id": "06aa1995-4652-48b7-b512-c6462e932e4e",
+  "prevId": "1dc11181-4669-4453-99b0-dacab9df755e",
   "id": "6b8fbc52-ad21-43c9-9b08-224457cde12f",
   "prevId": "8a5ba992-9783-4aff-a9c2-601c3b4f7d24",
   "version": "7",
@@ -44,12 +46,16 @@
           "primaryKey": false,
           "notNull": true
         },
+        "storage_path": {
+          "name": "storage_path",
         "storage_key": {
           "name": "storage_key",
           "type": "text",
           "primaryKey": false,
           "notNull": true
         },
+        "content_probe": {
+          "name": "content_probe",
         "content_sha256": {
           "name": "content_sha256",
           "type": "text",
@@ -110,6 +116,7 @@
           "default": "now()"
         }
       },
+      "indexes": {},
       "indexes": {
         "idx_document_files_session_id": {
           "name": "idx_document_files_session_id",
@@ -797,6 +804,41 @@
           "notNull": true,
           "default": "'medium'"
         },
+        "question_diagrams": {
+          "name": "question_diagrams",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "solution_diagram": {
+          "name": "solution_diagram",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "figure_resolved": {
+          "name": "figure_resolved",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
+        "failure_reason": {
+          "name": "failure_reason",
+          "type": "failure_reason_enum[]",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "is_ready": {
+          "name": "is_ready",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "not_ready_reason": {
+          "name": "not_ready_reason",
         "question_diagram": {
           "name": "question_diagram",
           "type": "text",
@@ -2195,6 +2237,18 @@
         "completed",
         "abandoned",
         "cancelled"
+      ]
+    },
+    "public.failure_reason_enum": {
+      "name": "failure_reason_enum",
+      "schema": "public",
+      "values": [
+        "missing question",
+        "missing option",
+        "missing solution",
+        "missing answer key",
+        "figure_not_found",
+        "figure_unresolved"
       ]
     },
     "public.question_difficulty_enum": {

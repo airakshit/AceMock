@@ -419,7 +419,8 @@ export const extractQuestions = inngest.createFunction(
 
             fileId: q.fileId,
             question: q.question,
-            options: q.options,
+            // v1 never cropped per-option diagrams — the column stays null.
+            options: q.options.map((opt) => ({ ...opt, diagram: null })),
             correctOption: q.correctOption,
             marks: q.marks,
             difficulty: q.difficulty,
@@ -440,7 +441,8 @@ export const extractQuestions = inngest.createFunction(
             question: q.question,
             options: q.options as Array<{
               key: string;
-              text: string;
+              text: string | null;
+              diagram: string | null;
             }>,
             subject: resolvedQuestions[idx]?.subject || null,
             passageContent: resolvedQuestions[idx]?.passageContent || null,

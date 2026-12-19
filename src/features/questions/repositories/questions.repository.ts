@@ -7,6 +7,7 @@ import {
   sections,
   subjects,
 } from "@/db/schemas";
+import { QuestionFailureReason } from "@/db/schemas/questions/questions";
 import { asc, count, desc, eq, inArray } from "drizzle-orm";
 import { DbExecutor } from "../../shared/types";
 import { generateUUIDv7 } from "../../shared/utils";
@@ -20,6 +21,33 @@ import {
 
 // Backward-compatible alias for existing consumers (e.g. inngest)
 export type CreateQuestionItem = CreateQuestionItemCommand;
+
+/**
+ * Derives the two readiness columns together, so `is_ready` is true exactly
+ * when `not_ready_reason` is empty. The reason array is the single source of
+ * truth: it is de-duplicated here, and `isReady` is always computed from it.
+ *
+ * A caller that passes `isReady` but disagrees with its own reason array is a
+ * bug, so this throws instead of writing two columns that contradict each
+ * other. No caller can store a ready row with reasons, or an unready row with
+ * no reasons.
+ */
+export function deriveReadinessColumns(
+  questionId: string,
+  failureReasons: QuestionFailureReason[] | undefined,
+  isReady: boolean | undefined,
+): { notReadyReason: QuestionFailureReason[]; isReady: boolean } {
+  const notReadyReason = Array.from(new Set(failureReasons ?? []));
+  const derivedIsReady = notReadyReason.length === 0;
+
+  if (isReady !== undefined && isReady !== derivedIsReady) {
+    throw new Error(
+      `Question ${questionId}: isReady=${isReady} contradicts ${notReadyReason.length} failure reason(s) [${notReadyReason.join(", ")}]. Readiness is derived from failureReasons.`,
+    );
+  }
+
+  return { notReadyReason, isReady: derivedIsReady };
+}
 
 export class QuestionsRepository {
   async findChapterBySlug(db: DbExecutor, slug: string) {
@@ -42,7 +70,7 @@ export class QuestionsRepository {
     Array<{
       id: string;
       marks: number;
-      question: string;
+      question: string | null;
       difficulty: "easy" | "medium" | "hard";
       documentId: string;
       documentTitle: string;
@@ -68,6 +96,7 @@ export class QuestionsRepository {
     return records.map((r) => ({
       id: r.id,
       marks: r.marks,
+      // Null when the page carried no question text — never a placeholder.
       question: r.question,
       difficulty: r.difficulty,
       documentId: r.documentId,
@@ -79,6 +108,12 @@ export class QuestionsRepository {
     db: DbExecutor,
     data: CreateQuestionItemCommand,
   ): Promise<typeof questions.$inferSelect> {
+    const readiness = deriveReadinessColumns(
+      data.id,
+      data.failureReasons,
+      data.isReady,
+    );
+
     const [question] = await db
       .insert(questions)
       .values({
@@ -91,10 +126,11 @@ export class QuestionsRepository {
         difficulty: data.difficulty,
         passageId: data.passageId ?? null,
         fileId: data.fileId ?? null,
-        questionDiagram: data.questionDiagram ?? null,
+        questionDiagrams: data.questionDiagram ?? null,
         hint: data.hint ?? null,
         solution: data.solution ?? null,
         solutionDiagram: data.solutionDiagram ?? null,
+        ...readiness,
       })
       .returning();
 
@@ -110,6 +146,7 @@ export class QuestionsRepository {
     }
 
     const valuesToInsert = items.map((item) => ({
+      ...deriveReadinessColumns(item.id, item.failureReasons, item.isReady),
       id: item.id,
       chapterId: item.chapterId,
       question: item.question,
@@ -119,7 +156,7 @@ export class QuestionsRepository {
       difficulty: item.difficulty,
       passageId: item.passageId ?? null,
       fileId: item.fileId ?? null,
-      questionDiagram: item.questionDiagram ?? null,
+      questionDiagrams: item.questionDiagram ?? null,
       hint: item.hint ?? null,
       solution: item.solution ?? null,
       solutionDiagram: item.solutionDiagram ?? null,
@@ -217,7 +254,7 @@ export class QuestionsRepository {
         correctOption: questions.correctOption,
         marks: questions.marks,
         difficulty: questions.difficulty,
-        questionDiagram: questions.questionDiagram,
+        questionDiagram: questions.questionDiagrams,
         hint: questions.hint,
         solution: questions.solution,
         solutionDiagram: questions.solutionDiagram,

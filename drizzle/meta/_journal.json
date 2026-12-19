@@ -201,6 +201,8 @@
     {
       "idx": 28,
       "version": "7",
+      "when": 1794290558065,
+      "tag": "0028_questions_readiness_and_figure_resolution",
       "when": 1797268186288,
       "tag": "0028_low_stephen_strange",
       "breakpoints": true
@@ -208,6 +210,8 @@
     {
       "idx": 29,
       "version": "7",
+      "when": 1794292558094,
+      "tag": "0029_redundant_warstar",
       "when": 1797680587417,
       "tag": "0029_volatile_namor",
       "breakpoints": true
@@ -215,6 +219,57 @@
     {
       "idx": 30,
       "version": "7",
+      "when": 1794302504270,
+      "tag": "0030_living_bullseye",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1794330952598,
+      "tag": "0031_pink_archangel",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1794645787786,
+      "tag": "0032_tan_ulik",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1794651460629,
+      "tag": "0033_eager_snowbird",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1794749994873,
+      "tag": "0034_premium_cannonball",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1795881348949,
+      "tag": "0035_bent_the_phantom",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1795935380788,
+      "tag": "0036_incomplete_text_reason",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1796922085377,
+      "tag": "0037_clumsy_champions",
       "when": 1797687977767,
       "tag": "0030_big_dust",
       "breakpoints": true

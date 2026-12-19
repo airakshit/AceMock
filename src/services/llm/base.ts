@@ -4,6 +4,19 @@ export interface StructuredJsonOptions {
   strict: boolean;
 }
 
+/** Reasoning depth for providers that support it (e.g. Gemini's
+ *  OpenAI-compatible `reasoning_effort`). Values follow the OpenAI/Gemini
+ *  contract: "none" disables thinking, "low"/"medium"/"high" scale it.
+ */
+export type ReasoningEffort = "none" | "low" | "medium" | "high";
+
+/** Per-call request options beyond prompt/model/images/schema. */
+export interface CallRequestOptions {
+  /** Sets `reasoning_effort` on the request body (Gemini OpenAI-compat).
+   *  Must NOT be combined with thinking_level/thinking_budget params. */
+  reasoningEffort?: ReasoningEffort;
+}
+
 export interface ProviderConfig<TModel extends string = string> {
   /** Human-readable name, only used in error messages */
   providerName: string;
@@ -51,6 +64,7 @@ export abstract class BaseLLMProvider<TModel extends string = string> {
     model?: TModel,
     imageUrls?: string[],
     outputJson?: StructuredJsonOptions,
+    requestOptions?: CallRequestOptions,
   ): Promise<string | null> {
     const resolvedModel = this.validateModel(model ?? this.model);
     const body = this.buildRequestBody(
@@ -58,6 +72,7 @@ export abstract class BaseLLMProvider<TModel extends string = string> {
       resolvedModel,
       imageUrls,
       outputJson,
+      requestOptions,
     );
 
     const controller = new AbortController();
@@ -109,6 +124,7 @@ export abstract class BaseLLMProvider<TModel extends string = string> {
     model: TModel,
     imageUrls?: string[],
     outputJson?: StructuredJsonOptions,
+    requestOptions?: CallRequestOptions,
   ): Record<string, unknown> {
     const body: Record<string, unknown> = {
       model,
@@ -116,6 +132,12 @@ export abstract class BaseLLMProvider<TModel extends string = string> {
         { role: "user", content: this.buildContent(prompt, imageUrls) },
       ],
     };
+
+    if (requestOptions?.reasoningEffort) {
+      // Gemini OpenAI-compat: controls thinking depth. Cannot be combined
+      // with thinking_level/thinking_budget (none of which we ever send).
+      body.reasoning_effort = requestOptions.reasoningEffort;
+    }
 
     if (outputJson) {
       body.response_format = {
