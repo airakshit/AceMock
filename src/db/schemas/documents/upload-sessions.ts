@@ -6,6 +6,8 @@ import {
   timestamp,
   text,
   jsonb,
+  integer,
+  index,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { documents } from "./documents";
@@ -41,6 +43,15 @@ export const uploadSessions = pgTable(
 
     status: uploadSessionStatusEnum("status").notNull().default("active"),
 
+    /**
+     * Single-writer lease: only the tab/device holding this owner + epoch may
+     * advance the session. `lease_epoch` is monotonic; a newer acquisition
+     * bumps it and invalidates any stale holder.
+     */
+    leaseOwner: uuid("lease_owner"),
+    leaseEpoch: integer("lease_epoch").notNull().default(0),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+
     /** Last heartbeat accepted from the uploading client. */
     lastHeartbeatAt: timestamp("last_heartbeat_at", {
       withTimezone: true,
@@ -67,6 +78,11 @@ export const uploadSessions = pgTable(
     // Business rule: at most one active session per document.
     uniqueIndex("uq_active_upload_session_per_document")
       .on(table.documentId)
+      .where(sql`${table.status} = 'active'`),
+
+    // Sweep queue: active sessions past their recovery deadline.
+    index("idx_upload_sessions_recovery_expires_at_active")
+      .on(table.recoveryExpiresAt)
       .where(sql`${table.status} = 'active'`),
   ],
 );

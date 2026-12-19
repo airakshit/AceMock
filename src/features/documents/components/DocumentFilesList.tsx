@@ -26,10 +26,7 @@ import type {
   DocumentCardMode,
   LiveFileBadgeEntry,
 } from "./document-card-view";
-import {
-  clientFacingFileStatus,
-  LIVE_FILE_BADGE as LIVE_BADGES,
-} from "./document-card-view";
+import { LIVE_FILE_BADGE as LIVE_BADGES } from "./document-card-view";
 import type { ResumableFileView, ResumeTarget } from "../uploads/document-uploader-provider";
 
 // ---------------------------------------------------------------------------
@@ -181,7 +178,7 @@ export function DocumentFilesList({
 
       {/* Re-select rows — resume can restore bytes only from persisted FS
           handles; anything else needs the exact original file again, and
-          the content probe verifies it before the upload continues. */}
+          the whole-file SHA-256 verifies it before the upload continues. */}
       {reselectViews.length > 0 && live && (
         <div className="space-y-2 rounded-lg border border-warning/40 bg-warning/5 p-3">
           <p className="text-[11px] font-medium text-warning">
@@ -319,7 +316,7 @@ function FileRow({
       : liveState?.isComplete
         ? LIVE_BADGES.success
         : undefined;
-  const serverStatus = clientFacingFileStatus(file.uploadStatus);
+  const serverStatus = file.uploadStatus;
   const badge: LiveFileBadgeEntry = liveBadge ?? {
     label: serverStatus,
     className: colors.status[serverStatus].badge,

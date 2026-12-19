@@ -1,4 +1,8 @@
-import { fileUploadStatusEnum, uploadSessionStatusEnum } from "@/db/schemas";
+import {
+  documentProcessingStatusEnum,
+  fileUploadStatusEnum,
+  uploadSessionStatusEnum,
+} from "@/db/schemas";
 import { z } from "zod";
 
 export const DocumentSearchCursorSchema = z.object({
@@ -11,9 +15,10 @@ export const DocumentFileSearchSchema = z.object({
   filename: z.string(),
   size: z.number(),
   mimeType: z.string(),
-  storagePath: z.string(),
+  storageKey: z.string(),
+  contentSha256: z.string().nullable(),
   uploadStatus: z.enum(fileUploadStatusEnum.enumValues),
-  contentProbe: z.string().nullable(),
+  failureCode: z.string().nullable(),
 });
 
 export const DocumentUploadSessionSearchSchema = z.object({
@@ -21,14 +26,16 @@ export const DocumentUploadSessionSearchSchema = z.object({
   status: z.enum(uploadSessionStatusEnum.enumValues),
   lastHeartbeatAt: z.date(),
   recoveryExpiresAt: z.date(),
-  progress: z.record(z.string(), z.union([z.number(), z.unknown()])).nullable(),
+  progress: z.record(z.string(), z.unknown()).nullable(),
+  /** Monotonic single-writer lease epoch. */
+  leaseEpoch: z.number(),
 });
 
 export const DocumentSearchSchema = z.object({
   documentId: z.string(),
   title: z.string(),
   description: z.string().nullable(),
-  processingStatus: z.string(),
+  processingStatus: z.enum(documentProcessingStatusEnum.enumValues),
   createdAt: z.date(),
   files: z.array(DocumentFileSearchSchema),
   session: DocumentUploadSessionSearchSchema.nullable(),

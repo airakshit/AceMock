@@ -8,10 +8,13 @@ interface UploadFilePayload {
   name: string;
   size: number;
   mimeType: string;
-  contentProbe: string;
+  /** Whole-file SHA-256 as 64 lowercase hex characters. */
+  sha256: string;
 }
 
 export interface CreateDocumentActionPayload {
+  /** Lease owner for the created upload session (per tab load). */
+  clientId: string;
   title: string;
   description?: string;
   files: UploadFilePayload[];
@@ -26,13 +29,6 @@ export interface DocumentSearchQueryPayload {
   };
 }
 
-export interface SaveUploadReferenceActionPayload {
-  sessionId: string;
-  documentFileId: string;
-  /** The TUS upload URL the client's TUS session created. */
-  uploadRef: string;
-}
-
 export interface UploadHeartbeatFileProgress {
   documentFileId: string;
   status: FileUploadStatus;
@@ -40,26 +36,10 @@ export interface UploadHeartbeatFileProgress {
   offsetBytes?: number;
 }
 
-export interface HeartbeatUploadSessionActionPayload {
-  sessionId: string;
-  files?: UploadHeartbeatFileProgress[];
-}
-
-export interface GetUploadSessionStatusActionPayload {
-  documentId: string;
-}
-
 export interface ResumeDocumentUploadActionPayload {
   documentId: string;
-}
-
-export interface CompleteDocumentFileUploadActionPayload {
-  sessionId: string;
-  documentFileId: string;
-}
-
-export interface CompleteUploadSessionActionPayload {
-  sessionId: string;
+  /** Lease owner for the resumed session (per tab load). */
+  clientId: string;
 }
 
 export interface ProcessDocumentActionPayload {

@@ -4,7 +4,7 @@ import { Files, Loader2, Plus, X } from "lucide-react";
 import { Controller, useForm } from "react-hook-form";
 import { toast } from "sonner";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -23,13 +23,19 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { layout } from "@/lib/design-system";
 import { cn } from "@/lib/utils";
-import { documentFormSchema, type DocumentFormData } from "../schemas";
+import {
+  documentFormSchema,
+  type DocumentFileItem,
+  type DocumentFormData,
+} from "../schemas";
 import { FileDropzone } from "./FileDropzone";
 import { CreateDocumentActionPayload } from "../dto/payloads";
 import { CreateDocumentActionResponse } from "../dto/results";
 import { ServerActionResult } from "@/features/shared/actions/types";
 import { useDocumentUploaderContext } from "../uploads/document-uploader-provider";
-import { computeContentProbe } from "../uploads/upload-probe";
+import { computeFileSha256 } from "../uploads/upload-probe";
+import type { FileProgressState } from "../uploads/upload.types";
+import { getClientId } from "../uploads/upload-identifiers";
 
 /** Window event that makes the documents list refetch (see YourDocuments). */
 const DOCUMENTS_REFRESH_EVENT = "documents:refresh";
@@ -44,6 +50,24 @@ interface DocumentFormProps {
   onSumbitAction: (
     data: CreateDocumentActionPayload,
   ) => Promise<ServerActionResult<CreateDocumentActionResponse>>;
+}
+
+function creatingFileState(
+  clientFileId: string,
+  file: File,
+  overrides: Partial<FileProgressState> = {},
+): FileProgressState {
+  return {
+    clientFileId,
+    status: "preparing",
+    percentage: 0,
+    bytesUploaded: 0,
+    bytesTotal: file.size,
+    error: null,
+    isPaused: false,
+    isComplete: false,
+    ...overrides,
+  };
 }
 
 /**
@@ -62,6 +86,17 @@ export function DocumentForm({
 }: DocumentFormProps) {
   const [showDescription, setShowDescription] = useState(false);
   const [isCreatingDoc, setIsCreatingDoc] = useState(false);
+  /** Whole-file SHA-256 per clientFileId, computed when a file is added. */
+  const [fileHashes, setFileHashes] = useState<Record<string, string>>({});
+  /** Per-file "Preparing" (hashing) state for the dropzone badges. */
+  const [preparingStates, setPreparingStates] = useState<
+    Record<string, FileProgressState>
+  >({});
+
+  /** Invalidates in-flight hash callbacks after a form reset. */
+  const hashEpochRef = useRef(0);
+  /** Synchronous re-entry guard for the submit handler. */
+  const submitLockRef = useRef(false);
 
   const { beginUploadSession, removeFile } = useDocumentUploaderContext();
 
@@ -80,49 +115,162 @@ export function DocumentForm({
   useEffect(() => {
     // Fresh form every time the popup opens.
     if (open) {
+      hashEpochRef.current += 1;
       form.reset({
         title: "",
         description: "",
         files: [],
       });
       setShowDescription(false);
+      setFileHashes({});
+      setPreparingStates({});
     }
   }, [open, form]);
 
+  /**
+   * Hashes one file in a Web Worker (in slices) and publishes progress to
+   * the dropzone so the row shows "Preparing" until the digest is ready.
+   */
+  const prepareFile = async (item: DocumentFileItem) => {
+    const epoch = hashEpochRef.current;
+    const { clientFileId, file } = item;
+
+    setPreparingStates((prev) => ({
+      ...prev,
+      [clientFileId]: creatingFileState(clientFileId, file),
+    }));
+
+    try {
+      const sha256 = await computeFileSha256(file, {
+        onProgress: (fraction) => {
+          if (epoch !== hashEpochRef.current) return;
+          const clamped = Math.max(0, Math.min(1, fraction));
+          setPreparingStates((prev) => {
+            const current = prev[clientFileId];
+            if (!current || current.status !== "preparing") return prev;
+            return {
+              ...prev,
+              [clientFileId]: {
+                ...current,
+                percentage: Math.round(clamped * 100),
+                bytesUploaded: Math.round(file.size * clamped),
+              },
+            };
+          });
+        },
+      });
+
+      if (epoch !== hashEpochRef.current) return;
+
+      setFileHashes((prev) => ({ ...prev, [clientFileId]: sha256 }));
+      setPreparingStates((prev) => {
+        if (!(clientFileId in prev)) return prev;
+        const next = { ...prev };
+        delete next[clientFileId];
+        return next;
+      });
+    } catch (error) {
+      if (epoch !== hashEpochRef.current) return;
+      console.error("[DocumentForm] File hashing failed:", error);
+      setPreparingStates((prev) => ({
+        ...prev,
+        [clientFileId]: creatingFileState(clientFileId, file, {
+          status: "error",
+          error: "Could not prepare this file. Try again.",
+        }),
+      }));
+    }
+  };
+
+  const handleFilesAdded = (addedItems: DocumentFileItem[]) => {
+    for (const item of addedItems) {
+      void prepareFile(item);
+    }
+  };
+
+  const handleRetryPrepare = (clientFileId: string) => {
+    const item = form
+      .getValues("files")
+      .find((candidate) => candidate.clientFileId === clientFileId);
+    if (item) {
+      void prepareFile(item);
+    }
+  };
+
+  const handleFileRemoved = (clientFileId: string) => {
+    setFileHashes((prev) => {
+      if (!(clientFileId in prev)) return prev;
+      const next = { ...prev };
+      delete next[clientFileId];
+      return next;
+    });
+    setPreparingStates((prev) => {
+      if (!(clientFileId in prev)) return prev;
+      const next = { ...prev };
+      delete next[clientFileId];
+      return next;
+    });
+    removeFile(clientFileId);
+  };
+
+  const hasPreparingFiles = filesValue.some(
+    (item) =>
+      !fileHashes[item.clientFileId] &&
+      preparingStates[item.clientFileId]?.status !== "error",
+  );
+  const hasPrepareErrors = filesValue.some(
+    (item) =>
+      !fileHashes[item.clientFileId] &&
+      preparingStates[item.clientFileId]?.status === "error",
+  );
+
   const onSubmit = async (data: DocumentFormData) => {
-    if (isCreatingDoc) return;
+    if (submitLockRef.current) return;
     if (data.files.length === 0) {
       toast.error("Please add at least one PDF or image file.");
       return;
     }
 
-    /**
-     * Content probes are computed from the selected files BEFORE the create
-     * action — the server stores them, and later re-selects are verified
-     * against the exact same fingerprint. This is the identity the session
-     * remembers; filenames/sizes are never trusted for identity.
-     */
+    // The submit button is disabled while files hash; this also guards
+    // keyboard submits and any state race.
+    const missingHashes = data.files.filter(
+      (item) => !fileHashes[item.clientFileId],
+    );
+    if (missingHashes.length > 0) {
+      const hasFailed = missingHashes.some(
+        (item) => preparingStates[item.clientFileId]?.status === "error",
+      );
+      toast.error(
+        hasFailed
+          ? "Remove or retry files that could not be prepared."
+          : "Files are still being prepared. Please wait a moment.",
+      );
+      return;
+    }
+
+    submitLockRef.current = true;
+    setIsCreatingDoc(true);
+
     const probes = new Map<string, string>();
     const fileHandles = new Map<string, FileSystemFileHandle | null>();
+    for (const item of data.files) {
+      probes.set(item.clientFileId, fileHashes[item.clientFileId]);
+      fileHandles.set(item.clientFileId, item.fileHandle ?? null);
+    }
 
-    setIsCreatingDoc(true);
+    // One flat server payload — the server derives each file's role from
+    // its MIME type.
+    const filePayloads = data.files.map((item) => ({
+      clientFileId: item.clientFileId,
+      name: item.file.name,
+      size: item.file.size,
+      mimeType: item.file.type || "application/pdf",
+      sha256: probes.get(item.clientFileId) ?? "",
+    }));
+
     try {
-      for (const item of data.files) {
-        probes.set(item.clientFileId, await computeContentProbe(item.file));
-        fileHandles.set(item.clientFileId, item.fileHandle ?? null);
-      }
-
-      // One mixed list in the UI and one flat server payload — the server
-      // derives each file's role from its MIME type.
-      const filePayloads = data.files.map((item) => ({
-        clientFileId: item.clientFileId,
-        name: item.file.name,
-        size: item.file.size,
-        mimeType: item.file.type || "application/pdf",
-        contentProbe: probes.get(item.clientFileId) ?? "",
-      }));
-
       const result = await onSumbitAction({
+        clientId: getClientId(),
         title: data.title,
         description: data.description,
         files: filePayloads,
@@ -141,6 +289,8 @@ export function DocumentForm({
       onOpenChange(false);
       form.reset({ title: "", description: "", files: [] });
       setShowDescription(false);
+      setFileHashes({});
+      setPreparingStates({});
 
       /**
        * 2. Refresh the list so the newly created document (and its
@@ -167,6 +317,7 @@ export function DocumentForm({
         probes,
         fileHandles,
         credentials: result.data.files,
+        leaseEpoch: result.data.session.leaseEpoch,
         onLocked: () => {},
       })
         .then((started) => {
@@ -187,6 +338,7 @@ export function DocumentForm({
       toast.error("Failed to create document upload.");
       console.error(error);
     } finally {
+      submitLockRef.current = false;
       setIsCreatingDoc(false);
     }
   };
@@ -332,9 +484,10 @@ export function DocumentForm({
                     }
                     value={field.value}
                     onChange={field.onChange}
-                    onFileRemoved={(clientFileId) =>
-                      removeFile(clientFileId)
-                    }
+                    onFilesAdded={handleFilesAdded}
+                    onFileRemoved={handleFileRemoved}
+                    onRetryFile={handleRetryPrepare}
+                    uploadStates={preparingStates}
                     disabled={isCreatingDoc}
                     invalid={fieldState.invalid}
                   />
@@ -350,12 +503,22 @@ export function DocumentForm({
           <Button
             type="submit"
             className="h-11 w-full text-sm font-semibold shadow-sm"
-            disabled={isCreatingDoc || totalFilesCount === 0}
+            disabled={
+              isCreatingDoc ||
+              hasPreparingFiles ||
+              hasPrepareErrors ||
+              totalFilesCount === 0
+            }
           >
             {isCreatingDoc ? (
               <>
                 <Loader2 className="mr-2 size-4 animate-spin" />
                 Creating...
+              </>
+            ) : hasPreparingFiles ? (
+              <>
+                <Loader2 className="mr-2 size-4 animate-spin" />
+                Preparing...
               </>
             ) : (
               "Create"
