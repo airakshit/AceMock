@@ -37,18 +37,10 @@ import {
   uploadSessionDTOReturning,
   SingleDocumentFileAndSessionProjection,
 } from "../dto/projections";
-import { validateDocumentSearchRows } from "../validators";
-import {
-  DocumentFilterProcessingStatus,
-  DocumentProcessingStatus,
-} from "../types";
-import type { V3StepName } from "@/inngest/functions/v3";
-  uploadSessionDTOReturning,
-  SingleDocumentFileAndSessionProjection,
-} from "../dto/projections";
+import type { V1StepName } from "@/inngest/functions/v1";
+
 import { validateDocumentSearchRows } from "../validators/document-search-rows";
 import { DocumentFilterProcessingStatus, UploadSessionStatus } from "../types";
-
 
 const documentFilesAggregate = sql<unknown>`
   COALESCE(
@@ -874,7 +866,7 @@ export class DocumentQueries {
       documentId: string;
       fileId?: string | null;
       pageId?: string | null;
-      stepName: V3StepName;
+      stepName: V1StepName;
     },
   ): Promise<ExtractionStepRow | null> {
     const [row] = await db

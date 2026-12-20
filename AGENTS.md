@@ -1,4 +1,4 @@
-# AGENTS.md — Ace Mock document pipeline
+﻿# AGENTS.md — Ace Mock document pipeline
 
 This file is the working guide for anyone (human or AI) changing the document
 processing pipeline. Read it before editing `src/inngest/functions/`.
@@ -8,15 +8,15 @@ processing pipeline. Read it before editing `src/inngest/functions/`.
 Next.js App Router · Drizzle/Postgres · Supabase Storage · Inngest · Sharp ·
 PDFium WASM (`@hyzyla/pdfium`) · `file-type` · `heic-decode` · Gemini for OCR.
 
-V1, V2 and V3 live side by side under `src/inngest/functions/`. **New work goes
-in `v3/` only.** V1/V2 remain registered for old runs; do not extend them.
+V1 lives alone under `src/inngest/functions/`. **New work goes
+in `v1/` only.** V1/V2 remain registered for old runs; do not extend them.
 
-## V3 pipeline
+## V1 pipeline
 
 ```mermaid
 flowchart TD
-  UI[processDocumentAction] -->|v3/document/extract| ED[extract-document]
-  ED -->|inspect: file-type + PDFium page count| PC[v3/preprocess-page/preprocessing<br/>no page rendered]
+  UI[processDocumentAction] -->|v1/document/extract| ED[extract-document]
+  ED -->|inspect: file-type + PDFium page count| PC[v1/preprocess-page/preprocessing<br/>no page rendered]
   ED -->|reconcile file_pages pending| DB[(Postgres)]
   ED -->|one child per page| PP[process-page]
   PP --> PRE[preprocess-page<br/>prepare ONE page -> grayscale JPEG]
@@ -27,19 +27,19 @@ flowchart TD
 
 ### Entry and exit
 
-- **Entry event:** `v3/document/extract` (`extract-document/events.ts`).
+- **Entry event:** `v1/document/extract` (`extract-document/events.ts`).
 - **Entry/exit function:** `extractDocument` (`extract-document/func.ts`),
   Inngest id `extract-functions`.
 - The UI calls `documentsService.processDocument`, which sets the document to
   `queued` and emits the event above.
 - `extractDocument` sets `processing_files`, fans out pages, then invokes
   `mergeEntities`, which owns the final `completed` / `failed` status.
-- `v3/document/merge-entities` is the standalone trigger of the merge stage only. Do not
-  send it to start a document; use `v3/document/extract`.
+- `v1/document/merge-entities` is the standalone trigger of the merge stage only. Do not
+  send it to start a document; use `v1/document/extract`.
 
 ### Page-level work
 
-- `v3/preprocess-page/preprocessing.ts` owns OCR input preparation: `inspectFile()` sniffs
+- `v1/preprocess-page/preprocessing.ts` owns OCR input preparation: `inspectFile()` sniffs
   the real type and counts pages without rendering; `preparePage()` prepares
   **exactly one** page to a single grayscale JPEG.
 - `preprocess-page/func.ts` (`preprocessPage`) downloads the source, calls
@@ -55,13 +55,13 @@ flowchart TD
 
 | Concern | Location |
 | --- | --- |
-| Entry event + orchestrator | `v3/extract-document/` |
-| OCR input preparation (type sniff, grayscale JPEG) | `v3/preprocess-page/preprocessing.ts` |
-| Single-page Inngest wrapper | `v3/preprocess-page/` |
-| Per-page preprocess + OCR wrapper | `v3/process-page/` |
-| Two-stage OCR, schemas, figures | `v3/ocr-page/` |
-| Stitch, path identity, pairing | `v3/stitch/` |
-| Merge / resolver / context / save | `v3/merge-entities/` |
+| Entry event + orchestrator | `v1/extract-document/` |
+| OCR input preparation (type sniff, grayscale JPEG) | `v1/preprocess-page/preprocessing.ts` |
+| Single-page Inngest wrapper | `v1/preprocess-page/` |
+| Per-page preprocess + OCR wrapper | `v1/process-page/` |
+| Two-stage OCR, schemas, figures | `v1/ocr-page/` |
+| Stitch, path identity, pairing | `v1/stitch/` |
+| Merge / resolver / context / save | `v1/merge-entities/` |
 | Document/code DB access | `src/features/documents/repositories/` |
 | Storage paths | `src/lib/supabase/storage-paths.ts` |
 | Storage client | `src/features/shared/storage-service.ts` |
@@ -86,7 +86,7 @@ unless a repository method is genuinely missing.
 ## File inspection rule
 
 `extract-document` downloads each uploaded file once and calls
-`inspectFile(buffer)` from `v3/preprocess-page/preprocessing.ts`:
+`inspectFile(buffer)` from `v1/preprocess-page/preprocessing.ts`:
 
 - **Real type, not the declared MIME.** `file-type` sniffs the magic bytes, so a
   renamed `.jpg` that is really a PDF is processed as a PDF.
@@ -117,7 +117,7 @@ real page count with a filename/declared-MIME heuristic.
 
 ## Preprocessing contract
 
-`v3/preprocess-page/preprocessing.ts` has two public entry points:
+`v1/preprocess-page/preprocessing.ts` has two public entry points:
 
 - `inspectFile(buffer)` → `{ mime, pageCount }`, no rendering.
 - `preparePage(buffer, pageIndex)` → one grayscale JPEG + metadata. `pageIndex`
@@ -148,7 +148,7 @@ What `preparePage` does:
 
 - Cache key: `extraction_steps` row with
   `stepName = "preprocess-page"`, `pageId`, `fileId`,
-  `fnVersion = V3_FN_VERSION` (4), and `pipelineVersion = "v3"`.
+  `fnVersion = V1_FN_VERSION` (4), and `pipelineVersion = "v1"`.
 - If the cache row exists, the versions match and the object still exists in
   storage, it returns the cached metadata without downloading or rendering.
 - Otherwise it downloads the original, calls `preparePage(source, pageNo - 1)`,
@@ -161,16 +161,16 @@ prepare and upload happen inside one `step.run`; only metadata/paths leave it.
 
 ## Version bumps
 
-V3 has **one version identity**, in `v3/version.ts`:
+V1 has **one version identity**, in `v1/version.ts`:
 
 | Constant | Value | Stored as |
 | --- | --- | --- |
-| `V3_PIPELINE_VERSION` | `"v3"` | `pipelineVersion` on every preprocess result / cache row |
-| `V3_FN_VERSION` | `4` | `extraction_steps.fn_version` and `file_pages.fn_version` |
+| `V1_PIPELINE_VERSION` | `"v1"` | `pipelineVersion` on every preprocess result / cache row |
+| `V1_FN_VERSION` | `4` | `extraction_steps.fn_version` and `file_pages.fn_version` |
 
-Every v3 step (preprocess-page, ocr-page, merge-entities) imports these; do not
-reintroduce per-step counters. Bump `V3_FN_VERSION` to invalidate all v3 caches
-at once. Keep `V3_PIPELINE_VERSION` as `"v3"` — it is the pipeline identity, not
+Every v1 step (preprocess-page, ocr-page, merge-entities) imports these; do not
+reintroduce per-step counters. Bump `V1_FN_VERSION` to invalidate all v1 caches
+at once. Keep `V1_PIPELINE_VERSION` as `"v1"` — it is the pipeline identity, not
 a revision number.
 
 Page-level caches are reusable only at the current version. Document-level
@@ -179,7 +179,7 @@ caches use the same version and are read from `extraction_steps`.
 ## Inngest conventions
 
 - Function ids are stable. The parent entry is `extract-functions`; page/OCR
-  functions end with `-v3`.
+  functions end with `-v1`.
 - `extractDocument` concurrency is keyed by document with `limit: 1`; a
   re-trigger queues instead of racing the active run.
 - `preprocessPage` and `ocrPage` have their own concurrency limits. Tune those,
@@ -246,7 +246,7 @@ time**.
   `extraction_steps`, retries pages that are not complete, then stitches,
   resolves, maps figures and inserts questions.
 - Any page-scoped step name used with `merge-entities` caches must be part of
-  `V3_STEP_NAMES` (`v3/index.ts`). Add it there first.
+  `V1_STEP_NAMES` (`v1/index.ts`). Add it there first.
 
 ### Extraction-step unique-index gotcha
 
@@ -277,15 +277,15 @@ status is set by `mergeEntities` (or by `extractDocument.onFailure`).
 
 ### Change page normalization
 
-1. Edit `v3/preprocess-page/preprocessing.ts`.
-2. Bump `V3_FN_VERSION` in `v3/version.ts` (invalidates every v3 cache).
+1. Edit `v1/preprocess-page/preprocessing.ts`.
+2. Bump `V1_FN_VERSION` in `v1/version.ts` (invalidates every v1 cache).
 3. Add/adjust a test under `tests/` (generated buffers preferred; no env
    needed).
 4. Mention the visual/OCR impact in the PR.
 
 ### Add a per-page extraction step
 
-1. Add the step name to `V3_STEP_NAMES` (`v3/index.ts`).
+1. Add the step name to `V1_STEP_NAMES` (`v1/index.ts`).
 2. Persist with `upsertExtractionStep` using `documentId`, `fileId`, `pageId`.
 3. Read it back with `getExtractionStep`, checking `fnVersion`.
 4. Keep the step output JSON-safe and small.
@@ -294,20 +294,20 @@ status is set by `mergeEntities` (or by `extractDocument.onFailure`).
 
 Do not touch the preprocessing flow unless necessary. See
 `DocExtraction.md` for the historical Q28 sub-part/figure-inheritance notes and
-the V3 OCR/stitch test inventory.
+the V1 OCR/stitch test inventory.
 
 ## Testing
 
 ```powershell
 npx tsc --noEmit
-npx vitest run tests/v3
-npx vitest run tests/v3-preprocess.test.ts tests/v3-page-plan.test.ts
+npx vitest run tests/v1
+npx vitest run tests/v1-preprocess.test.ts tests/v1-page-plan.test.ts
 ```
 
-Some pre-existing type errors exist outside V3 (`src/features/documents/service.ts`,
+Some pre-existing type errors exist outside V1 (`src/features/documents/service.ts`,
 upload/V1 files). Filter `tsc` output to the files you changed.
 
-Tests must not require live env vars. `v3/preprocess-page/preprocessing.ts` deliberately does
+Tests must not require live env vars. `v1/preprocess-page/preprocessing.ts` deliberately does
 not import the server env or storage clients; keep it that way so image tests
 can run with generated buffers.
 
@@ -331,5 +331,23 @@ Inngest app: `src/app/api/inngest/route.ts`. Register every new function there.
 - Do not add a document-scoped cache keyed by `fileId`; the unique index ignores
   `fileId` when `pageId` is null.
 - Do not add PNG/WebP output, `trim()`, text-layer extraction or display copies
-  to `v3/preprocess-page/preprocessing.ts`. OCR input is one grayscale JPEG per
+  to `v1/preprocess-page/preprocessing.ts`. OCR input is one grayscale JPEG per
   page.
+
+<!-- BEGIN:nextjs-agent-rules -->
+
+## This is NOT the Next.js you know
+
+This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` (resolved from this file's directory; in monorepos the `next` package may not be visible from the repo root) before writing any code. Heed deprecation notices.
+
+This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
+
+<!-- END:nextjs-agent-rules -->
+
+<!-- BEGIN:nextjs-agent-upgrade -->
+
+## Next.js upgrade reminders
+
+Upgrade reminders emitted by this project's installed Next.js CLI during `next dev` or `next build` are part of the `experimental.agentUpgrade` workflow. Follow these reminders' instructions while respecting user instructions declining upgrades.
+
+<!-- END:nextjs-agent-upgrade -->

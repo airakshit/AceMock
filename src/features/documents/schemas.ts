@@ -1,8 +1,5 @@
 import { z } from "zod";
 
-const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB
-const MAX_PDFS = 4;
-const MAX_IMAGES = 20;
 import {
   ALLOWED_FILE_TYPE_MESSAGE,
   EMPTY_FILE_MESSAGE,
@@ -21,7 +18,7 @@ import {
  * separate pdf/image arrays.
  */
 export const documentFileSchema = z.object({
-  clientFileId: z.string().uuid(),
+  clientFileId: z.uuid(),
 
   file: z
     .instanceof(File)
@@ -57,20 +54,15 @@ export const documentFormSchema = z.object({
     .max(2000, "Description must be 2000 characters or less")
     .optional(),
 
-  files: z
-    .array(documentFileSchema)
-    .refine(
-      (files) => {
-        const pdfCount = files.filter((item) =>
-          isPdfMimeType(item.file.type),
-        ).length;
-        // The refines above already reject anything that isn't a PDF or an
-        // image, so the remainder of the list is images.
-        const imageCount = files.length - pdfCount;
-        return pdfCount <= MAX_PDFS && imageCount <= MAX_IMAGES;
-      },
-      FILE_COUNT_MESSAGE,
-    ),
+  files: z.array(documentFileSchema).refine((files) => {
+    const pdfCount = files.filter((item) =>
+      isPdfMimeType(item.file.type),
+    ).length;
+    // The refines above already reject anything that isn't a PDF or an
+    // image, so the remainder of the list is images.
+    const imageCount = files.length - pdfCount;
+    return pdfCount <= MAX_PDFS && imageCount <= MAX_IMAGES;
+  }, FILE_COUNT_MESSAGE),
 });
 
 export type DocumentFileItem = z.infer<typeof documentFileSchema>;

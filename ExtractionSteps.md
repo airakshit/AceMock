@@ -1,7 +1,7 @@
-# ExtractionSteps.md — Inngest v3 Functions: End-to-End Step Reference
+﻿# ExtractionSteps.md — Inngest v1 Functions: End-to-End Step Reference
 
 **Repository:** `D:\Projects\ace-mock`  
-**Purpose:** Document every step of the v3 Inngest extraction pipeline, what each step does, its inputs/outputs, every nuance, and how to debug/point at errors.  
+**Purpose:** Document every step of the v1 Inngest extraction pipeline, what each step does, its inputs/outputs, every nuance, and how to debug/point at errors.  
 **Status:** Reference only — do not treat as implementation spec unless cross-checked against source.
 
 ---
@@ -10,15 +10,15 @@
 
 ### 0.1 The three (four) v3 functions
 
-All v3 functions are registered in `src/app/api/inngest/route.ts` and built on the shared client in `src/inngest/client.ts` (`new Inngest({ id: "ace-mock-app-id" })`).
+All v1 functions are registered in `src/app/api/inngest/route.ts` and built on the shared client in `src/inngest/client.ts` (`new Inngest({ id: "ace-mock-app-id" })`).
 
 | Function | File | Event trigger | Inngest id | Role |
 |---|---|---|---|---|
-| `extractDocument` | `src/inngest/functions/v3/extract-document/func.ts` | `v3/document/extract` | `extract-functions` | **Parent / entry point.** Loads the document, inspects each file (`file-type` + PDFium page count, no render), reconciles `file_pages`, fans out `processPage` per page, then invokes question extraction. |
-| `preprocessPageV3` | `src/inngest/functions/v3/preprocess-page/func.ts` | `v3/page/preprocess` | `preprocess-page-v3` | Prepares **one** page into a grayscale JPEG (300 DPI PDF render or 3000 px image), uploads it, caches metadata. |
-| `processPageV3` | `src/inngest/functions/v3/process-page/func.ts` | `v3/page/process` | `process-page-v3` | Per-page wrapper: `step.invoke(preprocessPage)` → `step.invoke(ocrPage)` and returns a compact summary. |
-| `ocrPageV3` | `src/inngest/functions/v3/ocr-page/func.ts` | `v3/page/ocr` | `ocr-page-v3` | Two-stage OCR of a single page image: Stage 1 text/LaTeX + one page boundary (`top`/`bottom`; the edge check is derived from it), Stage 2 figure bounding boxes + merge. |
-| `mergeEntitiesV3` | `src/inngest/functions/v3/merge-entities/func.ts` | `v3/document/merge-entities` | `merge-entities-from-document-v3` | Reads all pages, fetches cached OCR results, merges/stitches across pages, resolves entities via LLM, context-pass review, figure mapping, persists questions. |
+| `extractDocument` | `src/inngest/functions/v1/extract-document/func.ts` | `v1/document/extract` | `extract-functions` | **Parent / entry point.** Loads the document, inspects each file (`file-type` + PDFium page count, no render), reconciles `file_pages`, fans out `processPage` per page, then invokes question extraction. |
+| `preprocessPageV1` | `src/inngest/functions/v1/preprocess-page/func.ts` | `v1/page/preprocess` | `preprocess-page-v1` | Prepares **one** page into a grayscale JPEG (300 DPI PDF render or 3000 px image), uploads it, caches metadata. |
+| `processPageV1` | `src/inngest/functions/v1/process-page/func.ts` | `v1/page/process` | `process-page-v1` | Per-page wrapper: `step.invoke(preprocessPage)` → `step.invoke(ocrPage)` and returns a compact summary. |
+| `ocrPageV1` | `src/inngest/functions/v1/ocr-page/func.ts` | `v1/page/ocr` | `ocr-page-v1` | Two-stage OCR of a single page image: Stage 1 text/LaTeX + one page boundary (`top`/`bottom`; the edge check is derived from it), Stage 2 figure bounding boxes + merge. |
+| `mergeEntitiesV1` | `src/inngest/functions/v1/merge-entities/func.ts` | `v1/document/merge-entities` | `merge-entities-from-document-v1` | Reads all pages, fetches cached OCR results, merges/stitches across pages, resolves entities via LLM, context-pass review, figure mapping, persists questions. |
 
 ### 0.2 Event chain (happy path)
 
@@ -26,48 +26,48 @@ All v3 functions are registered in `src/app/api/inngest/route.ts` and built on t
 UI: DocumentCard → processDocumentAction
     │
     ▼
-features/documents/service.ts  --inngest.send(v3/document/extract)-->  extractDocument
+features/documents/service.ts  --inngest.send(v1/document/extract)-->  extractDocument
     │  (per file: download → file-type sniff + PDFium page count, NO render)
     │  (reconcile file_pages: create missing, delete stale; keep existing ids)
     ▼
 step.invoke(process-page-${pageId})  -- one child run per page (fan-out/fan-in)
     │
-    ├─ step.invoke(preprocess-page-${pageId}) → v3/preprocess-page/preprocessing.ts
+    ├─ step.invoke(preprocess-page-${pageId}) → v1/preprocess-page/preprocessing.ts
     │     (one page → 300 DPI grayscale JPEG / 3000 px image → upload → cache metadata)
     │
     └─ step.invoke(ocr-page-${pageId})
           (two-stage Gemini OCR; stage 1 reports the page boundary)
     ▼
-step.invoke("merge-entities")  -->  mergeEntitiesV3
+step.invoke("merge-entities")  -->  mergeEntitiesV1
     │  (reuses completed pages; retries failed ones)
     ▼
 merge → stitch → resolver → context-pass → figures → save questions → mark completed
 ```
 
-**Entry point rule:** the UI must emit `v3/document/extract` (`extractDocument`,
+**Entry point rule:** the UI must emit `v1/document/extract` (`extractDocument`,
 id `extract-functions`). That is the only event that starts the whole pipeline.
-`v3/document/merge` is the standalone trigger of the merge stage
-(`mergeEntitiesV3`) and must not be used to start a fresh document — it does
+`v1/document/merge` is the standalone trigger of the merge stage
+(`mergeEntitiesV1`) and must not be used to start a fresh document — it does
 no file inspection, page preparation, or OCR fan-out.
 
-### 0.3 Concurrency & retries (v3)
+### 0.3 Concurrency & retries (v1)
 
 | Function | Concurrency | Retries | Notes |
 |---|---|---|---|
 | `extractDocument` | limit 1, key `event.data.documentId` | default (inngest) | One run per document. A re-trigger **queues** behind the active run instead of racing it and double-creating pages. |
-| `preprocessPageV3` | limit 4 | 2 | One page per run. Tune this (not the parent) for render CPU/memory. |
-| `processPageV3` | limit 6 | 1 | Per-page preprocess + OCR wrapper; parents never hold page bytes. |
-| `ocrPageV3` | limit 3 | `TOTAL_RETRIES = 2` | `attempt` param exposed; retries on `OcrEmptyResponseError`, `OcrValidationError` (when `attempt < TOTAL_RETRIES`), `RateLimitError` → `RetryAfterError`. `NonRetriableError` kills the page immediately. |
-| `mergeEntitiesV3` | default | default | Invoked by `extractDocument` via `step.invoke`. Also has a standalone `v3/document/merge-entities` trigger for manual merge-stage runs. `onFailure` marks document `failed`. LLM sub-passes (resolver, context-pass) catch their own errors and continue. |
+| `preprocessPageV1` | limit 4 | 2 | One page per run. Tune this (not the parent) for render CPU/memory. |
+| `processPageV1` | limit 6 | 1 | Per-page preprocess + OCR wrapper; parents never hold page bytes. |
+| `ocrPageV1` | limit 3 | `TOTAL_RETRIES = 2` | `attempt` param exposed; retries on `OcrEmptyResponseError`, `OcrValidationError` (when `attempt < TOTAL_RETRIES`), `RateLimitError` → `RetryAfterError`. `NonRetriableError` kills the page immediately. |
+| `mergeEntitiesV1` | default | default | Invoked by `extractDocument` via `step.invoke`. Also has a standalone `v1/document/merge-entities` trigger for manual merge-stage runs. `onFailure` marks document `failed`. LLM sub-passes (resolver, context-pass) catch their own errors and continue. |
 
 ### 0.4 Step caching / `extraction_steps` table
 
-`preprocessPageV3`, `ocrPageV3` and `mergeEntitiesV3` write to `documentRepository.commands.upsertExtractionStep` (the `extraction_steps` table). Key fields: `documentId`, `fileId`, `pageId`, `stepName`, `fnVersion`, `stepInput`, `stepOutput`.
+`preprocessPageV1`, `ocrPageV1` and `mergeEntitiesV1` write to `documentRepository.commands.upsertExtractionStep` (the `extraction_steps` table). Key fields: `documentId`, `fileId`, `pageId`, `stepName`, `fnVersion`, `stepInput`, `stepOutput`.
 
 **Version gating is critical:**
-- V3 has one version identity in `v3/version.ts`: `V3_FN_VERSION = 4` (stored as `fn_version`) and `V3_PIPELINE_VERSION = "v3"` (stored as `stepOutput.pipelineVersion`). Every v3 step uses these; there are no per-step counters.
-- Preprocess page-level rows are reusable only when `fnVersion === 4` **and** `stepOutput.pipelineVersion === "v3"`. To invalidate v3 caches, bump `V3_FN_VERSION`.
-- OCR page-level steps are reusable only at `OCR_FN_VERSION` (alias of `V3_FN_VERSION`, currently `4`).
+- V1 has one version identity in `v1/version.ts`: `V1_FN_VERSION = 4` (stored as `fn_version`) and `V1_PIPELINE_VERSION = "v1"` (stored as `stepOutput.pipelineVersion`). Every v1 step uses these; there are no per-step counters.
+- Preprocess page-level rows are reusable only when `fnVersion === 4` **and** `stepOutput.pipelineVersion === "v1"`. To invalidate v1 caches, bump `V1_FN_VERSION`.
+- OCR page-level steps are reusable only at `OCR_FN_VERSION` (alias of `V1_FN_VERSION`, currently `4`).
 - Document-level steps (stitch-probe, merge-questions, resolver-pass, context-pass, map-figures) are reusable only at `fnVersion === 3`.
 
 **What is cached where:**
@@ -82,14 +82,14 @@ no file inspection, page preparation, or OCR fan-out.
 - Document context pass → `MERGE_ENTITIES_STEP_NAMES.CONTEXT_PASS` (`context-pass`)
 - Document map figures → `MERGE_ENTITIES_STEP_NAMES.MAP_FIGURES` (`map-figures`)
 
-**Debugging nuance:** If you change a prompt/schema but forget to bump `V3_FN_VERSION` in `v3/version.ts`, stale cached stage outputs will be reused and the new behavior will silently not take effect. Always check `fnVersion` on the cached rows when debugging "my change had no effect".
+**Debugging nuance:** If you change a prompt/schema but forget to bump `V1_FN_VERSION` in `v1/version.ts`, stale cached stage outputs will be reused and the new behavior will silently not take effect. Always check `fnVersion` on the cached rows when debugging "my change had no effect".
 
 ---
 
 ## 1. Function: extractDocument (parent / entry point)
 
-**File:** `src/inngest/functions/v3/extract-document/func.ts`  
-**Event:** `v3/document/extract` (`EXTRACT_DOCUMENT_EVENT`)  
+**File:** `src/inngest/functions/v1/extract-document/func.ts`  
+**Event:** `v1/document/extract` (`EXTRACT_DOCUMENT_EVENT`)  
 **Event data:** `{ userId, documentId }`  
 **Concurrency:** limit 1, key `event.data.documentId` — a re-trigger queues behind the active run.  
 **Steps (in order):**
@@ -106,7 +106,7 @@ no file inspection, page preparation, or OCR fan-out.
 ### Step 3 — `inspect-file-${fileId}` (one per file)
 **What it does:**
 1. `supabaseStorageClient.downloadSingle(file.storagePath)`.
-2. `inspectFile(buffer)` from `v3/preprocess-page/preprocessing.ts`:
+2. `inspectFile(buffer)` from `v1/preprocess-page/preprocessing.ts`:
    - `file-type` sniffs the **real** type from magic bytes (a renamed `.jpg` that is really a PDF is processed as a PDF).
    - PDF: PDFium opens the document and reads `getPageCount()` only. **No page is rendered and no bitmap is allocated.**
    - Images: always one page; not decoded during inspection.
@@ -126,7 +126,7 @@ no file inspection, page preparation, or OCR fan-out.
 **Nuances:** There is no DB unique constraint on `(file_id, page_no)`, so reconciliation must stay in `planFilePages`; do not "just insert" on a re-trigger.
 
 ### Step 5 — fan-out `process-page-${page.id}` (`step.invoke`, one per page)
-**What it does:** Invokes `processPageV3` once per page with `{ userId, documentId, fileId, fileName, pageId, pageNo, storagePath, mimeType }`.
+**What it does:** Invokes `processPageV1` once per page with `{ userId, documentId, fileId, fileName, pageId, pageNo, storagePath, mimeType }`.
 **Nuances:**
 - Preprocessing and OCR overlap *across* pages (page B renders while page A waits on Gemini); within a page they are sequential.
 - The parent only stores the compact `ProcessPageResult` (ids, path, dimensions, status flags) — never OCR text or image bytes.
@@ -134,29 +134,29 @@ no file inspection, page preparation, or OCR fan-out.
 
 ### Step 6 — `mark-file-completed-${fileId}` (one per usable file)
 **What it does:** Sets each usable file to `completed` once all of its page children returned.
-**Nuances:** OCR failures do **not** prevent this; `mergeEntitiesV3` retries failed pages.
+**Nuances:** OCR failures do **not** prevent this; `mergeEntitiesV1` retries failed pages.
 
 ### Step 7 — `mark-document-extracting-questions`
 **What it does:** Sets `documents.status = "extracting_questions"`.
 
 ### Step 8 — `merge-entities` (`step.invoke`)
-**What it does:** Invokes `mergeEntitiesV3` with `{ userId, documentId }` and waits for it.
+**What it does:** Invokes `mergeEntitiesV1` with `{ userId, documentId }` and waits for it.
 **Nuances:**
 - This is `step.invoke`, not `step.sendEvent`: the parent barrier waits for the merge stage, and the merge stage owns the final `completed` / `failed` status.
-- `mergeEntitiesV3` rebuilds the full page set from `file_pages` + `extraction_steps`, so it does not re-OCR pages that completed above.
+- `mergeEntitiesV1` rebuilds the full page set from `file_pages` + `extraction_steps`, so it does not re-OCR pages that completed above.
 - Any unhandled parent failure runs `onFailure`, which marks the document `failed`.
 
 ---
 
-## 1a. Function: preprocessPageV3
+## 1a. Function: preprocessPageV1
 
-**File:** `src/inngest/functions/v3/preprocess-page/func.ts`  
-**Event:** `v3/page/preprocess` (`PREPROCESS_PAGE_EVENT`) — normally reached via `step.invoke` from `processPageV3`  
+**File:** `src/inngest/functions/v1/preprocess-page/func.ts`  
+**Event:** `v1/page/preprocess` (`PREPROCESS_PAGE_EVENT`) — normally reached via `step.invoke` from `processPageV1`  
 **Event data:** `{ userId, documentId, fileId, fileName, pageId, pageNo, storagePath, mimeType }`  
 **Concurrency:** 4 | **Retries:** 2
 
 ### Cache check — `check-preprocess-cache`
-Looks up `extraction_steps` with `stepName = "preprocess-page"`, the page/file/document ids, `fnVersion === 3` and `stepOutput.pipelineVersion === "v3"`. It also verifies the JPEG still exists in storage. A hit skips download/render entirely.
+Looks up `extraction_steps` with `stepName = "preprocess-page"`, the page/file/document ids, `fnVersion === 3` and `stepOutput.pipelineVersion === "v1"`. It also verifies the JPEG still exists in storage. A hit skips download/render entirely.
 
 ### `render-and-upload-page` (one step)
 1. Downloads the **original** upload (never modified).
@@ -169,10 +169,10 @@ Upserts `{ width, height, storagePath, contentType, pipelineVersion, preprocessi
 
 ---
 
-## 1b. Function: processPageV3
+## 1b. Function: processPageV1
 
-**File:** `src/inngest/functions/v3/process-page/func.ts`  
-**Event:** `v3/page/process` (`PROCESS_PAGE_EVENT`) — normally reached via `step.invoke` from `extractDocument`  
+**File:** `src/inngest/functions/v1/process-page/func.ts`  
+**Event:** `v1/page/process` (`PROCESS_PAGE_EVENT`) — normally reached via `step.invoke` from `extractDocument`  
 **Concurrency:** 6 | **Retries:** 1
 
 1. `step.invoke(preprocess-page-${pageId})` → prepared JPEG path.
@@ -181,31 +181,31 @@ Upserts `{ width, height, storagePath, contentType, pipelineVersion, preprocessi
 
 ---
 
-### Preprocessing module — `v3/preprocess-page/preprocessing.ts`
+### Preprocessing module — `v1/preprocess-page/preprocessing.ts`
 
-Not an Inngest step itself; called by `inspectFile` (step 3 above) and `preparePage` (inside `preprocessPageV3`).
+Not an Inngest step itself; called by `inspectFile` (step 3 above) and `preparePage` (inside `preprocessPageV1`).
 
 - `inspectFile(buffer)` → `{ mime, pageCount }`. Real type + PDF page count only; renders nothing.
 - `preparePage(buffer, pageIndex)` → one grayscale JPEG + metadata. `pageIndex` is 0-based; images accept only `0`, PDFs are range-checked (`RangeError` otherwise).
 - **PDF:** page size in points → render at **300 DPI** capped at **12 MP** → flatten onto white → grayscale. No further cleanup.
 - **Image:** sniff/decode (HEIC via `heic-decode`), rotate by the PP-LCNet_x1_0_doc_ori model — its highest-probability class always wins, no confidence threshold — flatten white, grayscale, long edge to **3000 px** without enlarging. No further cleanup.
 - **One grayscale JPEG encode at the end** (`quality: 90`, mozjpeg). No PNG/WebP, never extract the PDF text layer, never create display/thumbnail copies.
-- `PIPELINE_VERSION = "v3"`. PDFium documents are destroyed in a `finally`; a failed PDFium init is not cached forever.
+- `PIPELINE_VERSION = "v1"`. PDFium documents are destroyed in a `finally`; a failed PDFium init is not cached forever.
 - **`preprocessing` trace:** every result carries a JSON-safe `preprocessing` object with `pipelineVersion`, `sourceMime`, `pageIndex`/`pageNumber`, `orientation { applied, angle, source, confidence }`, `source { width, height, pdf | image }`, `output` and `encode`. It is persisted in `step_output` and logged with the `Preprocess page completed` line, so you can see exactly which path (model vs fallback, resize, encode) was used.
 
 **Debugging:** cached `preprocess-page` rows are invalidated by the version bump. If a prepared image looks stale, check `fnVersion`, `pipelineVersion` and `preprocessing.orientation` on the row.
 
 ---
 
-## 2. Function: ocrPageV3
+## 2. Function: ocrPageV1
 
-**File:** `src/inngest/functions/v3/ocr-page/func.ts`  
-**Event:** `v3/page/ocr` (`PAGE_OCR_EVENT`)  
+**File:** `src/inngest/functions/v1/ocr-page/func.ts`  
+**Event:** `v1/page/ocr` (`PAGE_OCR_EVENT`)  
 **Event data:** `{ userId, documentId, fileId, fileName, pageId, pageNo, storagePath }`  
 **Returns:** `OcrPageResult & { extractedFigures?: ExtractedFigure[] }`  
 **Concurrency:** 3 | **Retries:** `TOTAL_RETRIES = 2` (so up to 3 attempts total)
 
-**OCR_FN_VERSION = 4** (alias of `V3_FN_VERSION`) — bumping it invalidates every v3 cache, including cached stage outputs.
+**OCR_FN_VERSION = 4** (alias of `V1_FN_VERSION`) — bumping it invalidates every v1 cache, including cached stage outputs.
 
 ### Step 0 — `update-file-ocr-status`
 **What it does:** `documentRepository.commands.updateFilePageStatusByPageId(db, pageId, "running")`.  
@@ -226,7 +226,7 @@ Not an Inngest step itself; called by `inspectFile` (step 3 above) and `prepareP
 **What it does:** Text/LaTeX extraction + boundary detection for the page. The prompt makes the model commit to `pageMeta { layout, columnCount, readingOrder }` FIRST and then extract in that order, so a two-column or tabular page is never read by guessing (see `## PAGE META` in the prompt).  
 **Flow:**
 1. Check `cachedStepsByName[OCR_STAGE_1]`. If `cachedStage1?.rawText && cachedStage1?.parsed` exist → **skip LLM**, return cached `rawText`, `survivedValidation: true`, `isRelevant`, `boundary`, `data`. Log "Stage 1 found in extraction_steps; skipping LLM call".
-2. Else call `llmService.call(structuredTextExtractionPromptV3, undefined, [signedUrl], partialOCRJsonSchema)` → `rawText`.
+2. Else call `llmService.call(structuredTextExtractionPromptV1, undefined, [signedUrl], partialOCRJsonSchema)` → `rawText`.
 3. **RateLimitError** → `throw new RetryAfterError(...)` (Inngest-backed retry).
 4. Other LLM error → rethrow (will retry per `TOTAL_RETRIES`).
 5. If `!rawText && attempt < TOTAL_RETRIES` → `throw new OcrEmptyResponseError(...)` (retriable).
@@ -277,7 +277,7 @@ shouldRunStage2 = hasContentToAnalyse (entities.length > 0)
 **Nuances / error sources — Stage 2:**
 - Stage 2 is **analysis-driven**: it receives only the blocks stage 1 flagged `canNeedFigure` plus their text, and the page image only to localize diagrams. Stage-1 issues are deliberately NOT passed, so the figure verdict is independent.
 - `needsFigure=false` clears any boxes stage 2 reported (contradictory output dropped). `noMatchingFigure=true` drops boxes and records `missing_figure`. `needsFigure=true` with no boxes records `missing_figure`.
-- **Scale handling:** Native Gemini grounding emits integers 0-1000. `rescaleNativeGroundingBoxes` detects page-wide (ALL boxes integer in [0,1000] with ≥1 value > 1) and rescales to 0-1 fractions once. If not native-scale, `repairStage2ItemScale` divides by 1000 (maxCoord > 100) or 100 (maxCoord > 1.5). Mixed-scale boxes within one response can produce wrong boxes — check `console.warn` messages "[v3-ocr] Native 0-1000 grounding detected" / "Stage-2 boxes look like a 0-1000/0-100 scale".
+- **Scale handling:** Native Gemini grounding emits integers 0-1000. `rescaleNativeGroundingBoxes` detects page-wide (ALL boxes integer in [0,1000] with ≥1 value > 1) and rescales to 0-1 fractions once. If not native-scale, `repairStage2ItemScale` divides by 1000 (maxCoord > 100) or 100 (maxCoord > 1.5). Mixed-scale boxes within one response can produce wrong boxes — check `console.warn` messages "[v1-ocr] Native 0-1000 grounding detected" / "Stage-2 boxes look like a 0-1000/0-100 scale".
 - **Duplicate stage-2 items (same path):** first kept, rest warned.
 - **Stage-2 item for a path stage 1 never transcribed:** ignored whole (no text to attach boxes to).
 
@@ -287,7 +287,7 @@ shouldRunStage2 = hasContentToAnalyse (entities.length > 0)
 - `ocrStatus = "completed"` if `stage1.rawText` truthy else `"failed"`.
 - `survivedValidation = stage1.survivedValidation && !!mergedData` — **both** stage-1 validation AND a successful merge are required. A page with good text but failed stage-2 merge has `survivedValidation = false`.
 - `ocrModel = llmService.model` (Gemini 3.5 Flash Lite).
-- This is the DB record that `mergeEntitiesV3` reads via `page.ocrText` / `page.ocrStatus` / `page.survivedValidation`.
+- This is the DB record that `mergeEntitiesV1` reads via `page.ocrText` / `page.ocrStatus` / `page.survivedValidation`.
 
 ### Step 4 — `extract-figures-from-page` (conditional)
 **Runs only when:** `extraction.survivedValidation && mergedPage && hasResolvedFigures` where `hasResolvedFigures` = any entity block has question/solution/option figures.
@@ -317,7 +317,7 @@ shouldRunStage2 = hasContentToAnalyse (entities.length > 0)
 
 ## 3. Page boundary (one report, no edge-check artifact)
 
-There is no hints function, `v3/page/hints` event, `edgeCheck` field, `PageHints` type or second edge answer. Stage 1 reports the page boundary ONCE, in the root `top`/`bottom` objects of `partialOCRJsonSchema`:
+There is no hints function, `v1/page/hints` event, `edgeCheck` field, `PageHints` type or second edge answer. Stage 1 reports the page boundary ONCE, in the root `top`/`bottom` objects of `partialOCRJsonSchema`:
 
 - `top.firstLabelPath` / `top.continuation` - the label printed at the top, and the unlabelled content that continues the previous page.
 - `bottom.lastLabelPath` / `bottom.lastPieceCutOff` - the last entity's printed path and whether the page stops mid-entity.
@@ -326,14 +326,14 @@ There is no hints function, `v3/page/hints` event, `edgeCheck` field, `PageHints
 
 ---
 
-## 4. Function: mergeEntitiesV3
+## 4. Function: mergeEntitiesV1
 
-**File:** `src/inngest/functions/v3/merge-entities/func.ts`  
-**Event:** `v3/document/merge-entities` (`MERGE_ENTITIES_EVENT`) — **standalone merge-stage trigger only**. On the normal path `extractDocument` calls this function with `step.invoke`.  
+**File:** `src/inngest/functions/v1/merge-entities/func.ts`  
+**Event:** `v1/document/merge-entities` (`MERGE_ENTITIES_EVENT`) — **standalone merge-stage trigger only**. On the normal path `extractDocument` calls this function with `step.invoke`.  
 **Event data:** `{ userId, documentId }`  
 **Has `onFailure`:** marks document `failed` via `step.run("mark-document-failed-on-error")`.
 
-> Do not send `v3/document/merge` to start a document. It skips inspection, page preparation and OCR fan-out. Send `v3/document/extract` to start the parent pipeline (`extractDocument`, id `extract-functions`).
+> Do not send `v1/document/merge` to start a document. It skips inspection, page preparation and OCR fan-out. Send `v1/document/extract` to start the parent pipeline (`extractDocument`, id `extract-functions`).
 
 **Pipeline phases (steps in order):**
 
@@ -355,12 +355,12 @@ There is no hints function, `v3/page/hints` event, `edgeCheck` field, `PageHints
 - If `isAlreadyInMerging && pagesToProcess.length === 0` → skip OCR entirely, log "Skipping OCR and resuming directly from merging step." (idempotent resume).
 - Else if `pagesToProcess.length > 0`:
   - Step `mark-documents-as-extracting-questions` → status `extracting_questions`.
-  - **Fan-out:** `Promise.all(pagesToProcess.map(item => step.invoke('ocr-page-${pageId}', { function: ocrPage, data: {...} })))` — invokes `ocrPageV3` per pending page in parallel (bounded by ocrPage concurrency 3).
+  - **Fan-out:** `Promise.all(pagesToProcess.map(item => step.invoke('ocr-page-${pageId}', { function: ocrPage, data: {...} })))` — invokes `ocrPageV1` per pending page in parallel (bounded by ocrPage concurrency 3).
   - Results collected into `newResultsMap` keyed by `pageId`.
 - Else → log "All pages already completed OCR. Proceeding directly to merge."
 
 **Nuances:**
-- `step.invoke` (not `step.sendEvent`) — waits for the invoked function to complete and returns its result (fan-in). This is the synchronization barrier: mergeEntitiesV3 does not proceed until all OCR pages finish.
+- `step.invoke` (not `step.sendEvent`) — waits for the invoked function to complete and returns its result (fan-in). This is the synchronization barrier: mergeEntitiesV1 does not proceed until all OCR pages finish.
 - A page is considered "already completed" only if ALL four conditions hold. If `survivedValidation === false` but ocrStatus completed, it gets re-OCR'd.
 - On re-run after partial failure, only the incomplete pages are re-invoked; completed pages reuse their DB `ocrText`.
 
@@ -394,7 +394,7 @@ There is no hints function, `v3/page/hints` event, `edgeCheck` field, `PageHints
 - If any → `mark-document-failed-incomplete-pages`, status `failed`, **throw `OcrPageFailedError`** (first failed page). This aborts before merging.
 
 **Nuances:**
-- `OcrPageFailedError` is thrown (not caught) → triggers `mergeEntitiesV3.onFailure` → document marked `failed`.
+- `OcrPageFailedError` is thrown (not caught) → triggers `mergeEntitiesV1.onFailure` → document marked `failed`.
 - One bad page fails the whole document: no partial question extraction.
 
 ### Phase E — Stitch complexity probe
@@ -551,7 +551,7 @@ There is no hints function, `v3/page/hints` event, `edgeCheck` field, `PageHints
 
 ## 5. Supporting subsystems (pure, no Inngest)
 
-### 5.1 Path identity — `src/inngest/functions/v3/ocr-page/path-utils.ts`
+### 5.1 Path identity — `src/inngest/functions/v1/ocr-page/path-utils.ts`
 - **`pathKey(path)`** = `JSON.stringify(segments.map(canonicalizeSegment).filter(Boolean))`. The canonical join key across stages/pages/figures. Empty path → `""` key = "unlabeled continuation entity" slot (at most one per page).
 - **`canonicalizeSegment(raw)`** — strips `([{`, `)]}.:,`, trims, strips `Question/Q./Q` prefixes, lowercases. Roman `ii` and arabic `2` remain distinct kinds.
 - **`samePath(a,b)`, `isPrefixPath(prefix,full)`, `isDirectChildPath(parent,child)`** — structural path relations.
@@ -559,7 +559,7 @@ There is no hints function, `v3/page/hints` event, `edgeCheck` field, `PageHints
 - **`labelKind` / `labelValue` / `labelInKind` / `romanLabel`** — arabic / lower/upperRoman / lower/upperAlpha / other detection and sequencing (for continuation sanity: `ii > i`, etc.).
 - **`formatPathDisplay(path)`** — `"4"`, `"4(ii)"`, `"4(ii)b"` for logs/debug.
 
-### 5.2 Page kind + answer-key normalization — `src/inngest/functions/v3/ocr-page/page-kind.ts`
+### 5.2 Page kind + answer-key normalization — `src/inngest/functions/v1/ocr-page/page-kind.ts`
 - **`inferPageKind(entities)`** — questions / solutions / answer_key / mixed / front_matter / other from entity content.
 - **`planAnswerKeyPathRenames(pages, options?)`** — document-wide plan to demote trailing answer-key letters from path to `answerKey`.
   - Shape: last segment a single a-d letter directly after an arabic serial (`<…><serial><letter>`, section prefix preserved) and the entity prints no options. Labels are canonicalized, so "(19)." / "(c)." count. A serial+key kept as ONE token ("19.c", "19)c") is split too; a bare "19c" without a separator is left alone (it can be a sub-part label). Candidates include the shape where the working was transcribed into `question.text` instead of `solution.text` — that misfiling used to hide the entry from every guard.
@@ -570,7 +570,7 @@ There is no hints function, `v3/page/hints` event, `edgeCheck` field, `PageHints
 - **Ambiguous cases are adjudicated by one small model call** — `merge-entities/answer-key-adjudicator.ts` (`adjudicateAnswerKeyLabels`, step `answer-key-adjudication`). It receives only the ambiguous cases (≤25) with their context and answers `answer-key` / `sub-question` per key; unknown keys, unknown verdicts and unparsable output are discarded, and any failure keeps the deterministic default. It never chooses a letter or a path.
 - **`renamePagePaths(page, plan)`** — renames entity paths, boundary `firstLabelPath`/`lastLabelPath`, and section `startPath`/`endPath` together so stitching never sees a boundary pointing at a path entities no longer use.
 
-### 5.3 Stitch probe + tier — `src/inngest/functions/v3/stitch/probe.ts`, `config.ts`, `types.ts`
+### 5.3 Stitch probe + tier — `src/inngest/functions/v1/stitch/probe.ts`, `config.ts`, `types.ts`
 - **`probeComplexity(input)`** — orders pages (file order, then pageNo, then streamKey), groups by stream, counts:
   - `cutBoundaries` — adjacent pairs where left closes cut or right opens cut.
   - `reprintCollisions` — same canonical path on non-adjacent pages in one stream (answer pages excluded; adjacent re-prints ignored).
@@ -581,7 +581,7 @@ There is no hints function, `v3/page/hints` event, `edgeCheck` field, `PageHints
   - Tier 3 = pure separate-and-flag, no LLM adjudicator (`usesAdjudicator: false`).
   - `usesLlm` true only when resolver or context conditional stages exist.
 
-### 5.4 Merge/stitch core — `src/inngest/functions/v3/merge-entities/resolve-entities.ts`
+### 5.4 Merge/stitch core — `src/inngest/functions/v1/merge-entities/resolve-entities.ts`
 Pure pipeline: **COLLECT → CLUSTER → RECONCILE → EMIT**.
 - **Domain segments:** contiguous numbering streams within a file; detected ordering-based (`maybeAdvanceDomain`). Content rift = multiple question sets numbered from 1 again; segments prevent cross-attachment.
 - **Cluster key:** `fileId :: domain :: sectionLabel :: pathKey`.
@@ -592,13 +592,13 @@ Pure pipeline: **COLLECT → CLUSTER → RECONCILE → EMIT**.
 - **Pairing evidence (tie-break only):** `pairQuestionAndSolutionFiles` compares re-printed stems and checks whether two candidate question papers print the same questions. Both only separate candidates that already print the same paths; neither can create a join. No evidence → the solutions file stays unpaired (`pairing.refused`) rather than being guessed by file order.
 - Output: `StitchResult { questions[], unresolved[], warnings[], figureScopes?, pairing? }`.
 
-### 5.5 Resolver — `src/inngest/functions/v3/merge-entities/resolver.ts`
+### 5.5 Resolver — `src/inngest/functions/v1/merge-entities/resolver.ts`
 LLM call over `UnresolvedEntity[]` with neighboring context + raw page OCR text, keyed `rawTextKey(fileId, pageNo)` — page numbers restart per file, so the page text must be looked up per file or the resolver transcribes another paper's page. Output: `resolve`/`discard` per entity with full question content. Resolver never edits successfully stitched questions — only leftovers. Resolver-recovered questions: `pathKey: "resolved:${id}"`, `needsReview: true`, no figure data.
 
-### 5.6 Context pass — `src/inngest/functions/v3/merge-entities/context-pass.ts`
+### 5.6 Context pass — `src/inngest/functions/v1/merge-entities/context-pass.ts`
 Post-stitch review of questions with issues (stage-1 text codes, and `missing_figure` added by stage 2). Sends text only: question, issues, parent stem, stage-2 figure descriptions, neighbors. Model outputs `requiresParentFigure`, `textStatus` (resolved/unresolved/not_applicable), `resolvedText`, `notes`. `applyContextPass` mutates questions: inherits parent figures, rewrites resolved text, marks unresolved as needsReview, refreshes readiness.
 
-### 5.7 Readiness — `src/inngest/functions/v3/merge-entities/readiness.ts`
+### 5.7 Readiness — `src/inngest/functions/v1/merge-entities/readiness.ts`
 Single source of truth for `is_ready` / `not_ready_reason`. Each code names
 the part that must be fixed, so the later per-question review stage can act on
 it.
@@ -609,15 +609,15 @@ it.
 - `buildFailureReasons` combines readiness gaps and the figure code, removes duplicates, and `is_ready` is false exactly when the persisted array is non-empty. An unready row therefore always says why.
 - `refreshReadiness` in the context pass re-derives the same codes after a stem rewrite or a figure inheritance.
 
-### 5.8 Figure mapping — `src/inngest/functions/v3/merge-entities/figures.ts`
+### 5.8 Figure mapping — `src/inngest/functions/v1/merge-entities/figures.ts`
 - `figureKey(scopeId, pathKey) = "${scopeId}::${pathKey}"` — scope-scoped so "3" of different papers don't collide.
 - `figureScope(fileId, scopes)` — returns paired scope or the fileId itself.
 - `mapExtractedFiguresToQuestions(...)` — two-pass matching (see Phase I), consume-each-figure-once, option diagrams keyed by letter, question/solution joined with commas.
 
-### 5.9 Super schema — `src/inngest/functions/v3/ocr-page/super-schema.ts`
+### 5.9 Super schema — `src/inngest/functions/v1/ocr-page/super-schema.ts`
 Merged two-stage output. Entities: `path`, `passage`, `question` (text/figures/marks/subject/answerValue), `solution`, `options` (an ORDERED list, each entry `{ label, text, isCorrect, correctReason?, figure? }`; a fifth+ printed option stays in the list and is flagged for review), `answerKey`, `issues` (stage-1 text codes; `missing_figure` from stage 2), `figureDescription`, `figureNotFound`. Boundary: `top {cutoff, firstLabelPath, continuation}` (`cutoff` is derived from a non-null `continuation`), `bottom {lastLabelPath, lastPieceCutOff}`. `top.continuation` is the pathless fragment holding unlabelled page-top content (it is NOT an entity); the bottom edge carries flags only. Boxes normalized 0-1 fractions. `top.continuation.continues` names WHAT the break cut (`question-text` | `solution-text` | `option-text` | `more-options` | `answer-row` | `passage`); it is fragment-only and is stripped from entities. `option-text` is a mid-sentence tail only: a fragment printing 2+ options, or one option followed by working, is re-read as `more-options` in the stage-1 normalizer, which also moves any `**Hints:**` line glued onto an option's text into that holder's `solution` (option text is rendered verbatim and page-top options are copied into the previous option).
 
-### 5.10 Stage schemas — `src/inngest/functions/v3/ocr-page/partial-schemas.ts`
+### 5.10 Stage schemas — `src/inngest/functions/v1/ocr-page/partial-schemas.ts`
 - `pageMeta` is the FIRST field stage 1 fills (`layout` single/two/multi-column/table/mixed, `columnCount` 1-4, `readingOrder` regions in read order). It is required in the JSON schema, tolerated (defaults to single-column) by Zod, and carried through the merge into the page result.
 - Stage 1 `pageSchema`: `pageMeta`, `isRelevant`, `pageKind`, `hasAnyFigure`, `top {firstLabelPath, continuation}` (`cutoff` is derived, never input), `bottom`, `sections`, `entities[]` (each: path, passage/question/solution/options/answerKey, `canNeedFigure`, `issues`). `.strict()`. The printed page number is NOT extracted: the page identity comes from `file_pages`, so an echoed `pageNo` had no consumer and was removed.
 - `options` is an ordered `[{ label, text, isCorrect }]` list (labels optional, any subset, page-split allowed). The shared `optionSlotIndexes` rule maps each entry to its A-D slot where a slot is needed (page merge, stage-2 option figures, stitching): a printed label wins its slot, unlabelled entries fill from the front. `isCorrect` is true only when the page marks that option as the answer; a printed answer key wins over it and a disagreement is flagged. On that one option the model also states `correctReason`, one fixed code: `printed-answer-key`, `printed-tick`, `printed-filled-circle`, `printed-answer-mark`, `answer-value-match`, `solution-statement` or `inferred`; it is absent on other options, and an unknown wording is dropped rather than failing the page. The reason is a diagnostic read from the model output (stage 1, the merged page and the resolver); no database column stores it. Labels are cleaned to their bare marker ("(b)." → "B"; a bullet/box → null) and keys are matched case-insensitively, then rows are persisted on A–D (print order decides the letter); renumbering is refused, and the row is flagged `answer-key-not-among-options`, when the printed key names no surviving option. Every pathless non-passage entity is moved into `top.continuation` by `normalizePartialPage` (fragments are appended in print order, pathless passages stay entities), so `entities` only ever holds labelled content — EXCEPT that a pathless fragment whose question/solution text starts with a printed label (`(ii)`, `{iii}`, `iv)`, `12.`, `[2]`) is promoted back to an entity at that path, with the marker removed from the text; the stitcher applies the same rule as a second net for cached pages (`labelled-content-in-continuation`). A band that drifts from one item into another (e.g. two solutions) stays ONE fragment in print order — the prompt forbids splitting it or inventing a label for its later lines, and `continues` is an ORDERED ARRAY of what the break cut — `["more-options","solution-text"]` for a band that prints further options and then the working. Options may be marked by letter, number, roman numeral, bullet or box; the printed marker is cleaned to its bare label in `label` ("(b)." → "B", a bullet/box → null), unlabelled/bulleted options fill from the front, and a fifth+ option stays in the list and is flagged `option-overflow` for review. Option markers may be bullets/check boxes/bare numbers (cleaned to a bare label, null when only a bullet/box). Stage-2 `optionFigures` keys are kept as printed ("(iii)", "3") and matched to the option that printed that marker, with the A–D slot as fallback; a key that names no printed option is dropped with a warning., and four wordless options are legitimate (`text: null`); a filled/shaded one sets that option's `isCorrect` — never option text.
@@ -634,13 +634,13 @@ Merged two-stage output. Entities: `path`, `passage`, `question` (text/figures/m
 | `OcrValidationError` | ocr-page/errors.ts | Stage-1 or stage-2 schema validation failed; carries validationErrors, entityIndex, rawOutput, stage | Yes while attempts remain; stage-1 final attempt degrades best-effort; stage-2 final attempt → `NonRetriableError` | Page retried or degrades / dies |
 | `OcrMergeError` | ocr-page/errors.ts | Stage-1/stage-2 merge path mismatch | **No** → wrapped in `NonRetriableError` | Page dies immediately |
 | `NonRetriableError` | inngest | Merge failure, stage-2 final validation failure | No | Fails page/ocrPage invocation |
-| `OcrPageFailedError` | ocr-page/errors.ts | (constructed in mergeEntitiesV3) one or more pages failed OCR | No | Fails mergeEntitiesV3 → document marked failed |
-| `QuestionPersistError` | merge-entities/errors.ts | DB save of questions failed | No | Fails mergeEntitiesV3 → document marked failed |
+| `OcrPageFailedError` | ocr-page/errors.ts | (constructed in mergeEntitiesV1) one or more pages failed OCR | No | Fails mergeEntitiesV1 → document marked failed |
+| `QuestionPersistError` | merge-entities/errors.ts | DB save of questions failed | No | Fails mergeEntitiesV1 → document marked failed |
 | `QuestionMergeError` | merge-entities/errors.ts | Exported; merge-level errors | — | Caller-defined |
 | `RetryAfterError` | inngest | Gemini `RateLimitError` | Yes (Inngest schedules retry) | Page retried after delay |
 | `ChapterResolutionError` | merge-entities/errors.ts | Chapter resolve/create failure | No | — |
 
-**Retry accounting:** `ocrPageV3` declares `retries: TOTAL_RETRIES` (2). Inngest `attempt` is 0-indexed. So attempt 0 and 1 throw retriable errors; attempt 2 (final) either degrades (stage-1) or throws `NonRetriableError` (stage-2) / `OcrPageFailedError`-adjacent. If all retries exhausted, Inngest marks the invocation failed and `mergeEntitiesV3` sees that page as `status !== "completed"` → `failedPages` → document failed.
+**Retry accounting:** `ocrPageV1` declares `retries: TOTAL_RETRIES` (2). Inngest `attempt` is 0-indexed. So attempt 0 and 1 throw retriable errors; attempt 2 (final) either degrades (stage-1) or throws `NonRetriableError` (stage-2) / `OcrPageFailedError`-adjacent. If all retries exhausted, Inngest marks the invocation failed and `mergeEntitiesV1` sees that page as `status !== "completed"` → `failedPages` → document failed.
 
 ---
 
@@ -655,11 +655,11 @@ Merged two-stage output. Entities: `path`, `passage`, `question` (text/figures/m
 | `ocr-stage-2` | `OCR_FN_VERSION` | page | ocrPage stage-2 | ocrPage stage-2 cache lookup |
 | `ocr-merge` | `OCR_FN_VERSION` | page | ocrPage merge | ocrPage merge cache lookup |
 | `extract-figures` | `OCR_FN_VERSION` | page | ocrPage figures | ocrPage figures cache lookup |
-| `stitch-probe` | `3` | document | mergeEntitiesV3 probe | mergeEntitiesV3 docStepsByName |
-| `merge-questions` | `3` | document | mergeEntitiesV3 merge | mergeEntitiesV3 docStepsByName |
-| `resolver-pass` | `3` | document | mergeEntitiesV3 resolver | mergeEntitiesV3 docStepsByName |
-| `context-pass` | `3` | document | mergeEntitiesV3 context-pass | mergeEntitiesV3 docStepsByName |
-| `map-figures` | `3` | document | mergeEntitiesV3 figure map | (not re-read) |
+| `stitch-probe` | `3` | document | mergeEntitiesV1 probe | mergeEntitiesV1 docStepsByName |
+| `merge-questions` | `3` | document | mergeEntitiesV1 merge | mergeEntitiesV1 docStepsByName |
+| `resolver-pass` | `3` | document | mergeEntitiesV1 resolver | mergeEntitiesV1 docStepsByName |
+| `context-pass` | `3` | document | mergeEntitiesV1 context-pass | mergeEntitiesV1 docStepsByName |
+| `map-figures` | `3` | document | mergeEntitiesV1 figure map | (not re-read) |
 
 All cache reads are **warn-only on write failure** — a failed `upsertExtractionStep` never fails a page/document; it just forces recomputation next run.
 
@@ -667,18 +667,18 @@ All cache reads are **warn-only on write failure** — a failed `upsertExtractio
 `ocr_status` (running/completed/failed), `ocr_text`, `ocr_model`, `survived_validation`, `is_relevant`, `fn_version`.
 
 ### `documents.status` lifecycle
-`queued` (set by `documentsService.processDocument`) → `processing_files` → `extracting_questions` → `merging_questions` → `completed` (or `failed` at any branch). `extractDocument` sets the first four; `mergeEntitiesV3` sets the last two.
+`queued` (set by `documentsService.processDocument`) → `processing_files` → `extracting_questions` → `merging_questions` → `completed` (or `failed` at any branch). `extractDocument` sets the first four; `mergeEntitiesV1` sets the last two.
 
 ---
 
 ## 8. Concurrency & idempotency cheat sheet
 
 - **extractDocument:** concurrency keyed by `documentId`, **limit 1** — one run per document; a re-trigger queues behind the active run instead of double-creating pages. Different documents still run in parallel.
-- **preprocessPageV3:** concurrency limit 4; one page per run. Version-gated cache skips download/render when `fnVersion` + `pipelineVersion` match and the JPEG still exists.
-- **processPageV3:** concurrency limit 6; wraps preprocess + OCR per page.
-- **ocrPageV3:** concurrency limit 3 (global). `step.invoke` from mergeEntitiesV3 waits for completion — fan-out bounded by 3, fan-in barrier.
+- **preprocessPageV1:** concurrency limit 4; one page per run. Version-gated cache skips download/render when `fnVersion` + `pipelineVersion` match and the JPEG still exists.
+- **processPageV1:** concurrency limit 6; wraps preprocess + OCR per page.
+- **ocrPageV1:** concurrency limit 3 (global). `step.invoke` from mergeEntitiesV1 waits for completion — fan-out bounded by 3, fan-in barrier.
 - **Page edge check:** derived from the stage-1 `top`/`bottom` boundary, so it needs no extra answer, run or image upload.
-- **Idempotency:** `file_pages` rows are reconciled (existing ids reused; duplicates/stale rows deleted), not recreated. `preprocess-page` skips when cached at the current versions. mergeEntitiesV3 skips already-completed pages (`ocrStatus=completed`, non-empty ocrText, survivedValidation !== false) and resumes from `merging_questions` when appropriate. Re-running after partial failure only re-OCRs incomplete pages. `upsertExtractionStep` is keyed by (document/file/page, stepName) — re-runs overwrite.
+- **Idempotency:** `file_pages` rows are reconciled (existing ids reused; duplicates/stale rows deleted), not recreated. `preprocess-page` skips when cached at the current versions. mergeEntitiesV1 skips already-completed pages (`ocrStatus=completed`, non-empty ocrText, survivedValidation !== false) and resumes from `merging_questions` when appropriate. Re-running after partial failure only re-OCRs incomplete pages. `upsertExtractionStep` is keyed by (document/file/page, stepName) — re-runs overwrite.
 
 ---
 
@@ -689,15 +689,15 @@ When a document extraction fails or produces wrong questions, check in this orde
 1. **`documents.status`** — `failed` means an exception propagated (check `onFailure` log: `mark-document-failed-on-error`). `merging_questions` / `extracting_questions` stuck means an earlier step threw before the next transition.
 2. **`file_pages.ocr_status` / `survived_validation`** per page — a page with `failed` or `survived_validation = false` is likely why `failedPages` fired.
 3. **Inngest execution log / function logs** — look for:
-   - `[v3-ocr] Stage-1 structured OCR validation failed` + `entityIndex` → which entity block failed schema.
-   - `[v3-ocr] Stage-2 bounding box extraction failed` → stage-2 JSON/scale issue.
-   - `[v3-ocr] Native 0-1000 grounding detected` / `0-1000 / 0-100 scale` → box scale misread.
+   - `[v1-ocr] Stage-1 structured OCR validation failed` + `entityIndex` → which entity block failed schema.
+   - `[v1-ocr] Stage-2 bounding box extraction failed` → stage-2 JSON/scale issue.
+   - `[v1-ocr] Native 0-1000 grounding detected` / `0-1000 / 0-100 scale` → box scale misread.
    - `Stage-2 reported figures for path X which stage 1 never transcribed` → stage-2 hallucinated path.
    - `Stitch complexity measured. { tier, reasons }` → tier explains why stitching took a complex path.
    - `Stitching left unresolved entities for the LLM resolver` → how many went to resolver.
    - `LLM resolution pass failed; continuing` → resolver died (non-fatal).
    - `Question context pass failed; keeping stitched questions as-is` → context pass died (non-fatal).
-4. **`extraction_steps` table** — check `fn_version` matches expected (`4` for every v3 step). A prompt/schema change without bumping `V3_FN_VERSION` means stale cache is reused.
+4. **`extraction_steps` table** — check `fn_version` matches expected (`4` for every v1 step). A prompt/schema change without bumping `V1_FN_VERSION` means stale cache is reused.
 5. **Figure issues:** `figure_unresolved` in `not_ready_reason` means stage 2 found no matching diagram. This code now also makes `is_ready` false. Check `extractedFigures` count and `mapExtractedFiguresToQuestions` scoping (`figureKey(scopeId, pathKey)`) — a solutions-paper figure must share scope with the question paper.
 6. **No questions saved but document completed:** either zero questions found (legitimate) or `save-questions` threw `QuestionPersistError` (then document should be `failed`, check DB constraints).
 7. **`success: true` with `processedFiles: []`** in processDocument = no files uploaded — not a processing error.
@@ -705,4 +705,4 @@ When a document extraction fails or produces wrong questions, check in this orde
 
 ---
 
-**End of document.** This covers every Inngest step, every pure helper stage, every error class, the persistence model, and a debugging checklist for the v3 extraction pipeline.
+**End of document.** This covers every Inngest step, every pure helper stage, every error class, the persistence model, and a debugging checklist for the v1 extraction pipeline.

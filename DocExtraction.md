@@ -1,15 +1,15 @@
-## V3 Q28 sub-part stitching + parent-figure inheritance — implementation status
+﻿## V1 Q28 sub-part stitching + parent-figure inheritance — implementation status
 
 ### Current pipeline flow (per-page architecture)
 
 The work described below is split across three stages; the old monolithic
-`v3/extract-questions` function no longer exists. `extractDocument` is the only
+`v1/extract-questions` function no longer exists. `extractDocument` is the only
 entry point, and question extraction is now the document-level `mergeEntities`
 stage, fed by the per-page `processPage` workers.
 
 ```mermaid
 flowchart TD
-  UI[documentsService.processDocument] -->|v3/document/extract| ED[extract-document]
+  UI[documentsService.processDocument] -->|v1/document/extract| ED[extract-document]
   ED --> INSPECT[inspectFile<br/>sniff MIME + count PDF pages, no render]
   ED -->|reconcile file_pages| DB[(Postgres)]
   ED -->|one child run per page| PP[process-page]
@@ -27,12 +27,12 @@ flowchart TD
 
 Where the modules in this document live now:
 
-- `v3/merge-entities/resolve-entities.ts`, `context-pass.ts`, `readiness.ts`,
+- `v1/merge-entities/resolve-entities.ts`, `context-pass.ts`, `readiness.ts`,
   `figures.ts` — plain modules executed inside the `mergeEntities` Inngest
-  function (`v3/merge-entities/func.ts`); they are not separate functions.
-- `v3/ocr-page/path-utils.ts`, `prompts.ts`, `page-kind.ts` — unchanged
+  function (`v1/merge-entities/func.ts`); they are not separate functions.
+- `v1/ocr-page/path-utils.ts`, `prompts.ts`, `page-kind.ts` — unchanged
   locations, still part of per-page OCR.
-- `v3/stitch/pairing.ts` — unchanged location, consumed by the merge stage.
+- `v1/stitch/pairing.ts` — unchanged location, consumed by the merge stage.
 - Document-level cache invalidation now uses `MERGE_ENTITIES_FN_VERSION`
   (currently `5`) instead of the retired `EXTRACT_QUESTIONS_FN_VERSION`.
 
@@ -42,7 +42,7 @@ Q28 sub-parts now stitch correctly, answer keys bind, figures follow inherited p
 
 ### What was implemented
 
-**Path reconstruction — `src/inngest/functions/v3/ocr-page/path-utils.ts`**
+**Path reconstruction — `src/inngest/functions/v1/ocr-page/path-utils.ts`**
 - `inheritPath` preserves printed case; roman/alpha sub-parts attach under arabic serials (`["28"] + ["II"] → ["28","II"]`).
 - Sibling pops back to shallower levels (`["28","VI","ii"] + ["VII"] → ["28","VII"]`).
 - Added `normalizePrintedLabel`, `LABEL_KIND_DEPTH`, `isSubLabelKind`.
@@ -85,7 +85,7 @@ Q28 sub-parts now stitch correctly, answer keys bind, figures follow inherited p
 
 ### Tests
 
-- `tests/v3-subpart-stitching.test.ts`: full Q28 regression fixture (reconstruction, answer rows, malformed `(vii)a` protection, figure re-keying/mapping, answer-key conflicts).
+- `tests/v1-subpart-stitching.test.ts`: full Q28 regression fixture (reconstruction, answer rows, malformed `(vii)a` protection, figure re-keying/mapping, answer-key conflicts).
 - `tests/v3-path-utils.test.ts`: inheritance + case-preservation tests.
 - `tests/v3-answer-key-paths.test.ts`: two-segment suffix guard tests.
 - `tests/v3-context-pass.test.ts`: single-candidate deterministic inheritance, model-choice among multiple candidates, pathKey-not-a-candidate guard, prompt emits no image.
@@ -120,19 +120,19 @@ A real re-OCR is still required for page 2: the `(I)` label was lost in cached s
 
 ### Changed files
 
-- `src/inngest/functions/v3/ocr-page/path-utils.ts`
-- `src/inngest/functions/v3/ocr-page/prompts.ts`
-- `src/inngest/functions/v3/ocr-page/func.ts`
-- `src/inngest/functions/v3/ocr-page/partial-schemas.ts`
-- `src/inngest/functions/v3/ocr-page/super-schema.ts`
-- `src/inngest/functions/v3/ocr-page/page-kind.ts`
-- `src/inngest/functions/v3/ocr-page/utils.ts`
-- `src/inngest/functions/v3/stitch/pairing.ts`
-- `src/inngest/functions/v3/merge-entities/resolve-entities.ts`
-- `src/inngest/functions/v3/merge-entities/context-pass.ts`
-- `src/inngest/functions/v3/merge-entities/func.ts`
-- `src/inngest/functions/v3/merge-entities/readiness.ts`
-- `tests/v3-subpart-stitching.test.ts`
+- `src/inngest/functions/v1/ocr-page/path-utils.ts`
+- `src/inngest/functions/v1/ocr-page/prompts.ts`
+- `src/inngest/functions/v1/ocr-page/func.ts`
+- `src/inngest/functions/v1/ocr-page/partial-schemas.ts`
+- `src/inngest/functions/v1/ocr-page/super-schema.ts`
+- `src/inngest/functions/v1/ocr-page/page-kind.ts`
+- `src/inngest/functions/v1/ocr-page/utils.ts`
+- `src/inngest/functions/v1/stitch/pairing.ts`
+- `src/inngest/functions/v1/merge-entities/resolve-entities.ts`
+- `src/inngest/functions/v1/merge-entities/context-pass.ts`
+- `src/inngest/functions/v1/merge-entities/func.ts`
+- `src/inngest/functions/v1/merge-entities/readiness.ts`
+- `tests/v1-subpart-stitching.test.ts`
 - `tests/v3-path-utils.test.ts`
 - `tests/v3-answer-key-paths.test.ts`
 - `tests/v3-context-pass.test.ts`

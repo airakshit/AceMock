@@ -19,7 +19,7 @@ vi.mock("@/config/env/server", () => ({
 
 vi.mock("@/inngest/client", () => ({ inngest: { send: vi.fn() } }));
 
-vi.mock("@/inngest/functions/v2/process-document", () => ({
+vi.mock("@/inngest/functions/v1/process-document", () => ({
   PROCESS_DOCUMENT_EVENT: "process/document",
 }));
 

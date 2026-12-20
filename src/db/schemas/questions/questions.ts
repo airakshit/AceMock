@@ -1,4 +1,4 @@
-import {
+﻿import {
   pgTable,
   text,
   uuid,
@@ -23,17 +23,17 @@ export const questionDifficutlyEnum = pgEnum("question_difficulty_enum", [
 
 /**
  * Single source of truth for every machine-readable failure reason
- * persisted on the questions table — the `not_ready_reason` column stores an
+ * persisted on the questions table â€” the `not_ready_reason` column stores an
  * array of these values.
  *
  * Every code names the PART that must be fixed, so the later per-question
  * review stage can act on it. Groups (the pipeline codes in
- * src/inngest/functions/v3/merge-entities/readiness.ts — sync asserted
+ * src/inngest/functions/v1/merge-entities/readiness.ts â€” sync asserted
  * by tests):
  * - readiness gaps:    "incomplete_question" | "incomplete_option" |
  *                      "incomplete_solution" | "missing_answer_key"
  * - figure resolution: "figure_unresolved" (no figure was found for a
- *                      requested part — stage 2 reported no matching
+ *                      requested part â€” stage 2 reported no matching
  *                      diagram on the page, or never delivered boxes)
  */
 export const FAILURE_REASONS = [
@@ -107,3 +107,4 @@ export const questions = pgTable(
     check("option_valid", sql`${table.correctOption} IN ('A', 'B', 'C', 'D')`),
   ],
 );
+

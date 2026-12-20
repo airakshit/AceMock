@@ -59,7 +59,7 @@ import {
   UPLOAD_TUS_RESOURCE_LIFETIME_MS,
   UPLOAD_INITIAL_TOKEN_TTL_SECONDS,
 } from "./uploads/upload-session-constants";
-import { EXTRACT_DOCUMENT_EVENT } from "@/inngest/functions/v3/extract-document/events";
+import { EXTRACT_DOCUMENT_EVENT } from "@/inngest/functions/v1/extract-document/events";
 import { decodeSearchCursor, encodeSearchCursor } from "../shared/pagination";
 import { isExpectedUploadRef } from "@/lib/supabase/upload-ref";
 import { generateRandomString } from "better-auth/crypto";

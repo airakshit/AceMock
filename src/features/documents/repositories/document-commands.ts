@@ -13,7 +13,7 @@ import {
   UpdateFilePageCommand,
   DeleteFilePageCommand,
   UpdateFilesUploadStatusCommand,
-  ReconcileVerifiedFilesCommand,
+
   UpsertExtractionStepCommand,
 } from "../dto/commands";
 import { DbExecutor } from "../../shared/types";
@@ -226,52 +226,6 @@ export class DocumentCommands {
         ),
       )
       .returning(documentFileDTOReturning);
-  }
-
-  /**
-   * Storage-verification reconciliation: flip verified uploads to
-   * `completed` in one shot; `failedFileIds` are files that FAILED
-   * verification and must not be committed.
-   */
-  async reconcileVerifiedFiles(
-    db: DbExecutor,
-    data: ReconcileVerifiedFilesCommand,
-  ): Promise<DocumentFileDTO[]> {
-    if (data.verifiedFileIds.length === 0 && data.failedFileIds.length === 0) {
-      return [];
-    }
-
-    const verified =
-      data.verifiedFileIds.length > 0
-        ? await db
-          .update(documentFiles)
-          .set({ uploadStatus: "uploaded" })
-          .where(
-            and(
-              eq(documentFiles.documentId, data.documentId),
-              inArray(documentFiles.id, data.verifiedFileIds),
-              eq(documentFiles.uploadStatus, "uploaded"),
-            ),
-          )
-          .returning(documentFileDTOReturning)
-        : [];
-
-    const failed =
-      data.failedFileIds.length > 0
-        ? await db
-          .update(documentFiles)
-          .set({ uploadStatus: "failed" })
-          .where(
-            and(
-              eq(documentFiles.documentId, data.documentId),
-              inArray(documentFiles.id, data.failedFileIds),
-              eq(documentFiles.uploadStatus, "uploaded"),
-            ),
-          )
-          .returning(documentFileDTOReturning)
-        : [];
-
-    return [...verified, ...failed];
   }
 
   async updateFileProcessingStatus(
